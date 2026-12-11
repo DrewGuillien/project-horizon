@@ -1,0 +1,327 @@
+# Master Game Design & Technical Architecture Specification
+
+**Project Codename:** *Project Horizon / Meridian* (Working Title)
+
+**Genre:** Persistent Spacefaring Ship & Crew Management RPG
+
+**Engine & Stack:** Rust + Bevy (ECS), `serde` + RON (Rusty Object Notation)
+
+**Target Scope:** Scalable Vertical Slice (2 Star Systems, 3 Factions, 3 Hull Classes)
+
+## 1. Vision & Core Design Pillars
+
+### 1.1 High-Concept Pitch
+
+A long-form ("marathon, not a sprint") spacefaring ship and crew management RPG where your vessel and crew serve as a living, physical extension of your identity. Starting with a cramped 5-person courier and scaling up to a multi-department cruiser, every engineering compromise, market cornering scheme, and life-or-death crisis leaves permanent scars on your hull, reshapes your crew's chain of command, and ripples across interstellar trade lanes.
+
+### 1.2 The Four Pillars
+
+1. **Ship & Crew as Player Identity:** Your playstyle—whether honest bulk trader, corporate privateer, deep-space explorer, or black-market smuggler—is expressed physically through how you strip and retrofit corporation-built hulls, customize livery, and build out your ship's departments.
+2. **Consequence & Succession Over Time:** Nothing resets cleanly. Deep battle scars require costly, deliberate drydock work; crew rosters scale without artificial caps, creating a generational **Senior Officer → Junior Mentee** pipeline where losing a veteran you trained since hour one forces their understudy into the fire.
+3. **Meaningful Downtime & Space Logistics:** Interstellar space is vast. Continuous real-time travel with time compression (`1x` to `16x`) turns multi-day voyages between planets and Jump Gates into critical downtime for medical recovery, hull maintenance, morale building, and mentorship—while active crew headcount continuously drains oxygen and supplies.
+4. **Emergent Economy with Information Lag:** Markets run on a supply/demand network where cornering a commodity triggers systemic shortages and narrative faction reprisals. Crucially, economic data, bounties, and reputation propagate across systems at the speed of Jump Gate courier traffic, rewarding information arbitrage and fast ships.
+
+## 2. Core Gameplay Systems
+
+### 2.1 Ship Architecture & Manufacturer Philosophy
+
+- **Hull Frames vs. Submodules:** Players buy ships either as turnkey factory configurations or as stripped base hulls from shipyards and salvage yards. Each hull defines:
+  - Exterior silhouette, armor profile, and exterior hardpoint mounts (weapons, thrusters, utility pods).
+  - Interior tile grid (rooms, corridors, bulkheads, doors, and physical power/data conduits).
+- **Corporate Manufacturers (No Hard Build Silos):** Corporations design hulls and submodules around distinct engineering philosophies and soft synergies rather than rigid class locks:
+  - *Aegis-Vanguard Industrial (Example Corp 1):* Standardized open-rail architecture. High durability, generous conduit redundancy, zero cross-brand penalties, moderate power efficiency.
+  - *Helios Dynamics (Example Corp 2):* High-output proprietary plasma buses. Pairing Helios reactors with Helios thrusters/weapons yields +15% thermal/power efficiency, whereas mixing third-party submodules requires installing bulky **Bus Adapter Modules** or accepting heat buildup.
+- **Persistent Physical Wear & Scars:**
+  - Standard field repairs restore structural hit points during or after combat.
+  - Severe hull breaches, reactor meltdowns, or prolonged fires leave **Deep Scars** on specific grid tiles—visually altering the hull sprite, capping local structural integrity, or leaking atmosphere until repaired at an equipped drydock for significant credits and time.
+  - Ships support custom naming, hull registry codes, and color/emblem liveries.
+
+### 2.2 Ship Interior Simulation (Tile-Level Physics)
+
+- **Unified 2D Space & Seamless Zoom:** Combat and flight take place on a single continuous 2D tactical plane. Zooming in smoothly fades the exterior roof layer via shader to expose the interior tile grid and crew movement in real time.
+- **Per-Tile Atmosphere & Fire:**
+  - Every interior tile tracks `oxygen_level` (0.0–100.0%), `temperature`, and `fire_intensity`.
+  - Hull breaches vent oxygen rapidly into vacuum; blast doors can be sealed to isolate compromised sections.
+  - **Dynamic O2 Consumption:** Active crew members continuously consume oxygen based on exertion (idle, working, sprinting, fighting fires). Scaling from 5 crew to 20 crew quadruples baseline O2 demand, forcing players to upgrade or add Life Support submodules before expanding their roster.
+- **Physical Power & Conduit Routing:**
+  - Reactors generate power routed through physical floor/wall conduits to submodules. If a stray railgun slug severs a corridor tile, downstream rooms lose power unless redundant routing exists or an engineer patches the conduit.
+
+### 2.3 Crew RPG, Chain of Command & Mentorship
+
+- **Uncapped Scaling & Command Overhead:** There is no hard cap on crew size, but larger vessels require more stations manned simultaneously. Without structured leadership, command efficiency degrades.
+- **Department Heads & Junior Mentees:**
+  - Crew organize into functional departments (**Helm/Navigation**, **Engineering**, **Gunnery/Tactical**, **Medbay**, **Logistics/Cargo**).
+  - Each department is led by a **Senior Officer (Department Head)** who can be assigned **Junior Mentees**.
+  - **Control Model (RTwP):** Players can pause at any time and issue direct micro-orders to any individual crew member during emergencies. During routine operations and standard combat, players issue high-level **Department Stances** (e.g., *Engineering: Prioritize Conduit Repair over Hull Patching*), and Juniors automatically shadow and assist their Senior.
+- **Mentorship & Loss:**
+  - Juniors earn accelerated skill XP and inherit behavioral traits when working alongside a Senior during voyages and crises.
+  - If a beloved Senior Medbay Officer dies in a boarding action, the player faces a genuine operational and emotional crisis—promoting a half-trained Junior who worked under them for 10 hours carries weight that hiring a random stranger at a port never could.
+
+### 2.4 Interstellar Travel, Downtime & Emergent Economy
+
+- **2-System Vertical Slice Topology:**
+  - **System A (Core Industrial Hub):** Heavily policed by *Aegis-Vanguard*, featuring an orbital shipyard, a rich mining belt, an agri-station, and a corporate HQ.
+  - **System B (Frontier Extraction & Freeport):** Contested by *Helios Dynamics* and the *Freeport Syndicate* (pirates/smugglers), featuring volatile resource outposts and a black-market hub.
+- **Jump Gates & Hyperlane Corridors:**
+  - Standard interstellar transit occurs via fixed **Jump Gates** linking the two systems. Gates charge corporate transit tolls, enforce contraband scans, and serve as natural strategic chokepoints for blockades or ambushes.
+  - Expensive, power-hungry **Experimental Jump Drives** exist as specialized late-tier submodules allowing point-to-point jumps off the gate network.
+- **Continuous Flight & Downtime (`1x`, `4x`, `16x`):**
+  - Voyages between stations and gates run in continuous real time with player-controlled time compression. Alerts/encounters automatically drop compression back to `1x` and optionally auto-pause.
+  - Downtime ticks drive wound healing, stress/morale recovery, preventive submodule maintenance, and Senior-to-Junior training sessions.
+- **Market Simulation & Information Lag:**
+  - Each station simulates production, consumption, and stockpile elasticity for core commodities (Fuel, Refined Ore, Medical Supplies, Luxury Goods, Ship Parts).
+  - **Threshold Triggers:** Driving a station's Medical Supplies below 15% triggers price spikes, spawns emergency relief contracts, or provokes corporate trade sanctions.
+  - **Courier Propagation Delay:** Market price updates, bounty placements, and faction reputation shifts travel between System A and System B aboard physical NPC courier ships passing through the Jump Gate—creating a real window to outrun a bad reputation or exploit cross-system price shocks.
+
+## 3. Technical Architecture (Rust + Bevy ECS)
+
+### 3.1 Core Architectural Principles
+
+1. **Strict Simulation / Presentation Separation:** All authoritative game state lives in pure, `serde`-serializable ECS components and resources (`SimState`). Rendering sprites, shaders, particle emitters, and UI widgets (`RenderState`) observe simulation entities and can be completely torn down and rebuilt on save-game load.
+2. **Deterministic Fixed-Timestep Simulation:** Core physics, interior cellular automata (O2/fire), and AI ticks run inside Bevy's `FixedUpdate` schedule, scaled cleanly by the active time-compression multiplier (`0x` Paused, `1x`, `4x`, `16x`).
+3. **100% Data-Driven Content via RON:** All hulls, submodules, manufacturer modifiers, commodities, crew traits, and narrative events are loaded from external `.ron` files at startup and validated against Rust structs.
+
+### 3.2 Workspace & Crate Structure
+
+```text
+horizon_game/
+├── Cargo.toml
+├── assets/
+│   ├── data/
+│   │   ├── manufacturers.ron
+│   │   ├── hulls.ron
+│   │   ├── submodules.ron
+│   │   ├── commodities.ron
+│   │   ├── traits.ron
+│   │   └── events.ron
+│   ├── sprites/
+│   └── shaders/
+│       └── hull_cutaway.wgsl
+└── src/
+    ├── main.rs                 # App setup, plugin registration, state transitions
+    ├── sim/
+    │   ├── mod.rs
+    │   ├── clock.rs            # Tactical pause & 1x/4x/16x time compression
+    │   ├── ship_grid.rs        # Interior tiles, O2/fire diffusion, power routing, scars
+    │   ├── crew.rs             # Needs, skills, department stances, mentorship XP
+    │   ├── space_physics.rs    # 2D Newtonian/arcade flight, weapons, projectiles
+    │   ├── economy.rs          # Station stockpiles, price curves, threshold triggers
+    │   ├── galaxy.rs           # Star systems, Jump Gates, courier information lag
+    │   └── narrative.rs        # World flags, faction standing, dynamic event deck
+    ├── persistence/
+    │   └── save_load.rs        # Serialization of SimState to RON/bincode snapshots
+    ├── render/
+    │   ├── camera.rs           # Seamless space-to-interior zoom controller
+    │   ├── ship_view.rs        # Layered hull + cutaway shader + tile overlays
+    │   └── ui/                 # RTwP HUD, Department command panel, Market ledger
+    └── data_loader.rs          # RON asset loading and cross-reference validation
+```
+
+### 3.3 Core ECS Components & Resources
+
+```rust
+use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// Authoritative simulation clock supporting tactical pause and time compression.
+#[derive(Resource, Serialize, Deserialize, Debug, Clone)]
+pub struct SimClock {
+    pub paused: bool,
+    pub speed_multiplier: u8, // 1, 4, or 16
+    pub total_elapsed_seconds: f64,
+}
+
+/// Unique persistent ID used across save files instead of ephemeral Bevy Entity IDs.
+#[derive(Component, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PersistentId(pub u64);
+
+/// Interior grid representation for a ship entity.
+#[derive(Component, Serialize, Deserialize, Debug, Clone)]
+pub struct ShipInteriorGrid {
+    pub width: u16,
+    pub height: u16,
+    pub tiles: Vec<ShipTile>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ShipTile {
+    pub kind: TileKind,           // HullWall, Floor, Corridor, Airlock, Hardpoint
+    pub oxygen_pct: f32,          // 0.0..=100.0
+    pub fire_intensity: f32,      // 0.0..=100.0
+    pub power_connected: bool,
+    pub conduit_intact: bool,
+    pub breach_severity: f32,     // > 0.0 vents oxygen to vacuum
+    pub deep_scar_level: u8,      // 0 = clean; > 0 requires drydock overhaul
+    pub submodule_id: Option<PersistentId>,
+}
+
+/// Crew member RPG & Chain-of-Command component.
+#[derive(Component, Serialize, Deserialize, Debug, Clone)]
+pub struct CrewMember {
+    pub name: String,
+    pub department: Department,
+    pub rank: CrewRank, // Junior, Specialist, SeniorOfficer
+    pub mentor_id: Option<PersistentId>,
+    pub skills: HashMap<SkillType, f32>,
+    pub traits: Vec<String>,
+    pub health: f32,
+    pub morale: f32,
+    pub fatigue: f32,
+    pub current_order: CrewOrder,
+}
+
+/// Station market state for emergent supply/demand simulation.
+#[derive(Component, Serialize, Deserialize, Debug, Clone)]
+pub struct MarketNode {
+    pub station_name: String,
+    pub faction_id: String,
+    pub system_id: String,
+    pub inventories: HashMap<String, CommodityStock>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct CommodityStock {
+    pub current_units: f32,
+    pub target_equilibrium: f32,
+    pub production_per_day: f32,
+    pub consumption_per_day: f32,
+    pub base_price: f32,
+}
+
+/// Delayed cross-system information packet carried via Jump Gate traffic.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct CourierPacket {
+    pub origin_system: String,
+    pub destination_system: String,
+    pub payload: GalaxyEventPayload, // PriceShock, BountyUpdate, FactionRepChange
+    pub arrival_timestamp: f64,
+}
+```
+
+## 4. Data-Driven Schema Examples (RON)
+
+### 4.1 Manufacturer & Hull Definition (`assets/data/hulls.ron`)
+
+```ron
+[
+    (
+        id: "aegis_mule_mk1",
+        display_name: "Aegis-Vanguard 'Mule' Mk.I Courier",
+        manufacturer_id: "aegis_vanguard",
+        hull_class: LightCourier,
+        recommended_crew: (min: 3, optimal: 5, max_life_support_rating: 6),
+        base_hull_hp: 450.0,
+        mass_tons: 180.0,
+        grid_size: (width: 10, height: 6),
+        hardpoints: [
+            (id: "hp_nose_1", slot_type: SmallWeapon, grid_pos: (9, 2)),
+            (id: "hp_engine_1", slot_type: MainThruster, grid_pos: (0, 2)),
+            (id: "hp_engine_2", slot_type: MainThruster, grid_pos: (0, 3)),
+        ],
+        factory_loadout: [
+            (submodule_id: "aegis_reactor_s1", grid_pos: (2, 2)),
+            (submodule_id: "aegis_lifesupport_s1", grid_pos: (4, 1)),
+            (submodule_id: "med_autodoc_basic", grid_pos: (6, 1)),
+            (submodule_id: "cargo_rack_standard", grid_pos: (5, 3)),
+        ],
+    ),
+]
+```
+
+### 4.2 Submodule Definition (`assets/data/submodules.ron`)
+
+```ron
+[
+    (
+        id: "helios_reactor_m2",
+        display_name: "Helios Mk.II Compact Plasma Core",
+        manufacturer_id: "helios_dynamics",
+        footprint: (width: 2, height: 2),
+        power_output_mw: 42.0,
+        heat_generation: 14.0,
+        brand_synergy: Some((
+            matching_manufacturer: "helios_dynamics",
+            bonus_description: "+15% power output when installed in a Helios hull or wired to Helios thrusters.",
+            efficiency_multiplier: 1.15,
+        )),
+        non_matching_penalty: (
+            requires_adapter_module: false,
+            extra_heat_multiplier: 1.20,
+        ),
+    ),
+]
+```
+
+### 4.3 Threshold-Triggered Narrative Event (`assets/data/events.ron`)
+
+```ron
+[
+    (
+        id: "evt_med_shortage_blockade",
+        title: "Quarantine & Price Gouging",
+        trigger_conditions: [
+            StationStockBelow(commodity: "medical_supplies", ratio: 0.15),
+            PlayerReputationAbove(faction: "helios_dynamics", min_rep: -20),
+        ],
+        description: "With local medical stockpiles critically depleted, Helios security forces have established a customs cordon around the orbital dock—and corporate buyers are paying triple market rate for discreet deliveries.",
+        choices: [
+            (
+                label: "Sell your cargo hold at peak emergency markup",
+                effects: [
+                    SellAllCommodity(commodity: "medical_supplies", price_multiplier: 3.0),
+                    ModifyReputation(faction: "freeport_syndicate", delta: -15),
+                    SetWorldFlag("profiteered_system_b_plague"),
+                ],
+            ),
+            (
+                label: "Donate supplies to the station clinic",
+                effects: [
+                    RemoveCommodity(commodity: "medical_supplies", units: 20),
+                    ModifyReputation(faction: "freeport_syndicate", delta: 25),
+                    GrantCrewMorale(delta: 15.0),
+                ],
+            ),
+        ],
+    ),
+]
+```
+
+## 5. Vertical Slice Scope & Phased Roadmap
+
+### Vertical Slice Target Content
+
+- **Star Systems (2):** *Valen Reach* (Aegis-Vanguard Industrial Core, 4 stations) & *Cinder Expanse* (Helios/Freeport Frontier, 4 stations), connected by 1 bidirectional Jump Gate corridor.
+- **Factions (3):** *Aegis-Vanguard Industrial* (Corp), *Helios Dynamics* (Corp), and *The Freeport Syndicate* (Pirate/Independent).
+- **Playable Ships (3 Hull Classes):**
+  1. *Light Courier* (4–6 crew) — Starter vessel.
+  2. *Medium Armed Freighter / Gunship* (8–12 crew) — First major expansion requiring dedicated Department Heads.
+  3. *Heavy Industrial Cruiser* (15–20 crew) — Multi-department flagship testing full O2 scaling, power routing, and mentorship chains.
+- **Submodules (~15):** 3 Reactors, 2 Life Support tiers, 2 Medbay tiers, 3 Thrusters, 2 Shields, 3 Weapons, 1 Bus Adapter, 1 Cargo Bay, plus 1 high-cost Experimental Jump Drive.
+
+### Development Milestones
+
+#### Phase 1: Deterministic Ship Grid & Crew Sandbox
+
+- Initialize Bevy workspace with `FixedUpdate` clock (`Pause`, `1x`, `4x`, `16x`).
+- Load `hulls.ron` and `submodules.ron` to spawn a playable interior tile grid.
+- Implement tile-level O2 diffusion, crew-scaled O2 consumption, fire propagation, and physical conduit power routing.
+- Implement A* pathfinding for crew members, direct micro-orders, and the `hull_cutaway.wgsl` zoom shader.
+
+#### Phase 2: Unified 2D Space Flight & RTwP Combat
+
+- Add 2D space flight physics, directional thrusters, and exterior weapon hardpoints.
+- Implement projectile impacts that damage exterior armor, breach interior tiles, sever power conduits, and inflict **Deep Scars**.
+- Build Department Stances and the **Senior Officer → Junior Mentee** XP/shadowing loop.
+
+#### Phase 3: 2-System Map, Jump Gates & Emergent Economy
+
+- Build the 2-system sector map with 8 total stations, continuous travel, and the Jump Gate transit/toll mechanic.
+- Implement `MarketNode` supply/demand ticks, commodity trading UI, and threshold-based scarcity triggers.
+- Implement physical NPC courier ships carrying `CourierPacket` updates across the Jump Gate to create realistic information lag.
+
+#### Phase 4: Persistence, Narrative Events & Polish
+
+- Finalize `serde` save/load snapshots preserving every tile scar, crew relationship/mentorship tree, market stockpile, and world flag.
+- Wire up the RON event deck (`events.ron`) to react dynamically to market cornering, faction standing, and crew composition.
+- Balance economy curves, O2 drain rates, and drydock scar repair costs across a multi-hour test playthrough.

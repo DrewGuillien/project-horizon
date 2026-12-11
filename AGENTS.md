@@ -1,0 +1,36 @@
+# Project Horizon — Agent & Designer Operating Guide
+
+**Project:** Persistent spacefaring ship & crew management RPG in Rust + Bevy (`0.20.1`), `serde`, and RON.
+**Human Role:** Lead Game Designer & Playtester.
+**Design & Architecture Anchors:** `DESIGN_SPEC.md`, `GLOSSARY.md`, `docs/ARCHITECTURE.md`, `docs/ART_BIBLE.md`, `docs/UX_ACCESSIBILITY.md`.
+
+## Two-Track Operating Model
+
+Design and backlog planning are decoupled from time-boxed autonomous execution and hands-on playtesting:
+
+| Mode | Trigger | Purpose | Code / PR Output |
+|---|---|---|---|
+| **Design & Backlog** | `/design` (or abstract idea drop) | Clarify mechanics, reconcile `DESIGN_SPEC.md`, `GLOSSARY.md`, `docs/*.md`, and existing open issues; emit pre-scored `status:backlog` GitHub issues | Docs + `status:backlog` issues only |
+| **Prototype** | `/prototype` | Throwaway spike to validate game feel before locking specs | Local spike; discard or promote to `/design` |
+| **Autonomous Sprint** | `/sprint [time-box] [budget]` | Burn down `wave:0-priority` and unblocked `status:backlog` issues inside a wall-clock & quota box | Merged PRs on `main`, closed issues |
+| **Playtest & Tuning** | `/playtest` | Rapid interactive `.ron`/HUD/feel iteration on a `playtest/session-*` branch + note triage | 1 batched tuning PR + `/bug` / `/design` items |
+| **Bug Triage** | `/bug` | Verify defect against `DESIGN_SPEC.md`; either fix interactively now or queue as `wave:0-priority` | Immediate fix or `wave:0-priority` issue |
+| **Retrospective** | `/sprint-retro` | Audit recent closed PRs/issues to refine CI, `docs/`, and agent prompts | Approved process updates |
+
+## Execution & Concurrency Rules (Windows + Rust/Bevy)
+
+1. **Mandatory Pre-Push Gate (Matches CI):** Every branch modifying Rust code or `.ron` assets must pass both checks locally before pushing or opening a PR:
+   - `cargo clippy --all-targets -- -D warnings`
+   - `cargo test --workspace`
+2. **Branch & Build Safety:**
+   - Run implementers (`impl-ecs`, `impl-ui`, `impl-art`) sequentially on the main workspace **or** give parallel implementers isolated `Workspace: "branch"` copies sharing `CARGO_TARGET_DIR` so Bevy is not recompiled from scratch per branch and `git checkout` calls never collide.
+3. **Time-Box Cutoff Safety:** During `/sprint`, enforce soft time-box cutoffs **only between issues** (after a PR merges or fails cleanly). Never leave half-implemented edits on dirty branches when time runs out.
+4. **Windows Tooling:** Use PowerShell syntax (`scripts/init-github-labels.ps1`) when bootstrapping GitHub labels on Windows. Run `gh` and `git push` commands individually rather than chaining them into offline build steps.
+
+## Tiered PR Review Gates
+
+Scale review overhead to risk so small tuning PRs do not burn sprint quota:
+- **`points:1` (`.ron` balance, docs, minor UI copy/style):** Green CI + `review-compliance` (`compliance:approved`).
+- **`points:2` (`type:feature`):** Green CI + `review-style` (`style:approved`) + `review-compliance` (`compliance:approved`).
+- **`points:5`, `points:8`, or `type:bug`:** Green CI + `review-style` + `review-compliance` + `qa-verifier` (`qa:approved`).
+- **Circuit Breaker (`bounces:2`):** Any issue failing review twice receives `status:blocked` and stops immediately for human input.
