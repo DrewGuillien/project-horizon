@@ -154,6 +154,18 @@ pub fn atmosphere_and_fire_system(
     }
 }
 
+/// Validates `grid` dimensions (`width > 0`, `height > 0`, non-overflowing area,
+/// and `tiles.len() == width * height`) and returns `(width, height)` as `usize`.
+pub(crate) fn valid_grid_dimensions(grid: &ShipInteriorGrid) -> Option<(usize, usize)> {
+    let width = usize::from(grid.width);
+    let height = usize::from(grid.height);
+    let expected_len = width.checked_mul(height)?;
+    if expected_len == 0 || grid.tiles.len() != expected_len {
+        return None;
+    }
+    Some((width, height))
+}
+
 /// Advances one deterministic cellular-automaton substep of `dt_secs` on `grid`.
 pub fn step_atmosphere_and_fire(
     grid: &mut ShipInteriorGrid,
@@ -164,14 +176,9 @@ pub fn step_atmosphere_and_fire(
         return;
     }
 
-    let width = usize::from(grid.width);
-    let height = usize::from(grid.height);
-    let Some(expected_len) = width.checked_mul(height) else {
+    let Some((width, height)) = valid_grid_dimensions(grid) else {
         return;
     };
-    if expected_len == 0 || grid.tiles.len() != expected_len {
-        return;
-    }
 
     let permeable: Vec<bool> = grid.tiles.iter().map(is_tile_permeable).collect();
 

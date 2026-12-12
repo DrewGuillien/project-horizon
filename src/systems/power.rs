@@ -4,7 +4,7 @@ use crate::components::{PersistentId, ShipInteriorGrid, Submodule, SubmoduleCate
 use crate::resources::SimClock;
 use crate::systems::atmosphere::{
     AtmosphereFireConfig, compute_sim_substeps, for_each_cardinal_neighbor, is_tile_permeable,
-    sanitize_pct, step_atmosphere_and_fire,
+    sanitize_pct, step_atmosphere_and_fire, valid_grid_dimensions,
 };
 use bevy::prelude::*;
 use std::collections::{HashMap, VecDeque};
@@ -82,14 +82,9 @@ pub fn recompute_ship_power(
         return;
     };
 
-    let width = usize::from(grid.width);
-    let height = usize::from(grid.height);
-    let Some(expected_len) = width.checked_mul(height) else {
+    let Some((width, height)) = valid_grid_dimensions(grid) else {
         return;
     };
-    if expected_len == 0 || grid.tiles.len() != expected_len {
-        return;
-    }
 
     let mut queue = VecDeque::new();
 
@@ -105,8 +100,8 @@ pub fn recompute_ship_power(
 
         let start_x = sub.grid_pos.x();
         let start_y = sub.grid_pos.y();
-        let end_x = start_x.saturating_add(sub.footprint.width);
-        let end_y = start_y.saturating_add(sub.footprint.height);
+        let end_x = start_x.saturating_add(sub.footprint.width).min(grid.width);
+        let end_y = start_y.saturating_add(sub.footprint.height).min(grid.height);
 
         for ty in start_y..end_y {
             for tx in start_x..end_x {
@@ -148,12 +143,7 @@ pub fn step_life_support(
         return;
     };
 
-    let width = usize::from(grid.width);
-    let height = usize::from(grid.height);
-    let Some(expected_len) = width.checked_mul(height) else {
-        return;
-    };
-    if expected_len == 0 || grid.tiles.len() != expected_len {
+    if valid_grid_dimensions(grid).is_none() {
         return;
     }
 
@@ -180,8 +170,8 @@ pub fn step_life_support(
 
         let start_x = sub.grid_pos.x();
         let start_y = sub.grid_pos.y();
-        let end_x = start_x.saturating_add(sub.footprint.width);
-        let end_y = start_y.saturating_add(sub.footprint.height);
+        let end_x = start_x.saturating_add(sub.footprint.width).min(grid.width);
+        let end_y = start_y.saturating_add(sub.footprint.height).min(grid.height);
 
         for ty in start_y..end_y {
             for tx in start_x..end_x {

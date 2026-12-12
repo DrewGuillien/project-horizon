@@ -620,6 +620,17 @@ fn non_finite_submodules_out_of_bounds_and_malformed_grids_never_panic() {
     let oob_ls = make_life_support(malformed_pid, 2, 2, 20.0);
     app.world_mut().spawn((PersistentId(6007), oob_ls));
 
+    // Healthy oversized (u16::MAX) Reactor & Life Support footprints must clamp to grid bounds without hanging.
+    let huge_reactor = make_reactor(ship_pid, 1, 1, u16::MAX, u16::MAX);
+    app.world_mut().spawn((PersistentId(6008), huge_reactor));
+
+    let mut huge_ls = make_life_support(ship_pid, 1, 1, 12.0);
+    huge_ls.footprint = GridSize {
+        width: u16::MAX,
+        height: u16::MAX,
+    };
+    app.world_mut().spawn((PersistentId(6009), huge_ls));
+
     step_ticks(&mut app, 8);
 
     let g = app.world().get::<ShipInteriorGrid>(ship).expect("ship");
