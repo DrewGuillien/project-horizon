@@ -1,0 +1,26 @@
+[
+    (
+        id: "aegis_vanguard",
+        display_name: "Aegis-Vanguard Industrial",
+        description: "Core-system shipwright specializing in rugged courier and freighter hulls, standard reactors, life support, and cargo bays with open-rail conduit redundancy.",
+        supported_hull_classes: [LightCourier, MediumFreighter, HeavyCruiser],
+        supported_categories: [Reactor, LifeSupport, CargoBay],
+        cross_brand_penalty_exempt: true,
+    ),
+    (
+        id: "helios_dynamics",
+        display_name: "Helios Dynamics",
+        description: "Frontier defense contractor specializing in gunships, high-output plasma reactors, thrusters, shields, and weapons with proprietary power buses.",
+        supported_hull_classes: [Gunship],
+        supported_categories: [Reactor, Thruster, Shield, Weapon, JumpDrive],
+        cross_brand_penalty_exempt: false,
+    ),
+    (
+        id: "civilian_contractors",
+        display_name: "Civilian / Independent Contractors",
+        description: "Independent outfitters supplying baseline utility hardware including basic medbay autodocs, standard cargo racks, and universal bus adapters.",
+        supported_hull_classes: [],
+        supported_categories: [Medbay, CargoBay, BusAdapter],
+        cross_brand_penalty_exempt: true,
+    ),
+]

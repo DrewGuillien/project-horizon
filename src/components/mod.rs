@@ -7,6 +7,59 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// 2D integer grid coordinate using fixed-width `u16` for cross-platform serialization.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GridPos(pub u16, pub u16);
+
+impl GridPos {
+    pub const fn x(self) -> u16 {
+        self.0
+    }
+
+    pub const fn y(self) -> u16 {
+        self.1
+    }
+}
+
+/// 2D integer grid dimensions using fixed-width `u16`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GridSize {
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Corporate vessel hull classifications (ADR-003).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HullClass {
+    LightCourier,
+    MediumFreighter,
+    Gunship,
+    HeavyCruiser,
+}
+
+/// Functional categories for ship submodules (ADR-003).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubmoduleCategory {
+    Reactor,
+    LifeSupport,
+    Medbay,
+    Thruster,
+    Shield,
+    Weapon,
+    CargoBay,
+    BusAdapter,
+    JumpDrive,
+}
+
+/// Exterior hardpoint mount classifications on a hull frame.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HardpointSlotType {
+    SmallWeapon,
+    MediumWeapon,
+    MainThruster,
+    UtilityPod,
+}
+
 /// Unique persistent ID used across save files instead of ephemeral Bevy `Entity` IDs.
 #[derive(Component, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PersistentId(pub u64);
@@ -19,20 +72,96 @@ pub struct ShipInteriorGrid {
     pub tiles: Vec<ShipTile>,
 }
 
+impl ShipInteriorGrid {
+    /// Converts `(x, y)` coordinates into a flat `tiles` index, returning `None` if out of bounds.
+    pub fn index(&self, x: u16, y: u16) -> Option<usize> {
+        if x < self.width && y < self.height {
+            Some(usize::from(y) * usize::from(self.width) + usize::from(x))
+        } else {
+            None
+        }
+    }
+
+    /// Returns a shared reference to the tile at `(x, y)`, or `None` if out of bounds.
+    pub fn get(&self, x: u16, y: u16) -> Option<&ShipTile> {
+        self.index(x, y).and_then(|idx| self.tiles.get(idx))
+    }
+
+    /// Returns a mutable reference to the tile at `(x, y)`, or `None` if out of bounds.
+    pub fn get_mut(&mut self, x: u16, y: u16) -> Option<&mut ShipTile> {
+        self.index(x, y).and_then(|idx| self.tiles.get_mut(idx))
+    }
+}
+
+/// Hardpoint mount instance attached to a spawned ship hull.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct HardpointMount {
+    pub id: String,
+    pub slot_type: HardpointSlotType,
+    pub grid_pos: GridPos,
+}
+
+/// Authoritative hull metadata component for a spawned ship entity.
+#[derive(Component, Serialize, Deserialize, Debug, Clone)]
+pub struct ShipHull {
+    pub hull_id: String,
+    pub display_name: String,
+    pub manufacturer_id: String,
+    pub hull_class: HullClass,
+    pub base_hull_hp: f32,
+    pub current_hull_hp: f32,
+    pub mass_tons: f32,
+    pub hardpoints: Vec<HardpointMount>,
+}
+
+/// Authoritative installed submodule entity linked to a ship via `PersistentId`.
+#[derive(Component, Serialize, Deserialize, Debug, Clone)]
+pub struct Submodule {
+    pub def_id: String,
+    pub display_name: String,
+    pub manufacturer_id: String,
+    pub category: SubmoduleCategory,
+    pub ship_id: PersistentId,
+    pub grid_pos: GridPos,
+    pub footprint: GridSize,
+    pub power_output_mw: f32,
+    pub power_draw_mw: f32,
+    pub oxygen_generation_per_sec: f32,
+    pub active: bool,
+}
+
 /// Structural category of a single ship interior tile.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TileKind {
     HullWall,
     Floor,
     Corridor,
+    BulkheadDoor,
     Airlock,
     Hardpoint,
+}
+
+impl TileKind {
+    /// Parses a single ASCII layout legend character into a `TileKind`.
+    pub fn from_layout_char(ch: char) -> Option<Self> {
+        match ch {
+            '#' => Some(Self::HullWall),
+            '.' => Some(Self::Floor),
+            '=' => Some(Self::Corridor),
+            '+' => Some(Self::BulkheadDoor),
+            'A' => Some(Self::Airlock),
+            'H' => Some(Self::Hardpoint),
+            _ => None,
+        }
+    }
 }
 
 /// Per-tile physical, atmospheric, power, and persistent scar state.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ShipTile {
     pub kind: TileKind,
+    #[serde(default)]
+    pub door_open: bool,
     pub oxygen_pct: f32,
     pub fire_intensity: f32,
     pub power_connected: bool,

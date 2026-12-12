@@ -1,7 +1,37 @@
 //! Authoritative simulation resources for Project Horizon.
 
+pub mod catalog;
+
+pub use crate::components::{HullClass, SubmoduleCategory};
+pub use catalog::{
+    BrandSynergy, CrewRecommendation, DataLoadError, DataRegistry, FactoryLoadoutEntry,
+    HardpointDef, HullDef, ManufacturerDef, NonMatchingPenalty, SubmoduleDef, validate_asset_path,
+};
+
+use crate::components::PersistentId;
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
+
+/// Monotonic generator for `PersistentId` values across ships, submodules, and crew.
+#[derive(Resource, Serialize, Deserialize, Debug, Clone)]
+pub struct PersistentIdGenerator {
+    pub next_id: u64,
+}
+
+impl Default for PersistentIdGenerator {
+    fn default() -> Self {
+        Self { next_id: 1 }
+    }
+}
+
+impl PersistentIdGenerator {
+    /// Allocates the next unique `PersistentId`.
+    pub fn allocate(&mut self) -> PersistentId {
+        let id = PersistentId(self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+}
 
 /// Authoritative simulation clock supporting tactical pause and 1x/4x/16x time compression.
 #[derive(Resource, Serialize, Deserialize, Debug, Clone)]

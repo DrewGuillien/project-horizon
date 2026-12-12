@@ -1,6 +1,13 @@
 //! Fixed-timestep simulation systems and plugin registration.
 
-use crate::resources::SimClock;
+pub mod spawner;
+
+pub use spawner::{
+    STARTER_HULL_ID, SpawnShipError, load_catalog_startup_system, spawn_ship,
+    spawn_starter_ship_startup_system,
+};
+
+use crate::resources::{PersistentIdGenerator, SimClock};
 use bevy::prelude::*;
 
 /// Registers authoritative simulation resources and fixed-timestep systems.
@@ -9,6 +16,15 @@ pub struct SimPlugin;
 impl Plugin for SimPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SimClock>()
+            .init_resource::<PersistentIdGenerator>()
+            .add_systems(
+                Startup,
+                (
+                    load_catalog_startup_system,
+                    spawn_starter_ship_startup_system,
+                )
+                    .chain(),
+            )
             .add_systems(FixedUpdate, advance_sim_clock);
     }
 }

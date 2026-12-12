@@ -1,0 +1,31 @@
+[
+    (
+        id: "aegis_mule_mk1",
+        display_name: "Aegis-Vanguard 'Mule' Mk.I Courier",
+        manufacturer_id: "aegis_vanguard",
+        hull_class: LightCourier,
+        recommended_crew: (min: 3, optimal: 5, max_life_support_rating: 6),
+        base_hull_hp: 450.0,
+        mass_tons: 180.0,
+        grid_size: (width: 10, height: 6),
+        layout: [
+            "##########",
+            "#..#.#...#",
+            "H..+===+.H",
+            "H..#=...##",
+            "#..+=...##",
+            "####A#####",
+        ],
+        hardpoints: [
+            (id: "hp_nose_1", slot_type: SmallWeapon, grid_pos: (9, 2)),
+            (id: "hp_engine_1", slot_type: MainThruster, grid_pos: (0, 2)),
+            (id: "hp_engine_2", slot_type: MainThruster, grid_pos: (0, 3)),
+        ],
+        factory_loadout: [
+            (submodule_id: "aegis_reactor_s1", grid_pos: (2, 2)),
+            (submodule_id: "aegis_lifesupport_s1", grid_pos: (4, 1)),
+            (submodule_id: "med_autodoc_basic", grid_pos: (6, 1)),
+            (submodule_id: "cargo_rack_standard", grid_pos: (5, 3)),
+        ],
+    ),
+]
