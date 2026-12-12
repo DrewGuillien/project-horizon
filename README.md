@@ -34,3 +34,15 @@ cargo clippy --all-targets -- -D warnings
 cargo test --workspace
 cargo run
 ```
+
+## Unattended Desktop Sprint Setup (Windows)
+
+For reliable 2–3 hour autonomous `/sprint` runs without laptop sleep disconnects or AMOLED burn-in:
+
+1. Clone on your desktop and configure the MSVC toolchain once:
+   ```powershell
+   rustup default stable-x86_64-pc-windows-msvc
+   gh auth login
+   ```
+2. Prevent Windows AC sleep during the run (`powercfg /change standby-timeout-ac 0`) and dim/turn off the monitor after starting `/sprint 2h go`.
+3. When approving `gh` commands, prefix-safe single-command shapes (`gh pr create --body-file ...`, `gh pr edit ...`, `gh pr merge ...`) are handled centrally by the Coordinator so "Allow always" carries over across PRs.

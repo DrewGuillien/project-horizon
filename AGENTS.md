@@ -27,7 +27,11 @@ Design and backlog planning are decoupled from time-boxed autonomous execution a
 3. **Branch & Build Safety:**
    - Run implementers (`impl-ecs`, `impl-ui`, `impl-art`) sequentially on the main workspace **or** give parallel implementers isolated `Workspace: "branch"` copies sharing `CARGO_TARGET_DIR` so Bevy is not recompiled from scratch per branch and `git checkout` calls never collide.
 4. **Time-Box Cutoff Safety:** During `/sprint`, enforce soft time-box cutoffs **only between issues** (after a PR merges or fails cleanly). Never leave half-implemented edits on dirty branches when time runs out.
-5. **Windows Tooling:** Use PowerShell syntax (`scripts/init-github-labels.ps1`) when bootstrapping GitHub labels on Windows. Run `gh` and `git push` commands individually rather than chaining them into offline build steps.
+5. **Windows & Prefix-Safe GitHub Tooling:**
+   - Use PowerShell (`scripts/init-github-labels.ps1`) when bootstrapping GitHub labels on Windows.
+   - **Centralize `gh` Writes in the Coordinator:** Implementers push their branch and return PR notes/verification; read-only leaf reviewers inspect local `git diff main...<branch>` and return structured verdicts; **only the Coordinator** executes `gh` write/network commands (`gh issue edit`, `gh pr create`, `gh pr review`, `gh pr edit`, `gh pr merge`) so unattended subagents never stall on permission prompts.
+   - **Prefix-Safe `gh` Command Shapes:** Run each `gh` command individually (never chain with `;`) and pass multi-line bodies via `--body-file <scratch-file>` instead of inline multi-line `--body "..."` strings so prefix-based "Allow always" rules persist across PRs.
+   - **Issue Label Hygiene:** Strip `status:review` when a PR squash-merges and closes an issue, and clear stale `wave:*` labels at the start of each new `/sprint`.
 
 ## Tiered PR Review Gates
 

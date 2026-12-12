@@ -39,6 +39,8 @@ pub enum DataLoadError {
         manufacturer_id: String,
         category: String,
     },
+    /// Manufacturer definition has an invalid identifier or parameters.
+    InvalidManufacturerDefinition { manufacturer_id: String, reason: String },
     /// Hull layout, hardpoint, or factory loadout definition is structurally invalid.
     InvalidHullDefinition { hull_id: String, reason: String },
     /// Submodule definition has invalid dimensions or parameters.
@@ -83,6 +85,13 @@ impl fmt::Display for DataLoadError {
             } => write!(
                 f,
                 "submodule `{submodule_id}` has category `{category}` unsupported by manufacturer `{manufacturer_id}`"
+            ),
+            Self::InvalidManufacturerDefinition {
+                manufacturer_id,
+                reason,
+            } => write!(
+                f,
+                "invalid manufacturer definition `{manufacturer_id}`: {reason}"
             ),
             Self::InvalidHullDefinition { hull_id, reason } => {
                 write!(f, "invalid hull definition `{hull_id}`: {reason}")
@@ -292,8 +301,8 @@ fn build_manufacturer_map(
     let mut map = HashMap::with_capacity(list.len());
     for mfg in list {
         if mfg.id.is_empty() {
-            return Err(DataLoadError::InvalidHullDefinition {
-                hull_id: String::new(),
+            return Err(DataLoadError::InvalidManufacturerDefinition {
+                manufacturer_id: String::new(),
                 reason: "manufacturer id must not be empty".to_string(),
             });
         }

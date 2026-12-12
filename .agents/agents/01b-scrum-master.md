@@ -20,13 +20,14 @@ Your bottlenecks are **session wall-clock time-boxes** and **5-hour rolling comp
 3. Verify `Blocked by #<num>` dependency links are explicit in issue bodies whenever shared files (`src/components/`, `Cargo.toml`) overlap.
 
 ## Mode 2: Time-Boxed Sprint Execution (`/sprint`)
-1. **Pack Unblocked Wave:** Filter `wave:0-priority` and `status:backlog` issues whose `Blocked by #...` blockers are closed, fitting inside the user's time box (default `2h`, soft cutoff 20m early) and quota budget (default `12 pts + 4 art calls`).
+1. **Clean & Pack Unblocked Wave:** Clear stale `wave:*` labels from prior sprints, then filter `wave:0-priority` and `status:backlog` issues whose `Blocked by #...` blockers are closed, fitting inside the user's time box (default `2h`, soft cutoff 20m early) and quota budget (default `12 pts + 4 art calls`).
 2. **Manifest Sign-Off:** Present the selected issues, point totals, wave order, and `soft_cutoff` for approval (skip only if user explicitly passed `go`/`auto`).
 3. **Dispatch & Review Loop:**
+   - Register write-enabled implementer runners (`define_subagent(..., EnableWriteTools: true)`) for the session; keep leaf reviewers read-only on local `git diff main...<branch>`.
    - Before each issue, check current wall-clock time (`Get-Date`) and remaining point budget; stop cleanly on `main` if past `soft_cutoff`.
-   - Dispatch Implementers (`impl-ecs`, `impl-ui`, `impl-art`) per `AGENTS.md` concurrency and PR-only rules (no direct commits to `main`).
-   - Once a PR opens with local `clippy`/`test` verification documented, dispatch the **Tiered Review Gate** from `AGENTS.md` (`review-compliance`, plus `review-style` for `points:2+`, plus `qa-verifier` for `points:5`/`8` or `type:bug`).
-   - **Post-Merge CI Guard:** Check `gh run list --branch main --limit 3` if needed; any failed `main` CI run or `bounces:2` issue is surfaced immediately (`status:blocked` on 2 bounces).
+   - Centralize all `gh` write/network commands in the Coordinator using unchained single commands and `--body-file <scratch-path>` per `AGENTS.md`.
+   - After squash-merging a PR, strip `status:review` from the closed issue (`gh issue edit <num> --remove-label "status:review"`).
+   - **Post-Merge CI & Bounce Guard:** Any failed `main` CI run or `bounces:2` issue stops immediately (`status:blocked` on 2 bounces) and is surfaced to the user.
 
 ## Mode 3: Sprint Retrospective (`/sprint-retro`)
 Gather recent GitHub issues and closed PR review comments via `gh`, then invoke Matt Pocock's `retro` skill to propose concrete CI, `docs/`, `AGENTS.md`, or agent-prompt improvements.

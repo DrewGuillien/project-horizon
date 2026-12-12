@@ -5,9 +5,11 @@ edition = "2024"
 
 [dependencies]
 bevy = "0.20.1"
-bincode = { version = "2.0.1", features = ["serde"] }
 ron = "0.12.3"
 serde = { version = "1.0.230", features = ["derive"] }
+
+[dev-dependencies]
+bincode = { version = "2.0.1", features = ["serde"] }
 
 [profile.dev.package."*"]
 opt-level = 1
