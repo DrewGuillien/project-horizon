@@ -265,6 +265,7 @@ fn all_tile_kinds_door_states_and_submodules_have_distinct_silhouettes() {
             power_draw_mw: 1.0,
             oxygen_generation_per_sec: 0.0,
             active: true,
+            health: 100.0,
         };
         let sub_spec = submodule_visual_spec(&sub);
         assert!(

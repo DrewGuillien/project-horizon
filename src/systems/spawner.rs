@@ -126,6 +126,7 @@ pub fn spawn_ship(
                 power_draw_mw: sub_def.power_draw_mw,
                 oxygen_generation_per_sec: sub_def.oxygen_generation_per_sec,
                 active: true,
+                health: 100.0,
             },
         ));
     }

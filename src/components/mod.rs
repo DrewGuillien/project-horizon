@@ -114,6 +114,10 @@ pub struct ShipHull {
     pub hardpoints: Vec<HardpointMount>,
 }
 
+fn default_submodule_health() -> f32 {
+    100.0
+}
+
 /// Authoritative installed submodule entity linked to a ship via `PersistentId`.
 #[derive(Component, Serialize, Deserialize, Debug, Clone)]
 pub struct Submodule {
@@ -128,6 +132,8 @@ pub struct Submodule {
     pub power_draw_mw: f32,
     pub oxygen_generation_per_sec: f32,
     pub active: bool,
+    #[serde(default = "default_submodule_health")]
+    pub health: f32,
 }
 
 /// Structural category of a single ship interior tile.
