@@ -67,7 +67,7 @@ fn is_structural_sealed(kind: TileKind) -> bool {
 }
 
 #[inline]
-fn sanitize_pct(val: f32) -> f32 {
+pub(crate) fn sanitize_pct(val: f32) -> f32 {
     if val.is_finite() {
         val.clamp(0.0, 100.0)
     } else {
@@ -76,7 +76,7 @@ fn sanitize_pct(val: f32) -> f32 {
 }
 
 #[inline]
-fn sanitize_nonneg(val: f32) -> f32 {
+pub(crate) fn sanitize_nonneg(val: f32) -> f32 {
     if val.is_finite() {
         val.max(0.0)
     } else {
@@ -85,7 +85,7 @@ fn sanitize_nonneg(val: f32) -> f32 {
 }
 
 /// Invokes `f(n_idx)` for each in-bounds orthogonal neighbor of `(x, y)`.
-fn for_each_cardinal_neighbor(
+pub(crate) fn for_each_cardinal_neighbor(
     x: usize,
     y: usize,
     width: usize,
@@ -106,18 +106,16 @@ fn for_each_cardinal_neighbor(
     }
 }
 
-/// `FixedUpdate` system advancing atmosphere diffusion, vacuum venting, and fire cellular
-/// automata across all `ShipInteriorGrid` entities, scaled by `SimClock::effective_scale()`.
-pub fn atmosphere_and_fire_system(
-    time: Res<Time<Fixed>>,
-    clock: Res<SimClock>,
-    config: Res<AtmosphereFireConfig>,
-    mut grids: Query<&mut ShipInteriorGrid>,
-) {
+/// Computes the deterministic substep count and per-substep delta time for `FixedUpdate`.
+pub(crate) fn compute_sim_substeps(
+    time: &Time<Fixed>,
+    clock: &SimClock,
+    config: &AtmosphereFireConfig,
+) -> Option<(u32, f32)> {
     let scale = clock.effective_scale();
     let base_dt = time.delta_secs_f64();
     if !scale.is_finite() || !base_dt.is_finite() || scale <= 0.0 || base_dt <= 0.0 {
-        return;
+        return None;
     }
 
     // Substep by the 1x timestep (capped at max_substep_secs) so 1x, 4x, and 16x
@@ -132,8 +130,22 @@ pub fn atmosphere_and_fire_system(
     let total_steps = scale_steps.saturating_mul(sub_per_base).max(1);
     let step_dt = (base_dt * scale / f64::from(total_steps)) as f32;
     if !step_dt.is_finite() || step_dt <= 0.0 {
-        return;
+        return None;
     }
+    Some((total_steps, step_dt))
+}
+
+/// `FixedUpdate` system advancing atmosphere diffusion, vacuum venting, and fire cellular
+/// automata across all `ShipInteriorGrid` entities, scaled by `SimClock::effective_scale()`.
+pub fn atmosphere_and_fire_system(
+    time: Res<Time<Fixed>>,
+    clock: Res<SimClock>,
+    config: Res<AtmosphereFireConfig>,
+    mut grids: Query<&mut ShipInteriorGrid>,
+) {
+    let Some((total_steps, step_dt)) = compute_sim_substeps(&time, &clock, &config) else {
+        return;
+    };
 
     for mut grid in &mut grids {
         for _ in 0..total_steps {

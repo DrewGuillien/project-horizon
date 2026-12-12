@@ -1,10 +1,15 @@
 //! Fixed-timestep simulation systems and plugin registration.
 
 pub mod atmosphere;
+pub mod power;
 pub mod spawner;
 
 pub use atmosphere::{
     AtmosphereFireConfig, atmosphere_and_fire_system, is_tile_permeable, step_atmosphere_and_fire,
+};
+pub use power::{
+    interior_atmosphere_and_life_support_system, power_flood_fill_system, recompute_ship_power,
+    step_life_support,
 };
 pub use spawner::{
     STARTER_HULL_ID, SpawnShipError, load_catalog_startup_system, spawn_ship,
@@ -32,7 +37,12 @@ impl Plugin for SimPlugin {
             )
             .add_systems(
                 FixedUpdate,
-                (advance_sim_clock, atmosphere_and_fire_system).chain(),
+                (
+                    advance_sim_clock,
+                    power_flood_fill_system,
+                    interior_atmosphere_and_life_support_system,
+                )
+                    .chain(),
             );
     }
 }
