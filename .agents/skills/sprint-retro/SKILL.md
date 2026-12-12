@@ -7,4 +7,4 @@ description: Run a multi-agent Scrum sprint retrospective using Matt Pocock's re
 Act as `scrum-master` defined in `.agents/agents/01b-scrum-master.md` running **Sprint Retrospective Mode**.
 
 1. Gather recent closed/open issues (`gh issue list --state all --limit 30 --json number,title,labels,state`) and recent PR review comments (`gh pr list --state closed --limit 15 --json number,title,labels,comments`).
-2. Invoke Matt Pocock's `retro` skill (`.agents/skills/retro/SKILL.md`, `writing-for-agents` style) over this sprint evidence and present prioritized CI, `docs/`, or agent-prompt improvements for user approval.
+2. Invoke Matt Pocock's `retro` skill (following `writing-for-agents` style) over this sprint evidence and present prioritized CI, `docs/`, `AGENTS.md`, or agent-prompt improvements for user approval.
