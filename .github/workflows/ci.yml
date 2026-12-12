@@ -31,7 +31,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux audio/window system deps for Bevy
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev
+        run: sudo apt-get update && sudo apt-get install -y g++ pkg-config libasound2-dev libudev-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libwayland-dev libxkbcommon-dev
       - name: Clippy lint check
         run: cargo clippy --all-targets -- -D warnings
       - name: Run full test suite
