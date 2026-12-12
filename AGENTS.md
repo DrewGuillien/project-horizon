@@ -3,6 +3,7 @@
 **Project:** Persistent spacefaring ship & crew management RPG in Rust + Bevy (`0.20.1`), `serde`, and RON.
 **Human Role:** Lead Game Designer & Playtester.
 **Design & Architecture Anchors:** `DESIGN_SPEC.md`, `GLOSSARY.md`, `docs/ARCHITECTURE.md`, `docs/ART_BIBLE.md`, `docs/UX_ACCESSIBILITY.md`.
+**External Skill Prerequisite:** Requires the **Matt Pocock Skills** Antigravity plugin (dependency map in `README.md`).
 
 ## Two-Track Operating Model
 

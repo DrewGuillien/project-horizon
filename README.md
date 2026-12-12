@@ -10,8 +10,22 @@ Persistent spacefaring ship and crew management RPG built with Rust + Bevy ECS, 
 - `assets/` — Data-driven `.ron` definitions (`data/`), 2D sprites (`sprites/`), and shaders (`shaders/`)
 - `src/` — ECS components (`components/`), resources (`resources/`), simulation systems (`systems/`), and RTwP UI (`ui/`)
 - `AGENTS.md` — Two-track agent workflow, time-boxed `/sprint` rules, and tiered PR gates
-- `.agents/` — Workflow skills (`/design`, `/playtest`, `/sprint`, `/bug`, `/sprint-retro`), `multi-role-council`, Matt Pocock skills, and role definitions (`agents/`)
+- `.agents/` — Project Horizon workflow skills (`/design`, `/playtest`, `/sprint`, `/bug`, `/sprint-retro`), `multi-role-council`, and role definitions (`agents/`)
 - `scripts/init-github-labels.ps1` (and `.sh`) — Bootstraps Scrum, quota, wave, and PR review gate labels on GitHub
+
+## External Skill Dependencies (`Matt Pocock Skills` Plugin)
+
+Project Horizon avoids duplicating Matt Pocock's skills inside `.agents/skills/` and instead relies on the **Matt Pocock Skills** Antigravity plugin being enabled:
+
+| External Skill | Used By | Purpose |
+|---|---|---|
+| `grill-with-docs`, `grilling`, `to-spec` | `/design`, `exec-producer` | Dependency-driven design interviews, `GLOSSARY.md` / ADR updates, and `DESIGN_SPEC.md` edits |
+| `domain-modeling`, `codebase-design` | `lead-dev`, `exec-producer`, `GLOSSARY.md` | Ubiquitous domain language and deep ECS module boundaries |
+| `to-tickets`, `wayfinder` | `scrum-master` | Splitting oversized (>8 pt) issues into atomic vertical slices |
+| `tdd`, `diagnosing-bugs` | `/bug`, `impl-ecs` | Test-first feature loops and failing regression reproduction |
+| `retro`, `writing-for-agents` | `/sprint-retro`, `scrum-master` | Evidence-based sprint retrospectives and prompt/doc refinements |
+| `prototype` | `AGENTS.md` (Prototype Track) | Throwaway game-feel spikes before committing mechanics to `DESIGN_SPEC.md` |
+| `code-review` | `review-style`, `review-compliance` | Referenced only by guardrail (leaf reviewers never invoke `/code-review` recursively) |
 
 ## Commands
 
