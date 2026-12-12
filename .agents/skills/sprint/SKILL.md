@@ -13,12 +13,14 @@ Act as `scrum-master` (`.agents/agents/01b-scrum-master.md`) in **Time-Boxed Spr
 - **Auto-Start Flag:** If user writes `go` or `auto`, skip the manifest pause after packing.
 
 ## Execution Loop
-1. **Pack Unblocked Wave:** Query `gh issue list --state open --json number,title,body,labels`. Prioritize `wave:0-priority` bugs first, then `status:backlog` issues whose `Blocked by #...` dependencies are closed. Fit inside both the time box and quota budget; score any unscored issues first.
-2. **Go / No-Go Manifest:** Present the selected issues, point totals, wave order, and `soft_cutoff` time. Pause for approval unless `go`/`auto` was specified.
-3. **Dispatch & Verify Per Issue:**
-   - Check current time (`Get-Date`) and remaining point budget **before** starting each issue. If past `soft_cutoff` or budget is exhausted, stop cleanly on `main` and jump to Step 4.
-   - Dispatch the matching Implementer (`impl-ecs`, `impl-ui`, or `impl-art`) per `AGENTS.md` concurrency and PR-only rules. Confirm local `cargo clippy --all-targets -- -D warnings` and `cargo test --workspace` pass and are documented in the PR body before review.
-   - Dispatch the **Tiered Review Gate** from `AGENTS.md` (`review-compliance`, plus `review-style` for `points:2+`, plus `qa-verifier` for `points:5`/`8` or `type:bug`).
-   - Enforce `bounces:2`: if any issue hits 2 review bounces, mark `status:blocked`, stop that branch, and surface it in the summary.
-   - On all required review approvals, `review-compliance` squash-merges the PR (which triggers the 3-OS `main` CI workflow) and auto-closes the issue; sync local `main` before starting the next issue.
-4. **Sprint Summary:** Report merged PRs, closed issues, blocked/deferred items, and elapsed time vs. point budget.
+1. **Clean & Pack Unblocked Wave:** Query `gh issue list --state open --json number,title,body,labels`. Clear any stale `wave:*` labels from prior sprints, then prioritize `wave:0-priority` bugs first and `status:backlog` issues whose `Blocked by #...` dependencies are closed. Fit inside both the time box and quota budget; score any unscored issues first.
+2. **Register Write-Enabled Implementer Runners:** Because `.agents/agents/*.md` workspace agents default to read-only tools, use `define_subagent` with `EnableWriteTools: true` for active implementer types (`impl-ecs-exec`, `impl-ui-exec`, `impl-art-exec`). Keep leaf reviewers (`review-style`, `review-compliance`, `qa-verifier`) read-only inspecting local `git diff main...<branch>`.
+3. **Go / No-Go Manifest:** Present the selected issues, point totals, wave order, and `soft_cutoff` time. Pause for approval unless `go`/`auto` was specified.
+4. **Dispatch & Verify Per Issue:**
+   - Check current time (`Get-Date`) and remaining point budget **before** starting each issue. If past `soft_cutoff` or budget is exhausted, stop cleanly on `main` and jump to Step 5.
+   - Coordinator updates the issue label (`status:in-progress`), then dispatches the matching write-enabled Implementer (`impl-ecs-exec`, `impl-ui-exec`, or `impl-art-exec`) per `AGENTS.md` concurrency and PR-only rules. Implementers pass `cargo clippy --all-targets -- -D warnings` and `cargo test --workspace` locally, push `feat/issue-<num>`, and write PR notes to a scratch file.
+   - Coordinator opens the PR via `gh pr create --title "..." --body-file <path>` (prefix-safe, unchained) and marks the issue `status:review`.
+   - Dispatch the **Tiered Review Gate** from `AGENTS.md` (`review-compliance`, plus `review-style` for `points:2+`, plus `qa-verifier` for `points:5`/`8` or `type:bug`). Reviewers inspect local `git diff main...feat/issue-<num>` + changed files and return structured verdicts to the Coordinator.
+   - Coordinator posts review comments/labels (`gh pr review --body-file ...`, `gh pr edit --add-label ...`). If `changes-requested`, increment bounce label (`bounces:1` -> `bounces:2`); at `bounces:2`, mark `status:blocked`, stop that branch, and surface it in the summary.
+   - On all required approvals, Coordinator runs `gh pr merge <pr> --squash --delete-branch`, strips `status:review` from the closed issue (`gh issue edit <num> --remove-label "status:review"`), and syncs local `main` before starting the next issue.
+5. **Sprint Summary:** Report merged PRs, closed issues, blocked/deferred items, and elapsed time vs. point budget.
