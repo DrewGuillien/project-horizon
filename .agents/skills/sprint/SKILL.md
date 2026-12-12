@@ -17,8 +17,8 @@ Act as `scrum-master` (`.agents/agents/01b-scrum-master.md`) in **Time-Boxed Spr
 2. **Go / No-Go Manifest:** Present the selected issues, point totals, wave order, and `soft_cutoff` time. Pause for approval unless `go`/`auto` was specified.
 3. **Dispatch & Verify Per Issue:**
    - Check current time (`Get-Date`) and remaining point budget **before** starting each issue. If past `soft_cutoff` or budget is exhausted, stop cleanly on `main` and jump to Step 4.
-   - Dispatch the matching Implementer (`impl-ecs`, `impl-ui`, or `impl-art`) per `AGENTS.md` concurrency rules. Confirm local `cargo clippy --all-targets -- -D warnings` and `cargo test --workspace` pass before PR creation.
-   - Monitor CI (`gh pr checks <pr>`) and dispatch the **Tiered Review Gate** from `AGENTS.md` (`review-compliance`, plus `review-style` for `points:2+`, plus `qa-verifier` for `points:5`/`8` or `type:bug`).
+   - Dispatch the matching Implementer (`impl-ecs`, `impl-ui`, or `impl-art`) per `AGENTS.md` concurrency and PR-only rules. Confirm local `cargo clippy --all-targets -- -D warnings` and `cargo test --workspace` pass and are documented in the PR body before review.
+   - Dispatch the **Tiered Review Gate** from `AGENTS.md` (`review-compliance`, plus `review-style` for `points:2+`, plus `qa-verifier` for `points:5`/`8` or `type:bug`).
    - Enforce `bounces:2`: if any issue hits 2 review bounces, mark `status:blocked`, stop that branch, and surface it in the summary.
-   - On all required approvals + green CI, `review-compliance` squash-merges and auto-closes the issue; sync local `main` before starting the next issue.
+   - On all required review approvals, `review-compliance` squash-merges the PR (which triggers the 3-OS `main` CI workflow) and auto-closes the issue; sync local `main` before starting the next issue.
 4. **Sprint Summary:** Report merged PRs, closed issues, blocked/deferred items, and elapsed time vs. point budget.

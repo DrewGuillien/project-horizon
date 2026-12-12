@@ -19,18 +19,20 @@ Design and backlog planning are decoupled from time-boxed autonomous execution a
 
 ## Execution & Concurrency Rules (Windows + Rust/Bevy)
 
-1. **Mandatory Pre-Push Gate (Matches CI):** Every branch modifying Rust code or `.ron` assets must pass both checks locally before pushing or opening a PR:
+1. **PR-Only Implementation Rule (No Direct Commits to `main`):** Every implemented issue, feature, bugfix, or batched playtest pass **must** be developed on a dedicated branch (`feat/issue-<num>`, `fix/issue-<num>`, or `playtest/session-<YYYYMMDD>`) and opened as a **GitHub Pull Request** against `main`—even for solo or `points:1` changes—so every change has an inspectable `git diff` and review trail.
+2. **Mandatory Pre-PR Local Gate (Replaces Per-PR CI):** Because GitHub Actions CI runs on **merges to `main`** (not every PR push), every branch modifying Rust code or `.ron` assets must pass both checks locally **before** opening or updating a PR, and record the result under `## Verification` in the PR body:
    - `cargo clippy --all-targets -- -D warnings`
    - `cargo test --workspace`
-2. **Branch & Build Safety:**
+3. **Branch & Build Safety:**
    - Run implementers (`impl-ecs`, `impl-ui`, `impl-art`) sequentially on the main workspace **or** give parallel implementers isolated `Workspace: "branch"` copies sharing `CARGO_TARGET_DIR` so Bevy is not recompiled from scratch per branch and `git checkout` calls never collide.
-3. **Time-Box Cutoff Safety:** During `/sprint`, enforce soft time-box cutoffs **only between issues** (after a PR merges or fails cleanly). Never leave half-implemented edits on dirty branches when time runs out.
-4. **Windows Tooling:** Use PowerShell syntax (`scripts/init-github-labels.ps1`) when bootstrapping GitHub labels on Windows. Run `gh` and `git push` commands individually rather than chaining them into offline build steps.
+4. **Time-Box Cutoff Safety:** During `/sprint`, enforce soft time-box cutoffs **only between issues** (after a PR merges or fails cleanly). Never leave half-implemented edits on dirty branches when time runs out.
+5. **Windows Tooling:** Use PowerShell syntax (`scripts/init-github-labels.ps1`) when bootstrapping GitHub labels on Windows. Run `gh` and `git push` commands individually rather than chaining them into offline build steps.
 
 ## Tiered PR Review Gates
 
 Scale review overhead to risk so small tuning PRs do not burn sprint quota:
-- **`points:1` (`.ron` balance, docs, minor UI copy/style):** Green CI + `review-compliance` (`compliance:approved`).
-- **`points:2` (`type:feature`):** Green CI + `review-style` (`style:approved`) + `review-compliance` (`compliance:approved`).
-- **`points:5`, `points:8`, or `type:bug`:** Green CI + `review-style` + `review-compliance` + `qa-verifier` (`qa:approved`).
+- **`points:1` (`.ron` balance, docs, minor UI copy/style):** Passing local pre-flight in PR body + `review-compliance` (`compliance:approved`).
+- **`points:2` (`type:feature`):** Passing local pre-flight + `review-style` (`style:approved`) + `review-compliance` (`compliance:approved`).
+- **`points:5`, `points:8`, or `type:bug`:** Passing local pre-flight + `review-style` + `review-compliance` + `qa-verifier` (`qa:approved`).
+- **Post-Merge 3-OS CI:** GitHub Actions runs `ubuntu-latest`, `windows-latest`, and `macos-latest` on every merge to `main`. If `main` turns red, queue a `wave:0-priority` `/bug` PR immediately.
 - **Circuit Breaker (`bounces:2`):** Any issue failing review twice receives `status:blocked` and stops immediately for human input.

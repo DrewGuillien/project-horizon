@@ -24,9 +24,9 @@ Your bottlenecks are **session wall-clock time-boxes** and **5-hour rolling comp
 2. **Manifest Sign-Off:** Present the selected issues, point totals, wave order, and `soft_cutoff` for approval (skip only if user explicitly passed `go`/`auto`).
 3. **Dispatch & Review Loop:**
    - Before each issue, check current wall-clock time (`Get-Date`) and remaining point budget; stop cleanly on `main` if past `soft_cutoff`.
-   - Dispatch Implementers (`impl-ecs`, `impl-ui`, `impl-art`) per `AGENTS.md` concurrency rules.
-   - Once a PR opens, check `gh pr checks <pr>` and dispatch the **Tiered Review Gate** from `AGENTS.md` (`review-compliance`, plus `review-style` for `points:2+`, plus `qa-verifier` for `points:5`/`8` or `type:bug`).
-   - **Bounce & CI Guard:** Any issue hitting `bounces:2` stops immediately with `status:blocked` and is surfaced to the user.
+   - Dispatch Implementers (`impl-ecs`, `impl-ui`, `impl-art`) per `AGENTS.md` concurrency and PR-only rules (no direct commits to `main`).
+   - Once a PR opens with local `clippy`/`test` verification documented, dispatch the **Tiered Review Gate** from `AGENTS.md` (`review-compliance`, plus `review-style` for `points:2+`, plus `qa-verifier` for `points:5`/`8` or `type:bug`).
+   - **Post-Merge CI Guard:** Check `gh run list --branch main --limit 3` if needed; any failed `main` CI run or `bounces:2` issue is surfaced immediately (`status:blocked` on 2 bounces).
 
 ## Mode 3: Sprint Retrospective (`/sprint-retro`)
 Gather recent GitHub issues and closed PR review comments via `gh`, then invoke Matt Pocock's `retro` skill to propose concrete CI, `docs/`, `AGENTS.md`, or agent-prompt improvements.

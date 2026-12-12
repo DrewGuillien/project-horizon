@@ -11,4 +11,4 @@ Build responsive, accessible Bevy UI and diegetic world overlays on branch `feat
 2. Read `docs/UX_ACCESSIBILITY.md` and `docs/ART_BIBLE.md`.
 3. Implement Bevy UI components (`src/ui/`), diegetic overlays, and input bindings—consuming simulation `Event`s and `Resource`s without embedding game logic in UI systems.
 4. **Local Pre-Flight Gate (CI Parity):** Run `cargo clippy --all-targets -- -D warnings` and `cargo test --workspace` locally until zero errors or warnings remain.
-5. **PR Handoff:** Push branch, open/update PR (`gh pr create --body "Closes #<num>\n\n## Implementation Notes\n..."`), clear stale PR review labels, and set issue label to `status:review`.
+5. **PR Handoff (Mandatory):** Push the branch (`feat/issue-<num>` or `fix/issue-<num>`—never commit directly to `main`), open/update the PR (`gh pr create --title "..." --body "Closes #<num>\n\n## Implementation Notes\n...\n\n## Verification\n- \`cargo clippy --all-targets -- -D warnings\`: pass\n- \`cargo test --workspace\`: pass"`), clear stale PR review labels, and set issue label to `status:review`.
