@@ -1,7 +1,11 @@
 //! Fixed-timestep simulation systems and plugin registration.
 
+pub mod atmosphere;
 pub mod spawner;
 
+pub use atmosphere::{
+    AtmosphereFireConfig, atmosphere_and_fire_system, is_tile_permeable, step_atmosphere_and_fire,
+};
 pub use spawner::{
     STARTER_HULL_ID, SpawnShipError, load_catalog_startup_system, spawn_ship,
     spawn_starter_ship_startup_system,
@@ -17,6 +21,7 @@ impl Plugin for SimPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SimClock>()
             .init_resource::<PersistentIdGenerator>()
+            .init_resource::<AtmosphereFireConfig>()
             .add_systems(
                 Startup,
                 (
@@ -25,7 +30,10 @@ impl Plugin for SimPlugin {
                 )
                     .chain(),
             )
-            .add_systems(FixedUpdate, advance_sim_clock);
+            .add_systems(
+                FixedUpdate,
+                (advance_sim_clock, atmosphere_and_fire_system).chain(),
+            );
     }
 }
 
