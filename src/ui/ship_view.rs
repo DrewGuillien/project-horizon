@@ -453,6 +453,7 @@ pub struct TileVisualSlot {
     pub open_parts: Vec<Entity>,
     pub closed_parts: Vec<Entity>,
     pub conduit: Option<Entity>,
+    pub conduit_severed_parts: Vec<Entity>,
     pub low_o2_badge: Entity,
     pub fire_badge: Entity,
     pub breach_badge: Entity,
@@ -552,40 +553,49 @@ pub fn sync_ship_visuals_system(
                 .find(|h| h.grid_pos == GridPos(x, y));
             let spec = tile_visual_spec(tile, hp);
 
-            for &open_e in &slot.open_parts {
-                if let Ok(mut vis) = visibility_query.get_mut(open_e) {
-                    *vis = if tile.door_open {
-                        Visibility::Inherited
-                    } else {
-                        Visibility::Hidden
-                    };
-                }
-            }
-            for &closed_e in &slot.closed_parts {
-                if let Ok(mut vis) = visibility_query.get_mut(closed_e) {
-                    *vis = if tile.door_open {
-                        Visibility::Hidden
-                    } else {
-                        Visibility::Inherited
-                    };
-                }
-            }
+            set_entities_visibility(&mut visibility_query, &slot.open_parts, tile.door_open);
+            set_entities_visibility(&mut visibility_query, &slot.closed_parts, !tile.door_open);
 
-            if let Some(conduit_e) = slot.conduit
-                && let Ok(mut mat) = material_query.get_mut(conduit_e)
-            {
-                mat.0 = match spec.conduit_state {
-                    ConduitState::Powered => assets.conduit_powered_mat.clone(),
-                    ConduitState::Unpowered => assets.conduit_unpowered_mat.clone(),
-                    ConduitState::Severed => assets.conduit_severed_mat.clone(),
-                    ConduitState::None => assets.conduit_unpowered_mat.clone(),
-                };
+            let is_severed = spec.conduit_state == ConduitState::Severed;
+            if let Some(conduit_e) = slot.conduit {
+                set_badge_visibility(&mut visibility_query, conduit_e, !is_severed);
+                if let Ok(mut mat) = material_query.get_mut(conduit_e) {
+                    mat.0 = match spec.conduit_state {
+                        ConduitState::Powered => assets.conduit_powered_mat.clone(),
+                        ConduitState::Unpowered => assets.conduit_unpowered_mat.clone(),
+                        ConduitState::Severed | ConduitState::None => {
+                            assets.conduit_unpowered_mat.clone()
+                        }
+                    };
+                }
             }
+            set_entities_visibility(&mut visibility_query, &slot.conduit_severed_parts, is_severed);
 
             set_badge_visibility(&mut visibility_query, slot.low_o2_badge, spec.low_o2);
             set_badge_visibility(&mut visibility_query, slot.fire_badge, spec.on_fire);
             set_badge_visibility(&mut visibility_query, slot.breach_badge, spec.breached);
             set_badge_visibility(&mut visibility_query, slot.scar_badge, spec.has_deep_scar);
+        }
+    }
+}
+
+fn visibility_from_bool(visible: bool) -> Visibility {
+    if visible {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    }
+}
+
+fn set_entities_visibility(
+    visibility_query: &mut Query<&mut Visibility>,
+    entities: &[Entity],
+    visible: bool,
+) {
+    let target = visibility_from_bool(visible);
+    for &entity in entities {
+        if let Ok(mut vis) = visibility_query.get_mut(entity) {
+            *vis = target;
         }
     }
 }
@@ -596,11 +606,7 @@ fn set_badge_visibility(
     visible: bool,
 ) {
     if let Ok(mut vis) = visibility_query.get_mut(entity) {
-        *vis = if visible {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
+        *vis = visibility_from_bool(visible);
     }
 }
 
@@ -954,24 +960,44 @@ fn spawn_tile_visuals(
         }
     }
 
-    // Conduit indicator strip at bottom-left of tile for powered/unpowered/severed status.
+    // Conduit indicator strip at bottom-left of tile for powered/unpowered status,
+    // replaced by an X-shaped break marker (non-color silhouette) when severed.
+    let mut conduit_severed_parts = Vec::new();
     let conduit = if spec.conduit_state != ConduitState::None {
+        let is_severed = spec.conduit_state == ConduitState::Severed;
         let mat = match spec.conduit_state {
             ConduitState::Powered => assets.conduit_powered_mat.clone(),
-            ConduitState::Unpowered => assets.conduit_unpowered_mat.clone(),
-            ConduitState::Severed => assets.conduit_severed_mat.clone(),
-            ConduitState::None => assets.conduit_unpowered_mat.clone(),
+            ConduitState::Unpowered | ConduitState::Severed | ConduitState::None => {
+                assets.conduit_unpowered_mat.clone()
+            }
         };
-        Some(
-            parent
-                .spawn((
-                    Mesh2d(assets.unit_square.clone()),
-                    MeshMaterial2d(mat),
-                    Transform::from_xyz(center.x - 14.0, center.y - 16.0, Z_CONDUIT)
-                        .with_scale(Vec3::new(12.0, 3.5, 1.0)),
-                ))
-                .id(),
-        )
+        let conduit_center = Vec2::new(center.x - 14.0, center.y - 16.0);
+        let intact_entity = parent
+            .spawn((
+                Mesh2d(assets.unit_square.clone()),
+                MeshMaterial2d(mat),
+                Transform::from_xyz(conduit_center.x, conduit_center.y, Z_CONDUIT)
+                    .with_scale(Vec3::new(12.0, 3.5, 1.0)),
+                visibility_from_bool(!is_severed),
+            ))
+            .id();
+
+        for angle in [std::f32::consts::FRAC_PI_4, -std::f32::consts::FRAC_PI_4] {
+            conduit_severed_parts.push(
+                parent
+                    .spawn((
+                        Mesh2d(assets.unit_square.clone()),
+                        MeshMaterial2d(assets.conduit_severed_mat.clone()),
+                        Transform::from_xyz(conduit_center.x, conduit_center.y, Z_CONDUIT + 0.1)
+                            .with_rotation(Quat::from_rotation_z(angle))
+                            .with_scale(Vec3::new(10.0, 2.5, 1.0)),
+                        visibility_from_bool(is_severed),
+                    ))
+                    .id(),
+            );
+        }
+
+        Some(intact_entity)
     } else {
         None
     };
@@ -983,11 +1009,7 @@ fn spawn_tile_visuals(
             MeshMaterial2d(assets.hazard_low_o2_mat.clone()),
             Transform::from_xyz(center.x - 14.0, center.y + 14.0, Z_HAZARD_OVERLAY)
                 .with_scale(Vec3::new(10.0, 10.0, 1.0)),
-            if spec.low_o2 {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            },
+            visibility_from_bool(spec.low_o2),
         ))
         .id();
 
@@ -997,11 +1019,7 @@ fn spawn_tile_visuals(
             MeshMaterial2d(assets.hazard_fire_mat.clone()),
             Transform::from_xyz(center.x + 14.0, center.y + 14.0, Z_HAZARD_OVERLAY)
                 .with_scale(Vec3::new(12.0, 14.0, 1.0)),
-            if spec.on_fire {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            },
+            visibility_from_bool(spec.on_fire),
         ))
         .id();
 
@@ -1011,11 +1029,7 @@ fn spawn_tile_visuals(
             MeshMaterial2d(assets.hazard_breach_mat.clone()),
             Transform::from_xyz(center.x + 14.0, center.y - 14.0, Z_HAZARD_OVERLAY)
                 .with_scale(Vec3::new(12.0, 12.0, 1.0)),
-            if spec.breached {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            },
+            visibility_from_bool(spec.breached),
         ))
         .id();
 
@@ -1026,11 +1040,7 @@ fn spawn_tile_visuals(
             Transform::from_xyz(center.x, center.y, Z_HAZARD_OVERLAY + 0.1)
                 .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4))
                 .with_scale(Vec3::new(TILE_SIZE * 0.72, 3.5, 1.0)),
-            if spec.has_deep_scar {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            },
+            visibility_from_bool(spec.has_deep_scar),
         ))
         .id();
 
@@ -1038,6 +1048,7 @@ fn spawn_tile_visuals(
         open_parts,
         closed_parts,
         conduit,
+        conduit_severed_parts,
         low_o2_badge,
         fire_badge,
         breach_badge,

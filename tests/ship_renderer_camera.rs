@@ -392,4 +392,65 @@ fn ui_plugin_renders_ship_reacts_to_zoom_and_doors_without_mutating_sim_grid() {
         .map(|&e| *app.world().get::<Visibility>(e).expect("vis") == Visibility::Inherited)
         .collect();
     assert_eq!(closed_vis, HashSet::from([true]));
+
+    // Simulate severing a power conduit on a Corridor tile and verify non-color X-break indicator.
+    let conduit_idx = initial_grid
+        .tiles
+        .iter()
+        .position(|t| t.kind == TileKind::Corridor && t.conduit_intact)
+        .expect("starter ship has at least one intact Corridor conduit");
+
+    {
+        let mut q = app.world_mut().query::<&ShipVisualRoot>();
+        let pre_slot = &q.single(app.world()).expect("one ShipVisualRoot").tile_slots[conduit_idx];
+        let intact_entity = pre_slot.conduit.expect("corridor has conduit entity");
+        assert_eq!(
+            *app.world().get::<Visibility>(intact_entity).expect("vis"),
+            Visibility::Inherited
+        );
+        assert_eq!(pre_slot.conduit_severed_parts.len(), 2);
+        for &break_e in &pre_slot.conduit_severed_parts {
+            assert_eq!(
+                *app.world().get::<Visibility>(break_e).expect("vis"),
+                Visibility::Hidden
+            );
+        }
+    }
+
+    {
+        let mut grid_mut = app
+            .world_mut()
+            .get_mut::<ShipInteriorGrid>(ship_entity)
+            .expect("ship grid mut");
+        grid_mut.tiles[conduit_idx].conduit_intact = false;
+    }
+
+    app.update();
+
+    let post_slot = {
+        let mut q = app.world_mut().query::<&ShipVisualRoot>();
+        q.single(app.world())
+            .expect("one ShipVisualRoot")
+            .tile_slots[conduit_idx]
+            .clone()
+    };
+    let intact_entity = post_slot.conduit.expect("corridor has conduit entity");
+    assert_eq!(
+        *app.world().get::<Visibility>(intact_entity).expect("vis"),
+        Visibility::Hidden,
+        "severed conduit must hide the solid intact bar to show a physical break"
+    );
+    assert_eq!(post_slot.conduit_severed_parts.len(), 2);
+    for &break_e in &post_slot.conduit_severed_parts {
+        assert_eq!(
+            *app.world().get::<Visibility>(break_e).expect("vis"),
+            Visibility::Inherited,
+            "severed conduit must reveal distinct X-break silhouette parts"
+        );
+        let transform = app.world().get::<Transform>(break_e).expect("transform");
+        assert!(
+            transform.rotation.to_euler(EulerRot::XYZ).2.abs() > 0.5,
+            "severed break bar must be angled distinctly from intact horizontal bar"
+        );
+    }
 }
