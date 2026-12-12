@@ -16,3 +16,6 @@ Every ship tile and submodule should support recognizable visual state progressi
 - **Intact:** Clean factory/custom livery.
 - **Field-Patched / Scorched:** Temporary combat wear and soot.
 - **Deep Scar (`deep_scar_level > 0`):** Persistent structural deformity/scar sprite overlay remaining visible until drydock overhaul.
+
+## 4. Phase 1 Procedural Representation
+- Until `impl-art` sprite sheets are produced post-playtest, Phase 1 renders hulls, interior tiles, submodules, crew, doors, and hazards using crisp procedural 2D shapes, silhouette outlines, and distinct iconography paired with `hull_cutaway.wgsl` opacity blending—preserving clear distinction between `Floor`, `Corridor`, `HullWall`, `BulkheadDoor` (open/closed), `Airlock`, and `Hardpoint` tiles across all zoom levels.

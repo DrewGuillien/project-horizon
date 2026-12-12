@@ -4,7 +4,9 @@ Shared ubiquitous language for *Project Horizon*. Maintained by `exec-producer` 
 
 ## Ship & Hardware
 - **Hull Frame:** Base vessel chassis defining exterior silhouette, armor profile, exterior hardpoint mounts, and the interior `ShipInteriorGrid`.
+- **Manufacturer Specialization:** Rule in `manufacturers.ron` specifying which `HullClass` and `SubmoduleCategory` lines a corporation or Civilian Contractor manufactures.
 - **Submodule:** Modular equipment installed onto interior grid tiles (e.g., Reactors, Life Support, Medbay, Thrusters, Shields, Weapons, Cargo Bays, Bus Adapters, Experimental Jump Drives).
+- **Bulkhead Door:** Sealable interior `ShipTile` (`TileKind::BulkheadDoor`) that blocks O2 diffusion, vacuum venting, and fire spread when `door_open` is `false`.
 - **Bus Adapter Module:** Bulky bridge submodule required when mixing proprietary manufacturer hardware (e.g., *Helios Dynamics* plasma buses) with third-party parts without accepting heat penalties.
 - **Deep Scar:** Persistent structural/atmospheric damage left on a specific `ShipTile` after severe breaches, meltdowns, or prolonged fires; caps integrity or leaks O2 until repaired at an equipped drydock.
 

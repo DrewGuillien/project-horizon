@@ -28,9 +28,9 @@ A long-form ("marathon, not a sprint") spacefaring ship and crew management RPG 
 - **Hull Frames vs. Submodules:** Players buy ships either as turnkey factory configurations or as stripped base hulls from shipyards and salvage yards. Each hull defines:
   - Exterior silhouette, armor profile, and exterior hardpoint mounts (weapons, thrusters, utility pods).
   - Interior tile grid (rooms, corridors, bulkheads, doors, and physical power/data conduits).
-- **Corporate Manufacturers (No Hard Build Silos):** Corporations design hulls and submodules around distinct engineering philosophies and soft synergies rather than rigid class locks:
-  - *Aegis-Vanguard Industrial (Example Corp 1):* Standardized open-rail architecture. High durability, generous conduit redundancy, zero cross-brand penalties, moderate power efficiency.
-  - *Helios Dynamics (Example Corp 2):* High-output proprietary plasma buses. Pairing Helios reactors with Helios thrusters/weapons yields +15% thermal/power efficiency, whereas mixing third-party submodules requires installing bulky **Bus Adapter Modules** or accepting heat buildup.
+- **Corporate Manufacturers & Specialization (No Hard Build Silos):** Corporations specialize in specific hull classes and submodule categories rather than manufacturing every product line, while generic **Civilian/Independent Contractors** supply baseline utility gear (such as basic Medbay autodocs, standard cargo racks, and universal adapters):
+  - *Aegis-Vanguard Industrial:* Specializes in rugged Courier and Freighter hulls, standard Reactors, Life Support, and Cargo Bays. Standardized open-rail architecture with generous conduit redundancy and zero cross-brand penalties.
+  - *Helios Dynamics:* Specializes in Gunship hulls, high-output Plasma Reactors, Thrusters, Shields, and Weapons. Pairing Helios reactors with Helios thrusters/weapons yields +15% thermal/power efficiency, whereas mixing third-party submodules requires installing bulky **Bus Adapter Modules** or accepting heat buildup.
 - **Persistent Physical Wear & Scars:**
   - Standard field repairs restore structural hit points during or after combat.
   - Severe hull breaches, reactor meltdowns, or prolonged fires leave **Deep Scars** on specific grid tiles—visually altering the hull sprite, capping local structural integrity, or leaking atmosphere until repaired at an equipped drydock for significant credits and time.
@@ -146,7 +146,8 @@ pub struct ShipInteriorGrid {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ShipTile {
-    pub kind: TileKind,           // HullWall, Floor, Corridor, Airlock, Hardpoint
+    pub kind: TileKind,           // HullWall, Floor, Corridor, BulkheadDoor, Airlock, Hardpoint
+    pub door_open: bool,          // Relevant for BulkheadDoor and Airlock; closed blocks O2 & fire
     pub oxygen_pct: f32,          // 0.0..=100.0
     pub fire_intensity: f32,      // 0.0..=100.0
     pub power_connected: bool,
@@ -303,10 +304,10 @@ pub struct CourierPacket {
 
 #### Phase 1: Deterministic Ship Grid & Crew Sandbox
 
-- Initialize Bevy workspace with `FixedUpdate` clock (`Pause`, `1x`, `4x`, `16x`).
-- Load `hulls.ron` and `submodules.ron` to spawn a playable interior tile grid.
-- Implement tile-level O2 diffusion, crew-scaled O2 consumption, fire propagation, and physical conduit power routing.
-- Implement A* pathfinding for crew members, direct micro-orders, and the `hull_cutaway.wgsl` zoom shader.
+- Initialize Bevy workspace with `FixedUpdate` clock (`Pause`, `1x`, `4x`, `16x`) and RTwP time-control HUD.
+- Load `manufacturers.ron`, `hulls.ron`, and `submodules.ron` (enforcing manufacturer category specialization) to spawn a playable interior tile grid.
+- Implement tile-level O2 diffusion, vacuum venting, closed `BulkheadDoor`/`Airlock` isolation, crew-scaled O2 consumption, fire propagation, and orthogonal conduit power flood-fill.
+- Implement A* pathfinding for crew members, pause-friendly direct micro-orders, procedural colorblind-safe tile/overlay visuals, `hull_cutaway.wgsl` zoom transition, and `dev-tools` playtest hazard triggers.
 
 #### Phase 2: Unified 2D Space Flight & RTwP Combat
 
