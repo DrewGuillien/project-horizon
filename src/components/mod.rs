@@ -225,6 +225,32 @@ pub enum CrewOrder {
     TreatPatient(PersistentId),
 }
 
+/// Physical exertion level of a crew member, scaling local O2 consumption.
+#[derive(Component, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CrewExertion {
+    #[default]
+    Idle,
+    Moving,
+    Working,
+    FightingFire,
+}
+
+/// Authoritative grid placement and path state of a `CrewMember` aboard a ship.
+#[derive(Component, Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct CrewLocation {
+    pub ship_id: PersistentId,
+    pub tile: GridPos,
+    /// Continuous movement progress `[0.0, 1.0)` toward the next waypoint tile.
+    #[serde(default)]
+    pub move_progress: f32,
+    /// Remaining tile waypoints (next immediate step at index `0`).
+    #[serde(default)]
+    pub path: Vec<GridPos>,
+    /// Continuous progress `[0.0, 1.0)` on multi-step tile repairs such as severed conduits.
+    #[serde(default)]
+    pub work_progress: f32,
+}
+
 /// Crew member RPG & chain-of-command component.
 #[derive(Component, Serialize, Deserialize, Debug, Clone)]
 pub struct CrewMember {
