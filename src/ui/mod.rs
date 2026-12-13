@@ -1,14 +1,31 @@
 //! Presentation and UI plugin (strictly decoupled from simulation mutation).
 
 pub mod camera;
+#[cfg(feature = "dev-tools")]
+pub mod dev_tools;
+pub mod hud;
 pub mod hull_cutaway;
 pub mod ship_view;
+pub mod tile_picker;
 
 pub use camera::{
     CameraConfig, CameraRig, CameraZoomMode, MainCamera, apply_scroll_zoom, camera_apply_system,
     camera_input_system, camera_zoom_mode, clamp_pan_target, clamp_zoom_scale,
     compute_cutaway_alpha, cursor_zoom_pan_offset, logical_drag_delta_to_world,
     normalize_scroll_lines, smooth_step_factor, spawn_main_camera_system,
+};
+#[cfg(feature = "dev-tools")]
+pub use dev_tools::{
+    DevActionButton, DevActionButtonText, DevHotkeyAction, DevPaletteAction, DevToolsDrawerBody,
+    DevToolsPaletteRoot, DevToolsState, DevToolsTelemetryText, DevToolsToggleButton,
+    DevToolsToggleText, dev_hotkey_command, dev_tools_hotkey_system, format_tile_telemetry,
+    spawn_dev_tools_palette_system, sync_dev_tools_palette_system,
+};
+pub use hud::{
+    ClockButtonKind, SimClockBadgeSpec, SimClockButton, SimClockButtonLabel, SimClockElapsedText,
+    SimClockHudRoot, SimClockStatusBadge, SimClockStatusText, clock_command_from_keys,
+    format_sim_elapsed, hud_palette, sim_clock_badge_spec, sim_clock_hotkey_system,
+    spawn_sim_clock_hud_system, sync_sim_clock_hud_system,
 };
 pub use hull_cutaway::{
     CUTAWAY_HIDE_THRESHOLD, HULL_CUTAWAY_SHADER_ASSET_PATH, HullCutawayMaterial,
@@ -21,13 +38,23 @@ pub use ship_view::{
     TileVisualSpec, grid_to_local_center, submodule_to_local_center, submodule_visual_spec,
     sync_ship_visuals_system, sync_submodule_visuals_system, tile_visual_spec,
 };
+pub use tile_picker::{
+    HudInputBlocker, SelectedTileState, TileHoverReticle, TileSelectionReticle, TileTarget,
+    logical_cursor_to_world_2d, pick_tile_at_world_pos, sync_tile_reticles_system,
+    tile_pointer_picking_system, world_to_ship_grid_pos,
+};
 
+#[cfg(feature = "dev-tools")]
+use crate::systems::DevHazardCommand;
+use crate::systems::{SetSimClock, SimCommandSet, ToggleDoor};
 use bevy::asset::AssetPlugin;
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
 use bevy::sprite_render::Material2dPlugin;
+use bevy::ui_widgets::ButtonPlugin;
 
-/// Registers the 2D cutaway camera, hull cutaway shader material, and ship interior renderer.
+/// Registers the 2D cutaway camera, hull cutaway shader material, ship interior renderer,
+/// RTwP `SimClock` HUD, tile picker, and (when `dev-tools` is enabled) playtester hazard controls.
 pub struct UiPlugin;
 
 impl Plugin for UiPlugin {
@@ -49,6 +76,10 @@ impl Plugin for UiPlugin {
             }
         }
 
+        if !app.is_plugin_added::<ButtonPlugin>() {
+            app.add_plugins(ButtonPlugin);
+        }
+
         if !app.world().contains_resource::<ButtonInput<KeyCode>>() {
             app.init_resource::<ButtonInput<KeyCode>>();
         }
@@ -58,22 +89,68 @@ impl Plugin for UiPlugin {
         if !app.world().contains_resource::<Messages<MouseWheel>>() {
             app.add_message::<MouseWheel>();
         }
+        if !app.world().contains_resource::<Messages<SetSimClock>>() {
+            app.add_message::<SetSimClock>();
+        }
+        if !app.world().contains_resource::<Messages<ToggleDoor>>() {
+            app.add_message::<ToggleDoor>();
+        }
+        #[cfg(feature = "dev-tools")]
+        if !app
+            .world()
+            .contains_resource::<Messages<DevHazardCommand>>()
+        {
+            app.add_message::<DevHazardCommand>();
+        }
 
         app.init_resource::<CameraConfig>()
             .init_resource::<CameraRig>()
             .init_resource::<RenderedShipRegistry>()
             .init_resource::<ShipRenderAssets>()
-            .add_systems(Startup, spawn_main_camera_system)
-            .add_systems(
-                Update,
-                (
-                    camera_input_system,
-                    camera_apply_system,
-                    sync_hull_cutaway_system,
-                    sync_ship_visuals_system,
-                    sync_submodule_visuals_system,
-                )
-                    .chain(),
-            );
+            .init_resource::<SelectedTileState>();
+
+        #[cfg(feature = "dev-tools")]
+        app.init_resource::<DevToolsState>();
+
+        app.add_systems(
+            Startup,
+            (spawn_main_camera_system, spawn_sim_clock_hud_system),
+        );
+
+        #[cfg(feature = "dev-tools")]
+        app.add_systems(Startup, spawn_dev_tools_palette_system);
+
+        app.add_systems(
+            Update,
+            (
+                camera_input_system,
+                sim_clock_hotkey_system,
+                tile_pointer_picking_system,
+            )
+                .before(SimCommandSet::Apply),
+        );
+
+        #[cfg(feature = "dev-tools")]
+        app.add_systems(Update, dev_tools_hotkey_system.before(SimCommandSet::Apply));
+
+        app.add_systems(
+            Update,
+            (
+                camera_apply_system,
+                sync_hull_cutaway_system,
+                sync_ship_visuals_system,
+                sync_submodule_visuals_system,
+                sync_tile_reticles_system,
+                sync_sim_clock_hud_system,
+            )
+                .chain()
+                .after(SimCommandSet::Apply),
+        );
+
+        #[cfg(feature = "dev-tools")]
+        app.add_systems(
+            Update,
+            sync_dev_tools_palette_system.after(SimCommandSet::Apply),
+        );
     }
 }

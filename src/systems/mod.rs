@@ -1,12 +1,22 @@
 //! Fixed-timestep simulation systems and plugin registration.
 
 pub mod atmosphere;
+pub mod commands;
 pub mod crew;
 pub mod power;
 pub mod spawner;
 
 pub use atmosphere::{
     AtmosphereFireConfig, atmosphere_and_fire_system, is_tile_permeable, step_atmosphere_and_fire,
+};
+#[cfg(feature = "dev-tools")]
+pub use commands::{
+    DevHazardAction, DevHazardCommand, apply_dev_hazard_action, apply_dev_hazard_commands_system,
+};
+pub use commands::{
+    SetSimClock, SimCommandSet, ToggleDoor, apply_clock_commands_system,
+    apply_door_commands_system, apply_set_sim_clock, apply_toggle_door, tile_has_conduit,
+    tile_has_door,
 };
 pub use crew::{
     CrewSimConfig, find_crew_path, interior_simulation_system, is_tile_hazardous, is_tile_walkable,
@@ -33,24 +43,41 @@ impl Plugin for SimPlugin {
             .init_resource::<PersistentIdGenerator>()
             .init_resource::<AtmosphereFireConfig>()
             .init_resource::<CrewSimConfig>()
-            .add_systems(
-                Startup,
-                (
-                    load_catalog_startup_system,
-                    spawn_starter_ship_startup_system,
-                    spawn_starter_crew_startup_system,
-                )
-                    .chain(),
+            .add_message::<SetSimClock>()
+            .add_message::<ToggleDoor>();
+
+        #[cfg(feature = "dev-tools")]
+        app.add_message::<DevHazardCommand>();
+
+        app.add_systems(
+            Startup,
+            (
+                load_catalog_startup_system,
+                spawn_starter_ship_startup_system,
+                spawn_starter_crew_startup_system,
             )
-            .add_systems(
-                FixedUpdate,
-                (
-                    advance_sim_clock,
-                    power_flood_fill_system,
-                    interior_simulation_system,
-                )
-                    .chain(),
-            );
+                .chain(),
+        )
+        .add_systems(
+            Update,
+            (apply_clock_commands_system, apply_door_commands_system).in_set(SimCommandSet::Apply),
+        );
+
+        #[cfg(feature = "dev-tools")]
+        app.add_systems(
+            Update,
+            apply_dev_hazard_commands_system.in_set(SimCommandSet::Apply),
+        );
+
+        app.add_systems(
+            FixedUpdate,
+            (
+                advance_sim_clock,
+                power_flood_fill_system,
+                interior_simulation_system,
+            )
+                .chain(),
+        );
     }
 }
 
