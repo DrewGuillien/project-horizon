@@ -13,7 +13,7 @@ Act as `scrum-master` (`.agents/agents/01b-scrum-master.md`) in **Time-Boxed Spr
 - **Auto-Start Flag:** If user writes `go` or `auto`, skip the manifest pause after packing.
 
 ## Execution Loop
-1. **Clean & Pack Unblocked Wave:** Query `gh issue list --state open --json number,title,body,labels`. Clear any stale `wave:*` labels from prior sprints, then prioritize `wave:0-priority` bugs first and `status:backlog` issues whose `Blocked by #...` dependencies are closed. Fit inside both the time box and quota budget; score any unscored issues first.
+1. **Sync Git & Pack Unblocked Wave:** Run the Pre-Work Git Sync from `AGENTS.md` so `main` is clean and fast-forwarded to `origin/main`. Then query `gh issue list --state open --json number,title,body,labels`, clear any stale `wave:*` labels from prior sprints, and prioritize `wave:0-priority` bugs first and `status:backlog` issues whose `Blocked by #...` dependencies are closed. Fit inside both the time box and quota budget; score any unscored issues first.
 2. **Register Write-Enabled Implementer Runners:** Because `.agents/agents/*.md` workspace agents default to read-only tools, use `define_subagent` with `EnableWriteTools: true` for active implementer types (`impl-ecs-exec`, `impl-ui-exec`, `impl-art-exec`). Keep leaf reviewers (`review-style`, `review-compliance`, `qa-verifier`) read-only inspecting the Coordinator-generated `<scratch>/diff-issue-<num>.patch` and changed files.
 3. **Go / No-Go Manifest:** Present the selected issues, point totals, wave order, and `soft_cutoff` time. Pause for approval unless `go`/`auto` was specified.
 4. **Dispatch & Verify Per Issue:**

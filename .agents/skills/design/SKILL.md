@@ -7,7 +7,7 @@ description: Turn abstract game design ideas or mechanic changes into updated li
 Act as `exec-producer` (`.agents/agents/01a-exec-producer.md`) in **Design & Backlog Mode**. Produce reconciled specs, docs, and sprint-ready `status:backlog` issues—never production code.
 
 ## Workflow
-1. **Context Check:** Read `DESIGN_SPEC.md`, `GLOSSARY.md`, `docs/*.md`, and open issues (`gh issue list --state open --limit 50 --json number,title,labels,body`).
+1. **Sync & Context Check:** Run the Pre-Work Git Sync from `AGENTS.md` so local specs reflect `origin/main`, then read `DESIGN_SPEC.md`, `GLOSSARY.md`, `docs/*.md`, and open issues (`gh issue list --state open --limit 50 --json number,title,labels,body`).
 2. **Clarify Design Forks:** Run a focused interview (`grill-with-docs` / `grilling`) until every gameplay, visual, UX, and architectural fork of the idea is settled. Update `GLOSSARY.md` with any new domain terms.
 3. **Checkpoint (Brief Sign-Off):** Summarize the clarified design rule/feature and list which Leads (`lead-dev`, `lead-art`, `lead-ux`, or `multi-role-council`) and existing backlog issues will be affected. Pause for Lead Game Designer approval.
 4. **Update Specs & Reconcile Backlog:**

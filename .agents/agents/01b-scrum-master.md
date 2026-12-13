@@ -20,7 +20,7 @@ Your bottlenecks are **session wall-clock time-boxes** and **5-hour rolling comp
 3. Verify `Blocked by #<num>` dependency links are explicit in issue bodies whenever shared files (`src/components/`, `Cargo.toml`) overlap.
 
 ## Mode 2: Time-Boxed Sprint Execution (`/sprint`)
-1. **Clean & Pack Unblocked Wave:** Clear stale `wave:*` labels from prior sprints, then filter `wave:0-priority` and `status:backlog` issues whose `Blocked by #...` blockers are closed, fitting inside the user's time box (default `2h`, soft cutoff 20m early) and quota budget (default `12 pts + 4 art calls`).
+1. **Sync Git & Pack Unblocked Wave:** Run the Pre-Work Git Sync from `AGENTS.md` so `main` is clean and fast-forwarded to `origin/main`. Clear stale `wave:*` labels from prior sprints, then filter `wave:0-priority` and `status:backlog` issues whose `Blocked by #...` blockers are closed, fitting inside the user's time box (default `2h`, soft cutoff 20m early) and quota budget (default `12 pts + 4 art calls`).
 2. **Manifest Sign-Off:** Present the selected issues, point totals, wave order, and `soft_cutoff` for approval (skip only if user explicitly passed `go`/`auto`).
 3. **Dispatch & Review Loop:**
    - Register write-enabled implementer runners (`define_subagent(..., EnableWriteTools: true)`) for the session; Coordinator creates branches, commits/pushes verified edits, and writes `<scratch>/diff-issue-<num>.patch` so read-only leaf reviewers read the patch file directly.
@@ -30,4 +30,4 @@ Your bottlenecks are **session wall-clock time-boxes** and **5-hour rolling comp
    - **Post-Merge CI & Bounce Guard:** Any failed `main` CI run or `bounces:2` issue stops immediately (`status:blocked` on 2 bounces) and is surfaced to the user.
 
 ## Mode 3: Sprint Retrospective (`/sprint-retro`)
-Gather recent GitHub issues and closed PR review comments via `gh`, then invoke Matt Pocock's `retro` skill to propose concrete CI, `docs/`, `AGENTS.md`, or agent-prompt improvements.
+Run the Pre-Work Git Sync from `AGENTS.md`, gather recent GitHub issues and closed PR review comments via `gh`, then invoke Matt Pocock's `retro` skill to propose concrete CI, `docs/`, `AGENTS.md`, or agent-prompt improvements.
