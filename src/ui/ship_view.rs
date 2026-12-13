@@ -12,6 +12,11 @@ use crate::ui::hull_cutaway::{
     CUTAWAY_HIDE_THRESHOLD, HullCutawayMaterial, HullRoofLayer, build_hull_roof_mesh,
     hull_livery_colors,
 };
+use crate::ui::overlays::{
+    BREACH_EPICENTER_OFFSET, CRITICAL_O2_THRESHOLD_PCT, FIRE_GLYPH_OFFSET, FireIntensityTier,
+    OxygenVisualTier, TileOverlayVisual, VENT_DIRECTIONS, classify_fire_tier, classify_oxygen_tier,
+    fire_glyph_scales, normalized_fire_intensity, normalized_o2_fill, venting_chevron_pose,
+};
 use bevy::prelude::*;
 use std::collections::HashMap;
 
@@ -24,8 +29,29 @@ const Z_TILE_DETAIL: f32 = 2.0;
 const Z_CONDUIT: f32 = 2.4;
 const Z_DOOR_LEAF: f32 = 2.8;
 const Z_SUBMODULE: f32 = 3.2;
+const Z_UNPOWERED_DIM: f32 = 3.5;
+const Z_ATMOS_SHADE: f32 = 3.65;
+const Z_VACUUM_FRAME: f32 = 3.70;
+const Z_FIRE_SHADE: f32 = 3.75;
+const Z_OVERLAY_GAUGE: f32 = 3.90;
 const Z_HAZARD_OVERLAY: f32 = 4.0;
+const Z_CONDUIT_BREAK: f32 = 4.08;
 const Z_HULL_ROOF: f32 = 10.0;
+
+const O2_BAR_CENTER_X: f32 = -16.5;
+const O2_BAR_BOTTOM_Y: f32 = -8.0;
+const O2_BAR_TRACK_CENTER_Y: f32 = -1.0;
+const O2_BAR_MAX_HEIGHT: f32 = 14.0;
+
+/// Sanitizes an arbitrary float into `[0.0, 1.0]`, mapping non-finite values to `0.0`.
+#[inline]
+pub fn sanitize_unit_float(val: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
 
 /// Distinct procedural shape/silhouette categories for ship interior tiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,9 +97,15 @@ pub struct TileVisualSpec {
     pub detail_color: Color,
     pub accent_color: Color,
     pub conduit_state: ConduitState,
+    pub unpowered_dim: bool,
+    pub oxygen_tier: OxygenVisualTier,
+    pub oxygen_pct_norm: f32,
     pub low_o2: bool,
+    pub fire_tier: FireIntensityTier,
+    pub fire_intensity_norm: f32,
     pub on_fire: bool,
     pub breached: bool,
+    pub breach_severity: f32,
     pub has_deep_scar: bool,
 }
 
@@ -120,10 +152,21 @@ pub mod palette {
     pub const CONDUIT_POWERED: Color = Color::srgb(0.34, 0.71, 0.91);
     pub const CONDUIT_UNPOWERED: Color = Color::srgb(0.32, 0.38, 0.47);
     pub const CONDUIT_SEVERED: Color = Color::srgb(0.84, 0.37, 0.00);
+    pub const CONDUIT_SEVERED_STUB: Color = Color::srgb(0.94, 0.89, 0.26);
+
+    pub const UNPOWERED_DIM: Color = Color::srgba(0.02, 0.03, 0.06, 0.50);
+    pub const O2_LOW_SHADE: Color = Color::srgba(0.94, 0.89, 0.26, 0.18);
+    pub const O2_VACUUM_SHADE: Color = Color::srgba(0.80, 0.47, 0.65, 0.30);
+    pub const FIRE_SHADE_LOW: Color = Color::srgba(0.84, 0.37, 0.00, 0.14);
+    pub const FIRE_SHADE_MED: Color = Color::srgba(0.84, 0.37, 0.00, 0.24);
+    pub const FIRE_SHADE_HIGH: Color = Color::srgba(0.84, 0.37, 0.00, 0.35);
+    pub const GAUGE_TRACK: Color = Color::srgba(0.04, 0.06, 0.09, 0.92);
 
     pub const HAZARD_LOW_O2: Color = Color::srgb(0.94, 0.89, 0.26);
     pub const HAZARD_FIRE: Color = Color::srgb(0.84, 0.37, 0.00);
+    pub const FIRE_CORE: Color = Color::srgb(0.94, 0.89, 0.26);
     pub const HAZARD_BREACH: Color = Color::srgb(0.80, 0.47, 0.65); // Reddish purple #CC79A7
+    pub const BREACH_VENT: Color = Color::srgb(0.95, 0.96, 0.99);
     pub const DEEP_SCAR: Color = Color::srgb(0.90, 0.62, 0.00);
 
     pub const SUB_CHASSIS: Color = Color::srgb(0.13, 0.16, 0.22);
@@ -245,10 +288,23 @@ pub fn tile_visual_spec(tile: &ShipTile, hardpoint: Option<&HardpointMount>) -> 
         ConduitState::Unpowered
     };
 
-    let is_pressurized_kind = matches!(
-        tile.kind,
-        TileKind::Floor | TileKind::Corridor | TileKind::BulkheadDoor | TileKind::Airlock
-    );
+    let oxygen_tier = classify_oxygen_tier(tile.kind, tile.oxygen_pct);
+    let oxygen_pct_norm = normalized_o2_fill(tile.kind, tile.oxygen_pct);
+    let fire_tier = if matches!(tile.kind, TileKind::HullWall | TileKind::Hardpoint) {
+        FireIntensityTier::None
+    } else {
+        classify_fire_tier(tile.fire_intensity)
+    };
+    let fire_intensity_norm = if fire_tier == FireIntensityTier::None {
+        0.0
+    } else {
+        normalized_fire_intensity(tile.fire_intensity)
+    };
+    let breach_severity = if tile.breach_severity.is_finite() && tile.breach_severity > 0.0 {
+        tile.breach_severity
+    } else {
+        0.0
+    };
 
     TileVisualSpec {
         silhouette,
@@ -256,9 +312,18 @@ pub fn tile_visual_spec(tile: &ShipTile, hardpoint: Option<&HardpointMount>) -> 
         detail_color,
         accent_color,
         conduit_state,
-        low_o2: is_pressurized_kind && tile.oxygen_pct < 50.0,
-        on_fire: tile.fire_intensity > 0.0,
-        breached: tile.breach_severity > 0.0,
+        unpowered_dim: has_conduit_slot && !tile.power_connected,
+        oxygen_tier,
+        oxygen_pct_norm,
+        low_o2: matches!(
+            oxygen_tier,
+            OxygenVisualTier::Low | OxygenVisualTier::Vacuum
+        ),
+        fire_tier,
+        fire_intensity_norm,
+        on_fire: fire_tier != FireIntensityTier::None,
+        breached: breach_severity > 0.0,
+        breach_severity,
         has_deep_scar: tile.deep_scar_level > 0,
     }
 }
@@ -342,9 +407,19 @@ pub struct ShipRenderAssets {
     pub conduit_powered_mat: Handle<ColorMaterial>,
     pub conduit_unpowered_mat: Handle<ColorMaterial>,
     pub conduit_severed_mat: Handle<ColorMaterial>,
+    pub conduit_severed_stub_mat: Handle<ColorMaterial>,
+    pub unpowered_dim_mat: Handle<ColorMaterial>,
+    pub o2_low_shade_mat: Handle<ColorMaterial>,
+    pub o2_vacuum_shade_mat: Handle<ColorMaterial>,
+    pub fire_shade_low_mat: Handle<ColorMaterial>,
+    pub fire_shade_med_mat: Handle<ColorMaterial>,
+    pub fire_shade_high_mat: Handle<ColorMaterial>,
+    pub gauge_track_mat: Handle<ColorMaterial>,
     pub hazard_low_o2_mat: Handle<ColorMaterial>,
     pub hazard_fire_mat: Handle<ColorMaterial>,
+    pub fire_core_mat: Handle<ColorMaterial>,
     pub hazard_breach_mat: Handle<ColorMaterial>,
+    pub breach_vent_mat: Handle<ColorMaterial>,
     pub deep_scar_mat: Handle<ColorMaterial>,
     pub sub_chassis_mat: Handle<ColorMaterial>,
 }
@@ -420,9 +495,20 @@ impl FromWorld for ShipRenderAssets {
             conduit_unpowered_mat: materials
                 .add(ColorMaterial::from_color(palette::CONDUIT_UNPOWERED)),
             conduit_severed_mat: materials.add(ColorMaterial::from_color(palette::CONDUIT_SEVERED)),
+            conduit_severed_stub_mat: materials
+                .add(ColorMaterial::from_color(palette::CONDUIT_SEVERED_STUB)),
+            unpowered_dim_mat: materials.add(ColorMaterial::from_color(palette::UNPOWERED_DIM)),
+            o2_low_shade_mat: materials.add(ColorMaterial::from_color(palette::O2_LOW_SHADE)),
+            o2_vacuum_shade_mat: materials.add(ColorMaterial::from_color(palette::O2_VACUUM_SHADE)),
+            fire_shade_low_mat: materials.add(ColorMaterial::from_color(palette::FIRE_SHADE_LOW)),
+            fire_shade_med_mat: materials.add(ColorMaterial::from_color(palette::FIRE_SHADE_MED)),
+            fire_shade_high_mat: materials.add(ColorMaterial::from_color(palette::FIRE_SHADE_HIGH)),
+            gauge_track_mat: materials.add(ColorMaterial::from_color(palette::GAUGE_TRACK)),
             hazard_low_o2_mat: materials.add(ColorMaterial::from_color(palette::HAZARD_LOW_O2)),
             hazard_fire_mat: materials.add(ColorMaterial::from_color(palette::HAZARD_FIRE)),
+            fire_core_mat: materials.add(ColorMaterial::from_color(palette::FIRE_CORE)),
             hazard_breach_mat: materials.add(ColorMaterial::from_color(palette::HAZARD_BREACH)),
+            breach_vent_mat: materials.add(ColorMaterial::from_color(palette::BREACH_VENT)),
             deep_scar_mat: materials.add(ColorMaterial::from_color(palette::DEEP_SCAR)),
             sub_chassis_mat: materials.add(ColorMaterial::from_color(palette::SUB_CHASSIS)),
         }
@@ -448,13 +534,27 @@ pub struct ShipVisualRoot {
 /// Child visual entity handles for a single `ShipTile` that react to simulation updates.
 #[derive(Debug, Clone)]
 pub struct TileVisualSlot {
+    pub center: Vec2,
     pub open_parts: Vec<Entity>,
     pub closed_parts: Vec<Entity>,
+    pub unpowered_dim: Option<Entity>,
     pub conduit: Option<Entity>,
+    pub conduit_powered_node: Option<Entity>,
+    pub conduit_unpowered_node: Option<Entity>,
     pub conduit_severed_parts: Vec<Entity>,
+    pub conduit_severed_stubs: Vec<Entity>,
+    pub o2_shade: Option<Entity>,
+    pub vacuum_frame_parts: Vec<Entity>,
     pub low_o2_badge: Entity,
+    pub vacuum_badge_parts: Vec<Entity>,
+    pub o2_bar_track: Option<Entity>,
+    pub o2_bar_fill: Option<Entity>,
+    pub fire_shade: Option<Entity>,
     pub fire_badge: Entity,
+    pub fire_core: Option<Entity>,
+    pub fire_intensity_pips: Vec<Entity>,
     pub breach_badge: Entity,
+    pub breach_vent_chevrons: Vec<Entity>,
     pub scar_badge: Entity,
 }
 
@@ -474,7 +574,7 @@ type ShipVisualQueryItem<'a> = (
 );
 
 /// Spawns or updates ship interior, hardpoint, hazard, and cutaway roof visuals (read-only on sim).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sync_ship_visuals_system(
     mut commands: Commands,
     assets: Res<ShipRenderAssets>,
@@ -484,7 +584,18 @@ pub fn sync_ship_visuals_system(
     mut registry: ResMut<RenderedShipRegistry>,
     new_or_untracked_ships: Query<ShipVisualQueryItem<'_>, Without<ShipVisualRoot>>,
     changed_ships: Query<(Entity, &ShipHull, &ShipInteriorGrid), Changed<ShipInteriorGrid>>,
-    mut root_queries: Query<(&mut ShipVisualRoot, &mut Transform), Without<ShipInteriorGrid>>,
+    mut root_queries: Query<
+        (&mut ShipVisualRoot, &mut Transform),
+        (Without<ShipInteriorGrid>, Without<TileOverlayVisual>),
+    >,
+    mut overlay_transforms: Query<
+        &mut Transform,
+        (
+            With<TileOverlayVisual>,
+            Without<ShipVisualRoot>,
+            Without<ShipInteriorGrid>,
+        ),
+    >,
     mut visibility_query: Query<&mut Visibility>,
     mut material_query: Query<&mut MeshMaterial2d<ColorMaterial>>,
     mut removed_ships: RemovedComponents<ShipInteriorGrid>,
@@ -548,28 +659,139 @@ pub fn sync_ship_visuals_system(
             set_entities_visibility(&mut visibility_query, &slot.open_parts, tile.door_open);
             set_entities_visibility(&mut visibility_query, &slot.closed_parts, !tile.door_open);
 
+            if let Some(dim_e) = slot.unpowered_dim {
+                set_badge_visibility(&mut visibility_query, dim_e, spec.unpowered_dim);
+            }
+
             let is_severed = spec.conduit_state == ConduitState::Severed;
+            let is_powered = spec.conduit_state == ConduitState::Powered;
+            let is_unpowered_intact = spec.conduit_state == ConduitState::Unpowered;
             if let Some(conduit_e) = slot.conduit {
                 set_badge_visibility(&mut visibility_query, conduit_e, !is_severed);
                 if let Ok(mut mat) = material_query.get_mut(conduit_e) {
                     mat.0 = match spec.conduit_state {
                         ConduitState::Powered => assets.conduit_powered_mat.clone(),
-                        ConduitState::Unpowered => assets.conduit_unpowered_mat.clone(),
-                        ConduitState::Severed | ConduitState::None => {
+                        ConduitState::Unpowered | ConduitState::Severed | ConduitState::None => {
                             assets.conduit_unpowered_mat.clone()
                         }
                     };
                 }
+            }
+            if let Some(node_e) = slot.conduit_powered_node {
+                set_badge_visibility(&mut visibility_query, node_e, is_powered);
+            }
+            if let Some(node_e) = slot.conduit_unpowered_node {
+                set_badge_visibility(&mut visibility_query, node_e, is_unpowered_intact);
             }
             set_entities_visibility(
                 &mut visibility_query,
                 &slot.conduit_severed_parts,
                 is_severed,
             );
+            set_entities_visibility(
+                &mut visibility_query,
+                &slot.conduit_severed_stubs,
+                is_severed,
+            );
 
-            set_badge_visibility(&mut visibility_query, slot.low_o2_badge, spec.low_o2);
+            // Atmosphere: Low-O2 vs Vacuum shading, perimeter frame, badge, and O2 level bar.
+            let is_low_o2 = spec.oxygen_tier == OxygenVisualTier::Low;
+            let is_vacuum = spec.oxygen_tier == OxygenVisualTier::Vacuum;
+            let show_o2_overlay = is_low_o2 || is_vacuum;
+
+            if let Some(shade_e) = slot.o2_shade {
+                set_badge_visibility(&mut visibility_query, shade_e, show_o2_overlay);
+                if show_o2_overlay && let Ok(mut mat) = material_query.get_mut(shade_e) {
+                    mat.0 = if is_vacuum {
+                        assets.o2_vacuum_shade_mat.clone()
+                    } else {
+                        assets.o2_low_shade_mat.clone()
+                    };
+                }
+            }
+            set_entities_visibility(&mut visibility_query, &slot.vacuum_frame_parts, is_vacuum);
+            set_badge_visibility(&mut visibility_query, slot.low_o2_badge, is_low_o2);
+            set_entities_visibility(&mut visibility_query, &slot.vacuum_badge_parts, is_vacuum);
+            if let Some(track_e) = slot.o2_bar_track {
+                set_badge_visibility(&mut visibility_query, track_e, show_o2_overlay);
+            }
+            if let Some(fill_e) = slot.o2_bar_fill {
+                let show_fill = is_low_o2 && spec.oxygen_pct_norm > 0.005;
+                set_badge_visibility(&mut visibility_query, fill_e, show_fill);
+                if show_fill {
+                    let fill_h = (spec.oxygen_pct_norm * O2_BAR_MAX_HEIGHT).max(1.5);
+                    let fill_y = slot.center.y + O2_BAR_BOTTOM_Y + fill_h * 0.5;
+                    if let Ok(mut tf) = overlay_transforms.get_mut(fill_e) {
+                        tf.translation.y = fill_y;
+                        tf.scale.y = fill_h;
+                    }
+                    if let Ok(mut mat) = material_query.get_mut(fill_e) {
+                        let critical = spec.oxygen_pct_norm * 100.0 < CRITICAL_O2_THRESHOLD_PCT;
+                        mat.0 = if critical {
+                            assets.hazard_fire_mat.clone()
+                        } else {
+                            assets.hazard_low_o2_mat.clone()
+                        };
+                    }
+                }
+            }
+
+            // Fire: thermal shading, distinct flame+core glyph, and 3-pip intensity meter.
+            if let Some(fire_shade_e) = slot.fire_shade {
+                set_badge_visibility(&mut visibility_query, fire_shade_e, spec.on_fire);
+                if spec.on_fire
+                    && let Ok(mut mat) = material_query.get_mut(fire_shade_e)
+                {
+                    mat.0 = match spec.fire_tier {
+                        FireIntensityTier::Smoldering => assets.fire_shade_low_mat.clone(),
+                        FireIntensityTier::Active => assets.fire_shade_med_mat.clone(),
+                        FireIntensityTier::Inferno | FireIntensityTier::None => {
+                            assets.fire_shade_high_mat.clone()
+                        }
+                    };
+                }
+            }
             set_badge_visibility(&mut visibility_query, slot.fire_badge, spec.on_fire);
+            if let Some(core_e) = slot.fire_core {
+                set_badge_visibility(&mut visibility_query, core_e, spec.on_fire);
+            }
+            if spec.on_fire {
+                let (outer_scale, inner_scale) = fire_glyph_scales(spec.fire_tier, 0.0, true);
+                if let Ok(mut tf) = overlay_transforms.get_mut(slot.fire_badge) {
+                    tf.scale = outer_scale;
+                }
+                if let Some(core_e) = slot.fire_core
+                    && let Ok(mut tf) = overlay_transforms.get_mut(core_e)
+                {
+                    tf.scale = inner_scale;
+                }
+            }
+            let active_pips = spec.fire_tier.pip_count();
+            for (pip_idx, &pip_e) in slot.fire_intensity_pips.iter().enumerate() {
+                set_badge_visibility(&mut visibility_query, pip_e, pip_idx < active_pips);
+            }
+
+            // Vacuum breaches: epicenter ring + outward venting motion chevrons.
             set_badge_visibility(&mut visibility_query, slot.breach_badge, spec.breached);
+            set_entities_visibility(
+                &mut visibility_query,
+                &slot.breach_vent_chevrons,
+                spec.breached,
+            );
+            if spec.breached {
+                for (i, &chevron_e) in slot.breach_vent_chevrons.iter().enumerate() {
+                    let dir = VENT_DIRECTIONS[i % VENT_DIRECTIONS.len()];
+                    let (xy, rot, scale) =
+                        venting_chevron_pose(slot.center, dir, i, 0.0, spec.breach_severity, true);
+                    if let Ok(mut tf) = overlay_transforms.get_mut(chevron_e) {
+                        tf.translation.x = xy.x;
+                        tf.translation.y = xy.y;
+                        tf.rotation = rot;
+                        tf.scale = scale;
+                    }
+                }
+            }
+
             set_badge_visibility(&mut visibility_query, slot.scar_badge, spec.has_deep_scar);
         }
     }
@@ -974,18 +1196,42 @@ fn spawn_tile_visuals(
         }
     }
 
-    // Conduit indicator strip at bottom-left of tile for powered/unpowered status,
-    // replaced by an X-shaped break marker (non-color silhouette) when severed.
+    // Unpowered room dimming veil + conduit status markers.
+    let has_conduit_slot = spec.conduit_state != ConduitState::None;
+    let unpowered_dim =
+        if has_conduit_slot {
+            Some(
+                parent
+                    .spawn((
+                        Mesh2d(assets.unit_square.clone()),
+                        MeshMaterial2d(assets.unpowered_dim_mat.clone()),
+                        Transform::from_xyz(center.x, center.y, Z_UNPOWERED_DIM)
+                            .with_scale(Vec3::new(TILE_SIZE - 2.0, TILE_SIZE - 2.0, 1.0)),
+                        visibility_from_bool(spec.unpowered_dim),
+                    ))
+                    .id(),
+            )
+        } else {
+            None
+        };
+
+    // Conduit indicator strip at bottom-left of tile:
+    // - Powered: bright sky-blue bar + solid node
+    // - Unpowered (intact): dim slate bar + hollow ring node
+    // - Severed: hidden intact bar, retracted yellow stubs, prominent angled X-break marker
     let mut conduit_severed_parts = Vec::new();
-    let conduit = if spec.conduit_state != ConduitState::None {
+    let mut conduit_severed_stubs = Vec::new();
+    let (conduit, conduit_powered_node, conduit_unpowered_node) = if has_conduit_slot {
         let is_severed = spec.conduit_state == ConduitState::Severed;
+        let is_powered = spec.conduit_state == ConduitState::Powered;
+        let is_unpowered_intact = spec.conduit_state == ConduitState::Unpowered;
         let mat = match spec.conduit_state {
             ConduitState::Powered => assets.conduit_powered_mat.clone(),
             ConduitState::Unpowered | ConduitState::Severed | ConduitState::None => {
                 assets.conduit_unpowered_mat.clone()
             }
         };
-        let conduit_center = Vec2::new(center.x - 14.0, center.y - 16.0);
+        let conduit_center = Vec2::new(center.x - 13.0, center.y - 16.0);
         let intact_entity = parent
             .spawn((
                 Mesh2d(assets.unit_square.clone()),
@@ -996,56 +1242,312 @@ fn spawn_tile_visuals(
             ))
             .id();
 
-        for angle in [std::f32::consts::FRAC_PI_4, -std::f32::consts::FRAC_PI_4] {
-            conduit_severed_parts.push(
+        let powered_node = parent
+            .spawn((
+                Mesh2d(assets.circle.clone()),
+                MeshMaterial2d(assets.conduit_powered_mat.clone()),
+                Transform::from_xyz(conduit_center.x + 8.0, conduit_center.y, Z_CONDUIT + 0.05)
+                    .with_scale(Vec3::new(5.5, 5.5, 1.0)),
+                visibility_from_bool(is_powered),
+            ))
+            .id();
+
+        let unpowered_node = parent
+            .spawn((
+                Mesh2d(assets.annulus.clone()),
+                MeshMaterial2d(assets.conduit_unpowered_mat.clone()),
+                Transform::from_xyz(conduit_center.x + 8.0, conduit_center.y, Z_CONDUIT + 0.05)
+                    .with_scale(Vec3::new(6.5, 6.5, 1.0)),
+                visibility_from_bool(is_unpowered_intact),
+            ))
+            .id();
+
+        for offset_x in [-7.5_f32, 7.5_f32] {
+            conduit_severed_stubs.push(
                 parent
                     .spawn((
                         Mesh2d(assets.unit_square.clone()),
-                        MeshMaterial2d(assets.conduit_severed_mat.clone()),
-                        Transform::from_xyz(conduit_center.x, conduit_center.y, Z_CONDUIT + 0.1)
-                            .with_rotation(Quat::from_rotation_z(angle))
-                            .with_scale(Vec3::new(10.0, 2.5, 1.0)),
+                        MeshMaterial2d(assets.conduit_severed_stub_mat.clone()),
+                        Transform::from_xyz(
+                            conduit_center.x + offset_x,
+                            conduit_center.y,
+                            Z_CONDUIT_BREAK - 0.02,
+                        )
+                        .with_scale(Vec3::new(4.0, 3.5, 1.0)),
                         visibility_from_bool(is_severed),
                     ))
                     .id(),
             );
         }
 
-        Some(intact_entity)
+        for angle in [std::f32::consts::FRAC_PI_4, -std::f32::consts::FRAC_PI_4] {
+            conduit_severed_parts.push(
+                parent
+                    .spawn((
+                        Mesh2d(assets.unit_square.clone()),
+                        MeshMaterial2d(assets.conduit_severed_mat.clone()),
+                        Transform::from_xyz(conduit_center.x, conduit_center.y, Z_CONDUIT_BREAK)
+                            .with_rotation(Quat::from_rotation_z(angle))
+                            .with_scale(Vec3::new(11.5, 2.8, 1.0)),
+                        visibility_from_bool(is_severed),
+                    ))
+                    .id(),
+            );
+        }
+
+        (
+            Some(intact_entity),
+            Some(powered_node),
+            Some(unpowered_node),
+        )
     } else {
-        None
+        (None, None, None)
     };
 
-    // Colorblind-safe shape+color hazard & Deep Scar overlays.
+    // Atmosphere overlays (pressurized tiles): shading, vacuum perimeter frame, badges, and O2 bar.
+    let is_pressurized = spec.oxygen_tier != OxygenVisualTier::Sealed;
+    let is_low_o2 = spec.oxygen_tier == OxygenVisualTier::Low;
+    let is_vacuum = spec.oxygen_tier == OxygenVisualTier::Vacuum;
+    let show_o2_overlay = is_low_o2 || is_vacuum;
+
+    let mut vacuum_frame_parts = Vec::new();
+    let mut vacuum_badge_parts = Vec::new();
+    let (o2_shade, o2_bar_track, o2_bar_fill) = if is_pressurized {
+        let shade_mat = if is_vacuum {
+            assets.o2_vacuum_shade_mat.clone()
+        } else {
+            assets.o2_low_shade_mat.clone()
+        };
+        let shade = parent
+            .spawn((
+                Mesh2d(assets.unit_square.clone()),
+                MeshMaterial2d(shade_mat),
+                Transform::from_xyz(center.x, center.y, Z_ATMOS_SHADE).with_scale(Vec3::new(
+                    TILE_SIZE - 3.0,
+                    TILE_SIZE - 3.0,
+                    1.0,
+                )),
+                visibility_from_bool(show_o2_overlay),
+            ))
+            .id();
+
+        let frame_half = (TILE_SIZE - 8.5) * 0.5;
+        let frame_vis = visibility_from_bool(is_vacuum);
+        for sign_y in [-1.0_f32, 1.0_f32] {
+            vacuum_frame_parts.push(
+                parent
+                    .spawn((
+                        Mesh2d(assets.unit_square.clone()),
+                        MeshMaterial2d(assets.hazard_breach_mat.clone()),
+                        Transform::from_xyz(
+                            center.x,
+                            center.y + sign_y * frame_half,
+                            Z_VACUUM_FRAME,
+                        )
+                        .with_scale(Vec3::new(TILE_SIZE - 6.0, 2.5, 1.0)),
+                        frame_vis,
+                    ))
+                    .id(),
+            );
+        }
+        for sign_x in [-1.0_f32, 1.0_f32] {
+            vacuum_frame_parts.push(
+                parent
+                    .spawn((
+                        Mesh2d(assets.unit_square.clone()),
+                        MeshMaterial2d(assets.hazard_breach_mat.clone()),
+                        Transform::from_xyz(
+                            center.x + sign_x * frame_half,
+                            center.y,
+                            Z_VACUUM_FRAME,
+                        )
+                        .with_scale(Vec3::new(2.5, TILE_SIZE - 11.0, 1.0)),
+                        frame_vis,
+                    ))
+                    .id(),
+            );
+        }
+
+        // Distinct Vacuum X-inside-Octagon glyph at top-left.
+        let vac_pos = Vec2::new(center.x - 14.0, center.y + 14.0);
+        vacuum_badge_parts.push(
+            parent
+                .spawn((
+                    Mesh2d(assets.octagon.clone()),
+                    MeshMaterial2d(assets.hazard_breach_mat.clone()),
+                    Transform::from_xyz(vac_pos.x, vac_pos.y, Z_HAZARD_OVERLAY)
+                        .with_scale(Vec3::new(12.0, 12.0, 1.0)),
+                    frame_vis,
+                ))
+                .id(),
+        );
+        for angle in [std::f32::consts::FRAC_PI_4, -std::f32::consts::FRAC_PI_4] {
+            vacuum_badge_parts.push(
+                parent
+                    .spawn((
+                        Mesh2d(assets.unit_square.clone()),
+                        MeshMaterial2d(assets.breach_vent_mat.clone()),
+                        Transform::from_xyz(vac_pos.x, vac_pos.y, Z_HAZARD_OVERLAY + 0.03)
+                            .with_rotation(Quat::from_rotation_z(angle))
+                            .with_scale(Vec3::new(8.5, 2.0, 1.0)),
+                        frame_vis,
+                    ))
+                    .id(),
+            );
+        }
+
+        let track = parent
+            .spawn((
+                Mesh2d(assets.unit_square.clone()),
+                MeshMaterial2d(assets.gauge_track_mat.clone()),
+                Transform::from_xyz(
+                    center.x + O2_BAR_CENTER_X,
+                    center.y + O2_BAR_TRACK_CENTER_Y,
+                    Z_OVERLAY_GAUGE,
+                )
+                .with_scale(Vec3::new(5.2, 16.0, 1.0)),
+                visibility_from_bool(show_o2_overlay),
+            ))
+            .id();
+
+        let show_fill = is_low_o2 && spec.oxygen_pct_norm > 0.005;
+        let fill_h = (spec.oxygen_pct_norm * O2_BAR_MAX_HEIGHT).max(1.5);
+        let fill_y = center.y + O2_BAR_BOTTOM_Y + fill_h * 0.5;
+        let fill_mat = if spec.oxygen_pct_norm * 100.0 < CRITICAL_O2_THRESHOLD_PCT {
+            assets.hazard_fire_mat.clone()
+        } else {
+            assets.hazard_low_o2_mat.clone()
+        };
+        let fill = parent
+            .spawn((
+                TileOverlayVisual,
+                Mesh2d(assets.unit_square.clone()),
+                MeshMaterial2d(fill_mat),
+                Transform::from_xyz(center.x + O2_BAR_CENTER_X, fill_y, Z_OVERLAY_GAUGE + 0.02)
+                    .with_scale(Vec3::new(3.2, fill_h, 1.0)),
+                visibility_from_bool(show_fill),
+            ))
+            .id();
+
+        (Some(shade), Some(track), Some(fill))
+    } else {
+        (None, None, None)
+    };
+
     let low_o2_badge = parent
         .spawn((
             Mesh2d(assets.triangle_left.clone()),
             MeshMaterial2d(assets.hazard_low_o2_mat.clone()),
             Transform::from_xyz(center.x - 14.0, center.y + 14.0, Z_HAZARD_OVERLAY)
-                .with_scale(Vec3::new(10.0, 10.0, 1.0)),
-            visibility_from_bool(spec.low_o2),
+                .with_scale(Vec3::new(11.0, 11.0, 1.0)),
+            visibility_from_bool(is_low_o2),
         ))
         .id();
 
+    // Fire overlays: thermal tint, distinct flame + core glyph, and 3-pip intensity meter.
+    let can_burn = !matches!(tile.kind, TileKind::HullWall | TileKind::Hardpoint);
+    let fire_shade =
+        if can_burn {
+            let shade_mat = match spec.fire_tier {
+                FireIntensityTier::Smoldering => assets.fire_shade_low_mat.clone(),
+                FireIntensityTier::Active => assets.fire_shade_med_mat.clone(),
+                FireIntensityTier::Inferno | FireIntensityTier::None => {
+                    assets.fire_shade_high_mat.clone()
+                }
+            };
+            Some(
+                parent
+                    .spawn((
+                        Mesh2d(assets.unit_square.clone()),
+                        MeshMaterial2d(shade_mat),
+                        Transform::from_xyz(center.x, center.y, Z_FIRE_SHADE)
+                            .with_scale(Vec3::new(TILE_SIZE - 4.0, TILE_SIZE - 4.0, 1.0)),
+                        visibility_from_bool(spec.on_fire),
+                    ))
+                    .id(),
+            )
+        } else {
+            None
+        };
+
+    let (fire_outer_scale, fire_inner_scale) = fire_glyph_scales(spec.fire_tier, 0.0, true);
+    let fire_pos = center + FIRE_GLYPH_OFFSET;
     let fire_badge = parent
         .spawn((
+            TileOverlayVisual,
             Mesh2d(assets.rhombus.clone()),
             MeshMaterial2d(assets.hazard_fire_mat.clone()),
-            Transform::from_xyz(center.x + 14.0, center.y + 14.0, Z_HAZARD_OVERLAY)
-                .with_scale(Vec3::new(12.0, 14.0, 1.0)),
+            Transform::from_xyz(fire_pos.x, fire_pos.y, Z_HAZARD_OVERLAY)
+                .with_scale(fire_outer_scale),
             visibility_from_bool(spec.on_fire),
         ))
         .id();
 
+    let fire_core = Some(
+        parent
+            .spawn((
+                TileOverlayVisual,
+                Mesh2d(assets.rhombus.clone()),
+                MeshMaterial2d(assets.fire_core_mat.clone()),
+                Transform::from_xyz(fire_pos.x, fire_pos.y, Z_HAZARD_OVERLAY + 0.02)
+                    .with_scale(fire_inner_scale),
+                visibility_from_bool(spec.on_fire),
+            ))
+            .id(),
+    );
+
+    let active_pips = spec.fire_tier.pip_count();
+    let mut fire_intensity_pips = Vec::with_capacity(3);
+    for pip_idx in 0..3 {
+        let pip_y = center.y - 2.5 + (pip_idx as f32) * 3.5;
+        let pip_mat = if pip_idx == 2 {
+            assets.fire_core_mat.clone()
+        } else {
+            assets.hazard_fire_mat.clone()
+        };
+        fire_intensity_pips.push(
+            parent
+                .spawn((
+                    Mesh2d(assets.unit_square.clone()),
+                    MeshMaterial2d(pip_mat),
+                    Transform::from_xyz(center.x + 15.5, pip_y, Z_OVERLAY_GAUGE + 0.02)
+                        .with_scale(Vec3::new(7.5, 2.2, 1.0)),
+                    visibility_from_bool(pip_idx < active_pips),
+                ))
+                .id(),
+        );
+    }
+
+    // Breach ring + 3 outward venting motion chevrons.
+    let breach_pos = center + BREACH_EPICENTER_OFFSET;
     let breach_badge = parent
         .spawn((
             Mesh2d(assets.annulus.clone()),
             MeshMaterial2d(assets.hazard_breach_mat.clone()),
-            Transform::from_xyz(center.x + 14.0, center.y - 14.0, Z_HAZARD_OVERLAY)
+            Transform::from_xyz(breach_pos.x, breach_pos.y, Z_HAZARD_OVERLAY)
                 .with_scale(Vec3::new(12.0, 12.0, 1.0)),
             visibility_from_bool(spec.breached),
         ))
         .id();
+
+    let mut breach_vent_chevrons = Vec::with_capacity(VENT_DIRECTIONS.len());
+    for (i, &dir) in VENT_DIRECTIONS.iter().enumerate() {
+        let (xy, rot, scale) =
+            venting_chevron_pose(center, dir, i, 0.0, spec.breach_severity, true);
+        breach_vent_chevrons.push(
+            parent
+                .spawn((
+                    TileOverlayVisual,
+                    Mesh2d(assets.triangle_right.clone()),
+                    MeshMaterial2d(assets.breach_vent_mat.clone()),
+                    Transform::from_xyz(xy.x, xy.y, Z_HAZARD_OVERLAY + 0.05)
+                        .with_rotation(rot)
+                        .with_scale(scale),
+                    visibility_from_bool(spec.breached),
+                ))
+                .id(),
+        );
+    }
 
     let scar_badge = parent
         .spawn((
@@ -1059,13 +1561,27 @@ fn spawn_tile_visuals(
         .id();
 
     TileVisualSlot {
+        center,
         open_parts,
         closed_parts,
+        unpowered_dim,
         conduit,
+        conduit_powered_node,
+        conduit_unpowered_node,
         conduit_severed_parts,
+        conduit_severed_stubs,
+        o2_shade,
+        vacuum_frame_parts,
         low_o2_badge,
+        vacuum_badge_parts,
+        o2_bar_track,
+        o2_bar_fill,
+        fire_shade,
         fire_badge,
+        fire_core,
+        fire_intensity_pips,
         breach_badge,
+        breach_vent_chevrons,
         scar_badge,
     }
 }

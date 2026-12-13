@@ -5,6 +5,7 @@ pub mod camera;
 pub mod dev_tools;
 pub mod hud;
 pub mod hull_cutaway;
+pub mod overlays;
 pub mod ship_view;
 pub mod tile_picker;
 
@@ -31,6 +32,13 @@ pub use hull_cutaway::{
     CUTAWAY_HIDE_THRESHOLD, HULL_CUTAWAY_SHADER_ASSET_PATH, HullCutawayMaterial,
     HullCutawayUniform, HullRoofLayer, build_hull_roof_mesh, hull_livery_colors,
     sync_hull_cutaway_system,
+};
+pub use overlays::{
+    BREACH_EPICENTER_OFFSET, CRITICAL_O2_THRESHOLD_PCT, DiegeticOverlayState, FIRE_GLYPH_OFFSET,
+    FireIntensityTier, LOW_O2_THRESHOLD_PCT, OxygenVisualTier, PAUSED_VENT_PHASES,
+    TileOverlayVisual, VACUUM_O2_THRESHOLD_PCT, VENT_DIRECTIONS, animate_diegetic_overlays_system,
+    classify_fire_tier, classify_oxygen_tier, fire_glyph_scales, normalized_fire_intensity,
+    normalized_o2_fill, venting_chevron_pose,
 };
 pub use ship_view::{
     ConduitState, RenderedShipRegistry, ShipRenderAssets, ShipVisualRoot, SubmoduleSilhouette,
@@ -105,6 +113,7 @@ impl Plugin for UiPlugin {
 
         app.init_resource::<CameraConfig>()
             .init_resource::<CameraRig>()
+            .init_resource::<DiegeticOverlayState>()
             .init_resource::<RenderedShipRegistry>()
             .init_resource::<ShipRenderAssets>()
             .init_resource::<SelectedTileState>();
@@ -139,6 +148,7 @@ impl Plugin for UiPlugin {
                 camera_apply_system,
                 sync_hull_cutaway_system,
                 sync_ship_visuals_system,
+                animate_diegetic_overlays_system,
                 sync_submodule_visuals_system,
                 sync_tile_reticles_system,
                 sync_sim_clock_hud_system,
