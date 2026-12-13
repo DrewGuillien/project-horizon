@@ -40,11 +40,17 @@ pub enum DataLoadError {
         category: String,
     },
     /// Manufacturer definition has an invalid identifier or parameters.
-    InvalidManufacturerDefinition { manufacturer_id: String, reason: String },
+    InvalidManufacturerDefinition {
+        manufacturer_id: String,
+        reason: String,
+    },
     /// Hull layout, hardpoint, or factory loadout definition is structurally invalid.
     InvalidHullDefinition { hull_id: String, reason: String },
     /// Submodule definition has invalid dimensions or parameters.
-    InvalidSubmoduleDefinition { submodule_id: String, reason: String },
+    InvalidSubmoduleDefinition {
+        submodule_id: String,
+        reason: String,
+    },
 }
 
 impl fmt::Display for DataLoadError {
@@ -99,10 +105,7 @@ impl fmt::Display for DataLoadError {
             Self::InvalidSubmoduleDefinition {
                 submodule_id,
                 reason,
-            } => write!(
-                f,
-                "invalid submodule definition `{submodule_id}`: {reason}"
-            ),
+            } => write!(f, "invalid submodule definition `{submodule_id}`: {reason}"),
         }
     }
 }
@@ -408,10 +411,7 @@ fn validate_hull_grid(
     if hull.layout.len() != height {
         return Err(DataLoadError::InvalidHullDefinition {
             hull_id: hull.id.clone(),
-            reason: format!(
-                "layout has {} rows, expected {height}",
-                hull.layout.len()
-            ),
+            reason: format!("layout has {} rows, expected {height}", hull.layout.len()),
         });
     }
 

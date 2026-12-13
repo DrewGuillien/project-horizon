@@ -144,7 +144,10 @@ pub fn build_hull_roof_mesh(grid: &ShipInteriorGrid, tile_size: f32) -> Mesh {
 /// Synchronizes `HullCutawayMaterial` alpha and roof visibility with `CameraRig.cutaway_alpha`.
 pub fn sync_hull_cutaway_system(
     rig: Res<CameraRig>,
-    mut roof_query: Query<(&MeshMaterial2d<HullCutawayMaterial>, &mut Visibility), With<HullRoofLayer>>,
+    mut roof_query: Query<
+        (&MeshMaterial2d<HullCutawayMaterial>, &mut Visibility),
+        With<HullRoofLayer>,
+    >,
     mut materials: ResMut<Assets<HullCutawayMaterial>>,
 ) {
     let alpha = rig.cutaway_alpha.clamp(0.0, 1.0);

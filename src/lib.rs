@@ -40,9 +40,8 @@ mod tests {
             speed_multiplier: 16,
             total_elapsed_seconds: 999.25,
         };
-        let bytes =
-            bincode::serde::encode_to_vec(&clock, bincode::config::standard())
-                .expect("serialize SimClock to bincode");
+        let bytes = bincode::serde::encode_to_vec(&clock, bincode::config::standard())
+            .expect("serialize SimClock to bincode");
         let (decoded, _): (SimClock, usize) =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
                 .expect("deserialize SimClock from bincode");

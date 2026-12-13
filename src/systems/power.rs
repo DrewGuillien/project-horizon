@@ -101,7 +101,9 @@ pub fn recompute_ship_power(
         let start_x = sub.grid_pos.x();
         let start_y = sub.grid_pos.y();
         let end_x = start_x.saturating_add(sub.footprint.width).min(grid.width);
-        let end_y = start_y.saturating_add(sub.footprint.height).min(grid.height);
+        let end_y = start_y
+            .saturating_add(sub.footprint.height)
+            .min(grid.height);
 
         for ty in start_y..end_y {
             for tx in start_x..end_x {
@@ -171,7 +173,9 @@ pub fn step_life_support(
         let start_x = sub.grid_pos.x();
         let start_y = sub.grid_pos.y();
         let end_x = start_x.saturating_add(sub.footprint.width).min(grid.width);
-        let end_y = start_y.saturating_add(sub.footprint.height).min(grid.height);
+        let end_y = start_y
+            .saturating_add(sub.footprint.height)
+            .min(grid.height);
 
         for ty in start_y..end_y {
             for tx in start_x..end_x {

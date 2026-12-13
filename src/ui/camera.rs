@@ -330,8 +330,8 @@ pub fn camera_input_system(
     let cursor_logical = window.cursor_position();
     let viewport_logical = Vec2::new(window.width(), window.height());
 
-    let dragging = mouse_buttons.pressed(MouseButton::Middle)
-        || mouse_buttons.pressed(MouseButton::Right);
+    let dragging =
+        mouse_buttons.pressed(MouseButton::Middle) || mouse_buttons.pressed(MouseButton::Right);
 
     if dragging {
         if let Some(current_cursor) = cursor_logical {

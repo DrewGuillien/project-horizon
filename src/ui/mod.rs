@@ -41,7 +41,10 @@ impl Plugin for UiPlugin {
             if !app.world().contains_resource::<Assets<ColorMaterial>>() {
                 app.init_resource::<Assets<ColorMaterial>>();
             }
-            if !app.world().contains_resource::<Assets<HullCutawayMaterial>>() {
+            if !app
+                .world()
+                .contains_resource::<Assets<HullCutawayMaterial>>()
+            {
                 app.init_resource::<Assets<HullCutawayMaterial>>();
             }
         }

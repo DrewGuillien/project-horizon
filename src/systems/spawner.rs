@@ -13,9 +13,17 @@ pub const STARTER_HULL_ID: &str = "aegis_mule_mk1";
 /// Errors returned by `spawn_ship` without panicking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpawnShipError {
-    HullNotFound { hull_id: String },
-    SubmoduleNotFound { hull_id: String, submodule_id: String },
-    InvalidLayout { hull_id: String, reason: String },
+    HullNotFound {
+        hull_id: String,
+    },
+    SubmoduleNotFound {
+        hull_id: String,
+        submodule_id: String,
+    },
+    InvalidLayout {
+        hull_id: String,
+        reason: String,
+    },
 }
 
 impl fmt::Display for SpawnShipError {
@@ -99,15 +107,15 @@ pub fn spawn_ship(
 
         for ty in entry.grid_pos.y()..end_y {
             for tx in entry.grid_pos.x()..end_x {
-                let tile =
-                    grid.get_mut(tx, ty)
-                        .ok_or_else(|| SpawnShipError::InvalidLayout {
-                            hull_id: hull_def.id.clone(),
-                            reason: format!(
-                                "submodule `{}` tile ({tx}, {ty}) out of bounds",
-                                sub_def.id
-                            ),
-                        })?;
+                let tile = grid
+                    .get_mut(tx, ty)
+                    .ok_or_else(|| SpawnShipError::InvalidLayout {
+                        hull_id: hull_def.id.clone(),
+                        reason: format!(
+                            "submodule `{}` tile ({tx}, {ty}) out of bounds",
+                            sub_def.id
+                        ),
+                    })?;
                 tile.submodule_id = Some(sub_pid);
             }
         }
@@ -190,10 +198,7 @@ fn default_tile_for_kind(kind: TileKind) -> ShipTile {
 }
 
 /// Startup system that loads and validates the RON data catalog into `DataRegistry` if absent.
-pub fn load_catalog_startup_system(
-    mut commands: Commands,
-    existing: Option<Res<DataRegistry>>,
-) {
+pub fn load_catalog_startup_system(mut commands: Commands, existing: Option<Res<DataRegistry>>) {
     if existing.is_some() {
         return;
     }

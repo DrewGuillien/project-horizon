@@ -4,8 +4,8 @@
 //! and `Submodule` components immutably without mutating simulation state.
 
 use crate::components::{
-    GridPos, GridSize, HardpointMount, HardpointSlotType, PersistentId, ShipHull,
-    ShipInteriorGrid, ShipTile, Submodule, SubmoduleCategory, TileKind,
+    GridPos, GridSize, HardpointMount, HardpointSlotType, PersistentId, ShipHull, ShipInteriorGrid,
+    ShipTile, Submodule, SubmoduleCategory, TileKind,
 };
 use crate::ui::camera::CameraRig;
 use crate::ui::hull_cutaway::{
@@ -157,10 +157,7 @@ pub fn submodule_to_local_center(
 }
 
 /// Derives the pure visual specification (silhouette, colors, conduit, and hazard cues) for a tile.
-pub fn tile_visual_spec(
-    tile: &ShipTile,
-    hardpoint: Option<&HardpointMount>,
-) -> TileVisualSpec {
+pub fn tile_visual_spec(tile: &ShipTile, hardpoint: Option<&HardpointMount>) -> TileVisualSpec {
     let (silhouette, base_color, detail_color, accent_color) = match tile.kind {
         TileKind::HullWall => (
             TileSilhouette::ArmoredWall,
@@ -407,7 +404,8 @@ impl FromWorld for ShipRenderAssets {
             door_frame_mat: materials.add(ColorMaterial::from_color(palette::DOOR_FRAME)),
             door_open_leaf_mat: materials.add(ColorMaterial::from_color(palette::DOOR_OPEN_LEAF)),
             door_open_seal_mat: materials.add(ColorMaterial::from_color(palette::DOOR_OPEN_SEAL)),
-            door_closed_leaf_mat: materials.add(ColorMaterial::from_color(palette::DOOR_CLOSED_LEAF)),
+            door_closed_leaf_mat: materials
+                .add(ColorMaterial::from_color(palette::DOOR_CLOSED_LEAF)),
             door_lock_bar_mat: materials.add(ColorMaterial::from_color(palette::DOOR_LOCK_BAR)),
             airlock_collar_mat: materials.add(ColorMaterial::from_color(palette::AIRLOCK_COLLAR)),
             airlock_body_mat: materials.add(ColorMaterial::from_color(palette::AIRLOCK_BODY)),
@@ -485,10 +483,7 @@ pub fn sync_ship_visuals_system(
     mut cutaway_materials: ResMut<Assets<HullCutawayMaterial>>,
     mut registry: ResMut<RenderedShipRegistry>,
     new_or_untracked_ships: Query<ShipVisualQueryItem<'_>, Without<ShipVisualRoot>>,
-    changed_ships: Query<
-        (Entity, &ShipHull, &ShipInteriorGrid),
-        Changed<ShipInteriorGrid>,
-    >,
+    changed_ships: Query<(Entity, &ShipHull, &ShipInteriorGrid), Changed<ShipInteriorGrid>>,
     mut root_queries: Query<(&mut ShipVisualRoot, &mut Transform), Without<ShipInteriorGrid>>,
     mut visibility_query: Query<&mut Visibility>,
     mut material_query: Query<&mut MeshMaterial2d<ColorMaterial>>,
@@ -547,10 +542,7 @@ pub fn sync_ship_visuals_system(
         {
             let x = (idx % usize::from(grid.width.max(1))) as u16;
             let y = (idx / usize::from(grid.width.max(1))) as u16;
-            let hp = hull
-                .hardpoints
-                .iter()
-                .find(|h| h.grid_pos == GridPos(x, y));
+            let hp = hull.hardpoints.iter().find(|h| h.grid_pos == GridPos(x, y));
             let spec = tile_visual_spec(tile, hp);
 
             set_entities_visibility(&mut visibility_query, &slot.open_parts, tile.door_open);
@@ -569,7 +561,11 @@ pub fn sync_ship_visuals_system(
                     };
                 }
             }
-            set_entities_visibility(&mut visibility_query, &slot.conduit_severed_parts, is_severed);
+            set_entities_visibility(
+                &mut visibility_query,
+                &slot.conduit_severed_parts,
+                is_severed,
+            );
 
             set_badge_visibility(&mut visibility_query, slot.low_o2_badge, spec.low_o2);
             set_badge_visibility(&mut visibility_query, slot.fire_badge, spec.on_fire);
@@ -637,17 +633,17 @@ fn spawn_ship_visual_hierarchy(
     let mut tile_slots = Vec::with_capacity(grid.tiles.len());
 
     let root_entity = commands
-        .spawn((
-            initial_transform,
-            Visibility::default(),
-        ))
+        .spawn((initial_transform, Visibility::default()))
         .with_children(|parent| {
             // Under-hull silhouette plate.
             parent.spawn((
                 Mesh2d(assets.unit_square.clone()),
                 MeshMaterial2d(assets.under_hull_mat.clone()),
-                Transform::from_xyz(0.0, 0.0, Z_UNDER_HULL)
-                    .with_scale(Vec3::new(total_w + 6.0, total_h + 6.0, 1.0)),
+                Transform::from_xyz(0.0, 0.0, Z_UNDER_HULL).with_scale(Vec3::new(
+                    total_w + 6.0,
+                    total_h + 6.0,
+                    1.0,
+                )),
             ));
 
             // Exterior hull roof layer driven by `hull_cutaway.wgsl`.
@@ -666,10 +662,7 @@ fn spawn_ship_visual_hierarchy(
                         continue;
                     };
                     let center = grid_to_local_center(x, y, grid.width, grid.height, TILE_SIZE);
-                    let hp = hull
-                        .hardpoints
-                        .iter()
-                        .find(|h| h.grid_pos == GridPos(x, y));
+                    let hp = hull.hardpoints.iter().find(|h| h.grid_pos == GridPos(x, y));
                     let spec = tile_visual_spec(tile, hp);
                     let slot = spawn_tile_visuals(parent, assets, center, tile, &spec);
                     tile_slots.push(slot);
@@ -709,8 +702,11 @@ fn spawn_tile_visuals(
             parent.spawn((
                 Mesh2d(assets.unit_square.clone()),
                 MeshMaterial2d(assets.wall_bevel_mat.clone()),
-                Transform::from_xyz(center.x, center.y, Z_TILE_DETAIL)
-                    .with_scale(Vec3::new(TILE_SIZE - 10.0, TILE_SIZE - 10.0, 1.0)),
+                Transform::from_xyz(center.x, center.y, Z_TILE_DETAIL).with_scale(Vec3::new(
+                    TILE_SIZE - 10.0,
+                    TILE_SIZE - 10.0,
+                    1.0,
+                )),
             ));
             parent.spawn((
                 Mesh2d(assets.rhombus.clone()),
@@ -723,8 +719,11 @@ fn spawn_tile_visuals(
             parent.spawn((
                 Mesh2d(assets.unit_square.clone()),
                 MeshMaterial2d(assets.floor_base_mat.clone()),
-                Transform::from_xyz(center.x, center.y, Z_TILE_BASE)
-                    .with_scale(Vec3::new(TILE_SIZE - 3.0, TILE_SIZE - 3.0, 1.0)),
+                Transform::from_xyz(center.x, center.y, Z_TILE_BASE).with_scale(Vec3::new(
+                    TILE_SIZE - 3.0,
+                    TILE_SIZE - 3.0,
+                    1.0,
+                )),
             ));
             parent.spawn((
                 Mesh2d(assets.unit_square.clone()),
@@ -737,14 +736,20 @@ fn spawn_tile_visuals(
             parent.spawn((
                 Mesh2d(assets.unit_square.clone()),
                 MeshMaterial2d(assets.corridor_margin_mat.clone()),
-                Transform::from_xyz(center.x, center.y, Z_TILE_BASE)
-                    .with_scale(Vec3::new(TILE_SIZE - 2.0, TILE_SIZE - 2.0, 1.0)),
+                Transform::from_xyz(center.x, center.y, Z_TILE_BASE).with_scale(Vec3::new(
+                    TILE_SIZE - 2.0,
+                    TILE_SIZE - 2.0,
+                    1.0,
+                )),
             ));
             parent.spawn((
                 Mesh2d(assets.unit_square.clone()),
                 MeshMaterial2d(assets.corridor_deck_mat.clone()),
-                Transform::from_xyz(center.x, center.y, Z_TILE_DETAIL)
-                    .with_scale(Vec3::new(TILE_SIZE - 4.0, TILE_SIZE * 0.54, 1.0)),
+                Transform::from_xyz(center.x, center.y, Z_TILE_DETAIL).with_scale(Vec3::new(
+                    TILE_SIZE - 4.0,
+                    TILE_SIZE * 0.54,
+                    1.0,
+                )),
             ));
             // Twin high-contrast guide rails differentiating corridors from Floor rooms.
             for offset_y in [-11.0_f32, 11.0_f32] {
@@ -760,8 +765,11 @@ fn spawn_tile_visuals(
             parent.spawn((
                 Mesh2d(assets.unit_square.clone()),
                 MeshMaterial2d(assets.floor_base_mat.clone()),
-                Transform::from_xyz(center.x, center.y, Z_TILE_BASE)
-                    .with_scale(Vec3::new(TILE_SIZE - 2.0, TILE_SIZE - 2.0, 1.0)),
+                Transform::from_xyz(center.x, center.y, Z_TILE_BASE).with_scale(Vec3::new(
+                    TILE_SIZE - 2.0,
+                    TILE_SIZE - 2.0,
+                    1.0,
+                )),
             ));
             // Heavy doorway jambs.
             for offset_x in [-19.0_f32, 19.0_f32] {
@@ -849,8 +857,11 @@ fn spawn_tile_visuals(
             parent.spawn((
                 Mesh2d(assets.unit_square.clone()),
                 MeshMaterial2d(assets.airlock_body_mat.clone()),
-                Transform::from_xyz(center.x, center.y, Z_TILE_BASE)
-                    .with_scale(Vec3::new(TILE_SIZE - 2.0, TILE_SIZE - 2.0, 1.0)),
+                Transform::from_xyz(center.x, center.y, Z_TILE_BASE).with_scale(Vec3::new(
+                    TILE_SIZE - 2.0,
+                    TILE_SIZE - 2.0,
+                    1.0,
+                )),
             ));
             // Distinct octagonal yellow docking collar.
             parent.spawn((
@@ -904,8 +915,11 @@ fn spawn_tile_visuals(
             parent.spawn((
                 Mesh2d(assets.unit_square.clone()),
                 MeshMaterial2d(assets.hardpoint_base_mat.clone()),
-                Transform::from_xyz(center.x, center.y, Z_TILE_BASE)
-                    .with_scale(Vec3::new(TILE_SIZE - 2.0, TILE_SIZE - 2.0, 1.0)),
+                Transform::from_xyz(center.x, center.y, Z_TILE_BASE).with_scale(Vec3::new(
+                    TILE_SIZE - 2.0,
+                    TILE_SIZE - 2.0,
+                    1.0,
+                )),
             ));
             parent.spawn((
                 Mesh2d(assets.hexagon.clone()),
@@ -1118,8 +1132,11 @@ pub fn sync_submodule_visuals_system(
                 parent.spawn((
                     Mesh2d(assets.unit_square.clone()),
                     MeshMaterial2d(trim_mat),
-                    Transform::from_xyz(0.0, 0.0, 0.0)
-                        .with_scale(Vec3::new(footprint_w, footprint_h, 1.0)),
+                    Transform::from_xyz(0.0, 0.0, 0.0).with_scale(Vec3::new(
+                        footprint_w,
+                        footprint_h,
+                        1.0,
+                    )),
                 ));
                 // Inner dark equipment chassis.
                 parent.spawn((
@@ -1132,7 +1149,13 @@ pub fn sync_submodule_visuals_system(
                     )),
                 ));
 
-                spawn_submodule_icon(parent, &assets, icon_mat, spec.silhouette, footprint_w.min(footprint_h));
+                spawn_submodule_icon(
+                    parent,
+                    &assets,
+                    icon_mat,
+                    spec.silhouette,
+                    footprint_w.min(footprint_h),
+                );
             })
             .id();
 
@@ -1153,14 +1176,16 @@ fn spawn_submodule_icon(
             parent.spawn((
                 Mesh2d(assets.annulus.clone()),
                 MeshMaterial2d(icon_mat.clone()),
-                Transform::from_xyz(0.0, 0.0, 0.2)
-                    .with_scale(Vec3::new(icon_size, icon_size, 1.0)),
+                Transform::from_xyz(0.0, 0.0, 0.2).with_scale(Vec3::new(icon_size, icon_size, 1.0)),
             ));
             parent.spawn((
                 Mesh2d(assets.hexagon.clone()),
                 MeshMaterial2d(icon_mat),
-                Transform::from_xyz(0.0, 0.0, 0.25)
-                    .with_scale(Vec3::new(icon_size * 0.48, icon_size * 0.48, 1.0)),
+                Transform::from_xyz(0.0, 0.0, 0.25).with_scale(Vec3::new(
+                    icon_size * 0.48,
+                    icon_size * 0.48,
+                    1.0,
+                )),
             ));
         }
         SubmoduleSilhouette::LifeSupportScrubber => {
@@ -1168,29 +1193,41 @@ fn spawn_submodule_icon(
                 parent.spawn((
                     Mesh2d(assets.circle.clone()),
                     MeshMaterial2d(icon_mat.clone()),
-                    Transform::from_xyz(offset_x, 0.0, 0.2)
-                        .with_scale(Vec3::new(icon_size * 0.42, icon_size * 0.42, 1.0)),
+                    Transform::from_xyz(offset_x, 0.0, 0.2).with_scale(Vec3::new(
+                        icon_size * 0.42,
+                        icon_size * 0.42,
+                        1.0,
+                    )),
                 ));
             }
             parent.spawn((
                 Mesh2d(assets.unit_square.clone()),
                 MeshMaterial2d(icon_mat),
-                Transform::from_xyz(0.0, 0.0, 0.25)
-                    .with_scale(Vec3::new(icon_size * 0.72, 3.0, 1.0)),
+                Transform::from_xyz(0.0, 0.0, 0.25).with_scale(Vec3::new(
+                    icon_size * 0.72,
+                    3.0,
+                    1.0,
+                )),
             ));
         }
         SubmoduleSilhouette::MedbayCross => {
             parent.spawn((
                 Mesh2d(assets.unit_square.clone()),
                 MeshMaterial2d(icon_mat.clone()),
-                Transform::from_xyz(0.0, 0.0, 0.2)
-                    .with_scale(Vec3::new(icon_size * 0.75, icon_size * 0.26, 1.0)),
+                Transform::from_xyz(0.0, 0.0, 0.2).with_scale(Vec3::new(
+                    icon_size * 0.75,
+                    icon_size * 0.26,
+                    1.0,
+                )),
             ));
             parent.spawn((
                 Mesh2d(assets.unit_square.clone()),
                 MeshMaterial2d(icon_mat),
-                Transform::from_xyz(0.0, 0.0, 0.25)
-                    .with_scale(Vec3::new(icon_size * 0.26, icon_size * 0.75, 1.0)),
+                Transform::from_xyz(0.0, 0.0, 0.25).with_scale(Vec3::new(
+                    icon_size * 0.26,
+                    icon_size * 0.75,
+                    1.0,
+                )),
             ));
         }
         SubmoduleSilhouette::CargoPallet => {
@@ -1198,8 +1235,11 @@ fn spawn_submodule_icon(
                 parent.spawn((
                     Mesh2d(assets.unit_square.clone()),
                     MeshMaterial2d(icon_mat.clone()),
-                    Transform::from_xyz(0.0, offset_y, 0.2)
-                        .with_scale(Vec3::new(icon_size * 0.85, icon_size * 0.16, 1.0)),
+                    Transform::from_xyz(0.0, offset_y, 0.2).with_scale(Vec3::new(
+                        icon_size * 0.85,
+                        icon_size * 0.16,
+                        1.0,
+                    )),
                 ));
             }
         }
@@ -1207,64 +1247,91 @@ fn spawn_submodule_icon(
             parent.spawn((
                 Mesh2d(assets.rhombus.clone()),
                 MeshMaterial2d(icon_mat.clone()),
-                Transform::from_xyz(0.0, 0.0, 0.2)
-                    .with_scale(Vec3::new(icon_size * 0.65, icon_size * 0.65, 1.0)),
+                Transform::from_xyz(0.0, 0.0, 0.2).with_scale(Vec3::new(
+                    icon_size * 0.65,
+                    icon_size * 0.65,
+                    1.0,
+                )),
             ));
             parent.spawn((
                 Mesh2d(assets.unit_square.clone()),
                 MeshMaterial2d(icon_mat),
-                Transform::from_xyz(0.0, 0.0, 0.25)
-                    .with_scale(Vec3::new(icon_size * 0.95, 3.5, 1.0)),
+                Transform::from_xyz(0.0, 0.0, 0.25).with_scale(Vec3::new(
+                    icon_size * 0.95,
+                    3.5,
+                    1.0,
+                )),
             ));
         }
         SubmoduleSilhouette::ThrusterNozzle => {
             parent.spawn((
                 Mesh2d(assets.triangle_right.clone()),
                 MeshMaterial2d(icon_mat),
-                Transform::from_xyz(0.0, 0.0, 0.2)
-                    .with_scale(Vec3::new(icon_size * 0.8, icon_size * 0.8, 1.0)),
+                Transform::from_xyz(0.0, 0.0, 0.2).with_scale(Vec3::new(
+                    icon_size * 0.8,
+                    icon_size * 0.8,
+                    1.0,
+                )),
             ));
         }
         SubmoduleSilhouette::ShieldEmitter => {
             parent.spawn((
                 Mesh2d(assets.annulus.clone()),
                 MeshMaterial2d(icon_mat.clone()),
-                Transform::from_xyz(0.0, 0.0, 0.2)
-                    .with_scale(Vec3::new(icon_size * 0.9, icon_size * 0.9, 1.0)),
+                Transform::from_xyz(0.0, 0.0, 0.2).with_scale(Vec3::new(
+                    icon_size * 0.9,
+                    icon_size * 0.9,
+                    1.0,
+                )),
             ));
             parent.spawn((
                 Mesh2d(assets.circle.clone()),
                 MeshMaterial2d(icon_mat),
-                Transform::from_xyz(0.0, 0.0, 0.25)
-                    .with_scale(Vec3::new(icon_size * 0.35, icon_size * 0.35, 1.0)),
+                Transform::from_xyz(0.0, 0.0, 0.25).with_scale(Vec3::new(
+                    icon_size * 0.35,
+                    icon_size * 0.35,
+                    1.0,
+                )),
             ));
         }
         SubmoduleSilhouette::WeaponTurret => {
             parent.spawn((
                 Mesh2d(assets.circle.clone()),
                 MeshMaterial2d(icon_mat.clone()),
-                Transform::from_xyz(-icon_size * 0.12, 0.0, 0.2)
-                    .with_scale(Vec3::new(icon_size * 0.55, icon_size * 0.55, 1.0)),
+                Transform::from_xyz(-icon_size * 0.12, 0.0, 0.2).with_scale(Vec3::new(
+                    icon_size * 0.55,
+                    icon_size * 0.55,
+                    1.0,
+                )),
             ));
             parent.spawn((
                 Mesh2d(assets.unit_square.clone()),
                 MeshMaterial2d(icon_mat),
-                Transform::from_xyz(icon_size * 0.22, 0.0, 0.25)
-                    .with_scale(Vec3::new(icon_size * 0.55, icon_size * 0.2, 1.0)),
+                Transform::from_xyz(icon_size * 0.22, 0.0, 0.25).with_scale(Vec3::new(
+                    icon_size * 0.55,
+                    icon_size * 0.2,
+                    1.0,
+                )),
             ));
         }
         SubmoduleSilhouette::JumpDriveRing => {
             parent.spawn((
                 Mesh2d(assets.octagon.clone()),
                 MeshMaterial2d(icon_mat.clone()),
-                Transform::from_xyz(0.0, 0.0, 0.2)
-                    .with_scale(Vec3::new(icon_size * 0.9, icon_size * 0.9, 1.0)),
+                Transform::from_xyz(0.0, 0.0, 0.2).with_scale(Vec3::new(
+                    icon_size * 0.9,
+                    icon_size * 0.9,
+                    1.0,
+                )),
             ));
             parent.spawn((
                 Mesh2d(assets.rhombus.clone()),
                 MeshMaterial2d(assets.sub_chassis_mat.clone()),
-                Transform::from_xyz(0.0, 0.0, 0.25)
-                    .with_scale(Vec3::new(icon_size * 0.45, icon_size * 0.45, 1.0)),
+                Transform::from_xyz(0.0, 0.0, 0.25).with_scale(Vec3::new(
+                    icon_size * 0.45,
+                    icon_size * 0.45,
+                    1.0,
+                )),
             ));
         }
     }

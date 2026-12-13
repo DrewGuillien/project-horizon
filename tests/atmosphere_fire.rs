@@ -93,7 +93,9 @@ fn o2_diffusion_respects_walls_and_closed_doors_and_equilibrates_when_opened() {
 
     {
         let g = app.world().get::<ShipInteriorGrid>(ship).expect("grid");
-        let room_ab: Vec<f32> = (1..=5).map(|x| g.get(x, 1).expect("tile").oxygen_pct).collect();
+        let room_ab: Vec<f32> = (1..=5)
+            .map(|x| g.get(x, 1).expect("tile").oxygen_pct)
+            .collect();
         let sum_ab: f32 = room_ab.iter().sum();
         assert!(
             (sum_ab - 200.0).abs() < 0.05,
@@ -148,13 +150,22 @@ fn hull_breach_vents_room_rapidly_while_closed_bulkhead_protects_adjacent_room()
     // Second ship with a breached HullWall at (1, 0) bordering Floor (1, 1), and a third
     // with higher breach_severity = 2.0 to verify severity scaling.
     let mut wall_breach_grid = build_grid(4, 3, &["####", "#..#", "####"]);
-    wall_breach_grid.get_mut(1, 0).expect("wall").breach_severity = 1.0;
+    wall_breach_grid
+        .get_mut(1, 0)
+        .expect("wall")
+        .breach_severity = 1.0;
 
     let mut severe_breach_grid = build_grid(4, 3, &["####", "#..#", "####"]);
-    severe_breach_grid.get_mut(1, 1).expect("tile").breach_severity = 2.0;
+    severe_breach_grid
+        .get_mut(1, 1)
+        .expect("tile")
+        .breach_severity = 2.0;
 
     let mut mild_breach_grid = build_grid(4, 3, &["####", "#..#", "####"]);
-    mild_breach_grid.get_mut(1, 1).expect("tile").breach_severity = 0.5;
+    mild_breach_grid
+        .get_mut(1, 1)
+        .expect("tile")
+        .breach_severity = 0.5;
 
     let ship = app.world_mut().spawn(grid).id();
     let wall_ship = app.world_mut().spawn(wall_breach_grid).id();
@@ -180,9 +191,15 @@ fn hull_breach_vents_room_rapidly_while_closed_bulkhead_protects_adjacent_room()
         assert_eq!(g.get(4, 1).expect("room B").oxygen_pct, 100.0);
         assert_eq!(g.get(5, 1).expect("room B").oxygen_pct, 100.0);
 
-        let wg = app.world().get::<ShipInteriorGrid>(wall_ship).expect("wall ship");
+        let wg = app
+            .world()
+            .get::<ShipInteriorGrid>(wall_ship)
+            .expect("wall ship");
         assert!(
-            wg.get(1, 1).expect("floor next to breached wall").oxygen_pct < 25.0,
+            wg.get(1, 1)
+                .expect("floor next to breached wall")
+                .oxygen_pct
+                < 25.0,
             "floor adjacent to breached HullWall must vent rapidly"
         );
 
@@ -305,7 +322,9 @@ fn setup_determinism_scenario() -> (App, Entity) {
 
     // Clone the starter ship's ShipInteriorGrid or build a multi-hazard scenario on it.
     let starter_entity = {
-        let mut q = app.world_mut().query_filtered::<Entity, With<ShipInteriorGrid>>();
+        let mut q = app
+            .world_mut()
+            .query_filtered::<Entity, With<ShipInteriorGrid>>();
         q.single(app.world()).expect("starter ship spawned")
     };
 
@@ -346,17 +365,29 @@ fn atmosphere_and_fire_are_deterministic_across_1x_4x_16x_and_pause_toggles() {
     );
 
     // Run 320 base ticks (5.0 seconds) at 1x, 4x (80 ticks), and 16x (20 ticks).
-    app_1x.world_mut().resource_mut::<SimClock>().speed_multiplier = 1;
+    app_1x
+        .world_mut()
+        .resource_mut::<SimClock>()
+        .speed_multiplier = 1;
     step_ticks(&mut app_1x, 320);
 
-    app_4x.world_mut().resource_mut::<SimClock>().speed_multiplier = 4;
+    app_4x
+        .world_mut()
+        .resource_mut::<SimClock>()
+        .speed_multiplier = 4;
     step_ticks(&mut app_4x, 80);
 
-    app_16x.world_mut().resource_mut::<SimClock>().speed_multiplier = 16;
+    app_16x
+        .world_mut()
+        .resource_mut::<SimClock>()
+        .speed_multiplier = 16;
     step_ticks(&mut app_16x, 20);
 
     // Mixed run with pause toggles: 32*1 + 50*0 + 24*4 + 10*0 + 12*16 = 320 simulated ticks.
-    app_mixed.world_mut().resource_mut::<SimClock>().speed_multiplier = 1;
+    app_mixed
+        .world_mut()
+        .resource_mut::<SimClock>()
+        .speed_multiplier = 1;
     step_ticks(&mut app_mixed, 32);
 
     let snapshot_before_pause = app_mixed
@@ -390,7 +421,10 @@ fn atmosphere_and_fire_are_deterministic_across_1x_4x_16x_and_pause_toggles() {
         .zip(snapshot_during_pause.tiles.iter())
         .enumerate()
     {
-        assert_eq!(before.oxygen_pct, after.oxygen_pct, "paused O2 changed at tile {idx}");
+        assert_eq!(
+            before.oxygen_pct, after.oxygen_pct,
+            "paused O2 changed at tile {idx}"
+        );
         assert_eq!(
             before.fire_intensity, after.fire_intensity,
             "paused fire changed at tile {idx}"
@@ -416,7 +450,10 @@ fn atmosphere_and_fire_are_deterministic_across_1x_4x_16x_and_pause_toggles() {
 
     let g_1x = app_1x.world().get::<ShipInteriorGrid>(ship_1x).expect("1x");
     let g_4x = app_4x.world().get::<ShipInteriorGrid>(ship_4x).expect("4x");
-    let g_16x = app_16x.world().get::<ShipInteriorGrid>(ship_16x).expect("16x");
+    let g_16x = app_16x
+        .world()
+        .get::<ShipInteriorGrid>(ship_16x)
+        .expect("16x");
     let g_mix = app_mixed
         .world()
         .get::<ShipInteriorGrid>(ship_mixed)
@@ -489,7 +526,10 @@ fn non_finite_values_and_malformed_grids_never_panic() {
     app.world_mut().resource_mut::<SimClock>().speed_multiplier = 4;
     step_ticks(&mut app, 16);
 
-    let g = app.world().get::<ShipInteriorGrid>(bad_ship).expect("bad ship");
+    let g = app
+        .world()
+        .get::<ShipInteriorGrid>(bad_ship)
+        .expect("bad ship");
     for tile in &g.tiles {
         assert!(tile.oxygen_pct.is_finite());
         assert!((0.0..=100.0).contains(&tile.oxygen_pct));
