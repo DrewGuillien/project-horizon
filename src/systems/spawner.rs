@@ -1,14 +1,21 @@
 //! Startup catalog loading and ship grid spawning systems.
 
 use crate::components::{
-    HardpointMount, ShipHull, ShipInteriorGrid, ShipTile, Submodule, TileKind,
+    CrewExertion, CrewLocation, CrewMember, CrewOrder, CrewRank, Department, GridPos,
+    HardpointMount, PersistentId, ShipHull, ShipInteriorGrid, ShipTile, SkillType, Submodule,
+    TileKind,
 };
 use crate::resources::{DataRegistry, PersistentIdGenerator};
+use crate::systems::atmosphere::valid_grid_dimensions;
 use bevy::prelude::*;
+use std::collections::HashMap;
 use std::fmt;
 
 /// Default starter player hull ID spawned on startup if no ship exists yet.
 pub const STARTER_HULL_ID: &str = "aegis_mule_mk1";
+
+/// Number of starter crew members spawned onto the starter courier vessel.
+pub const STARTER_CREW_COUNT: usize = 5;
 
 /// Errors returned by `spawn_ship` without panicking.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,4 +236,157 @@ pub fn spawn_starter_ship_startup_system(
     if let Err(err) = spawn_ship(&mut commands, registry, STARTER_HULL_ID, &mut id_gen) {
         error!("Failed to spawn starter ship `{STARTER_HULL_ID}`: {err}");
     }
+}
+
+struct StarterCrewBlueprint {
+    name: &'static str,
+    department: Department,
+    rank: CrewRank,
+    primary_skill: SkillType,
+    primary_skill_level: f32,
+    preferred_tile: GridPos,
+    mentored_by_index: Option<usize>,
+}
+
+const STARTER_CREW_ROSTER: [StarterCrewBlueprint; STARTER_CREW_COUNT] = [
+    StarterCrewBlueprint {
+        name: "Cmdr. Elena Vance",
+        department: Department::Helm,
+        rank: CrewRank::SeniorOfficer,
+        primary_skill: SkillType::Piloting,
+        primary_skill_level: 3.0,
+        preferred_tile: GridPos(8, 1),
+        mentored_by_index: None,
+    },
+    StarterCrewBlueprint {
+        name: "Chief Marcus Cole",
+        department: Department::Engineering,
+        rank: CrewRank::SeniorOfficer,
+        primary_skill: SkillType::Engineering,
+        primary_skill_level: 3.0,
+        preferred_tile: GridPos(1, 2),
+        mentored_by_index: None,
+    },
+    StarterCrewBlueprint {
+        name: "Spec. Kira Sato",
+        department: Department::Gunnery,
+        rank: CrewRank::Specialist,
+        primary_skill: SkillType::Gunnery,
+        primary_skill_level: 2.0,
+        preferred_tile: GridPos(8, 2),
+        mentored_by_index: None,
+    },
+    StarterCrewBlueprint {
+        name: "Spec. Devon Reyes",
+        department: Department::Medbay,
+        rank: CrewRank::Specialist,
+        primary_skill: SkillType::Medicine,
+        primary_skill_level: 2.0,
+        preferred_tile: GridPos(6, 1),
+        mentored_by_index: None,
+    },
+    StarterCrewBlueprint {
+        name: "Apprentice Tobi Okafor",
+        department: Department::Logistics,
+        rank: CrewRank::Junior,
+        primary_skill: SkillType::Logistics,
+        primary_skill_level: 1.0,
+        preferred_tile: GridPos(6, 3),
+        mentored_by_index: Some(1),
+    },
+];
+
+fn is_spawnable_floor(grid: &ShipInteriorGrid, pos: GridPos) -> bool {
+    grid.get(pos.x(), pos.y())
+        .is_some_and(|t| matches!(t.kind, TileKind::Floor | TileKind::Corridor))
+}
+
+fn resolve_spawn_tile(grid: &ShipInteriorGrid, preferred: GridPos) -> Option<GridPos> {
+    if is_spawnable_floor(grid, preferred) {
+        return Some(preferred);
+    }
+    let (width, height) = valid_grid_dimensions(grid)?;
+    for y in 0..height {
+        for x in 0..width {
+            let candidate = GridPos(x as u16, y as u16);
+            if is_spawnable_floor(grid, candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Spawns the 5-person starter courier `CrewMember` roster onto `ship_pid`'s `ShipInteriorGrid`.
+pub fn spawn_starter_crew(
+    commands: &mut Commands,
+    ship_pid: PersistentId,
+    grid: &ShipInteriorGrid,
+    id_gen: &mut PersistentIdGenerator,
+) -> Vec<Entity> {
+    if valid_grid_dimensions(grid).is_none() {
+        return Vec::new();
+    }
+
+    let mut allocated_pids = Vec::with_capacity(STARTER_CREW_ROSTER.len());
+    for _ in 0..STARTER_CREW_ROSTER.len() {
+        allocated_pids.push(id_gen.allocate());
+    }
+
+    let mut spawned = Vec::with_capacity(STARTER_CREW_ROSTER.len());
+    for (idx, spec) in STARTER_CREW_ROSTER.iter().enumerate() {
+        let Some(tile) = resolve_spawn_tile(grid, spec.preferred_tile) else {
+            continue;
+        };
+        let mut skills = HashMap::new();
+        skills.insert(spec.primary_skill, spec.primary_skill_level);
+        let mentor_id = spec
+            .mentored_by_index
+            .and_then(|mentor_idx| allocated_pids.get(mentor_idx).copied());
+
+        let entity = commands
+            .spawn((
+                allocated_pids[idx],
+                CrewMember {
+                    name: spec.name.to_string(),
+                    department: spec.department,
+                    rank: spec.rank,
+                    mentor_id,
+                    skills,
+                    traits: Vec::new(),
+                    health: 100.0,
+                    morale: 85.0,
+                    fatigue: 0.0,
+                    current_order: CrewOrder::FollowDepartmentStance,
+                },
+                CrewLocation {
+                    ship_id: ship_pid,
+                    tile,
+                    move_progress: 0.0,
+                    path: Vec::new(),
+                    work_progress: 0.0,
+                },
+                CrewExertion::Idle,
+            ))
+            .id();
+        spawned.push(entity);
+    }
+
+    spawned
+}
+
+/// Startup system that spawns the 5 starter crew members onto the starter ship if no crew exist yet.
+pub fn spawn_starter_crew_startup_system(
+    mut commands: Commands,
+    existing_crew: Query<(), With<CrewMember>>,
+    ships: Query<(&PersistentId, &ShipInteriorGrid)>,
+    mut id_gen: ResMut<PersistentIdGenerator>,
+) {
+    if !existing_crew.is_empty() {
+        return;
+    }
+    let Some((ship_pid, grid)) = ships.iter().next() else {
+        return;
+    };
+    spawn_starter_crew(&mut commands, *ship_pid, grid, &mut id_gen);
 }

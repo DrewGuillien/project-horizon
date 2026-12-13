@@ -1,19 +1,24 @@
 //! Fixed-timestep simulation systems and plugin registration.
 
 pub mod atmosphere;
+pub mod crew;
 pub mod power;
 pub mod spawner;
 
 pub use atmosphere::{
     AtmosphereFireConfig, atmosphere_and_fire_system, is_tile_permeable, step_atmosphere_and_fire,
 };
+pub use crew::{
+    CrewSimConfig, find_crew_path, interior_simulation_system, is_tile_hazardous, is_tile_walkable,
+    step_crew_o2_and_health, step_crew_on_ship,
+};
 pub use power::{
     interior_atmosphere_and_life_support_system, power_flood_fill_system, recompute_ship_power,
     step_life_support,
 };
 pub use spawner::{
-    STARTER_HULL_ID, SpawnShipError, load_catalog_startup_system, spawn_ship,
-    spawn_starter_ship_startup_system,
+    STARTER_CREW_COUNT, STARTER_HULL_ID, SpawnShipError, load_catalog_startup_system, spawn_ship,
+    spawn_starter_crew, spawn_starter_crew_startup_system, spawn_starter_ship_startup_system,
 };
 
 use crate::resources::{PersistentIdGenerator, SimClock};
@@ -27,11 +32,13 @@ impl Plugin for SimPlugin {
         app.init_resource::<SimClock>()
             .init_resource::<PersistentIdGenerator>()
             .init_resource::<AtmosphereFireConfig>()
+            .init_resource::<CrewSimConfig>()
             .add_systems(
                 Startup,
                 (
                     load_catalog_startup_system,
                     spawn_starter_ship_startup_system,
+                    spawn_starter_crew_startup_system,
                 )
                     .chain(),
             )
@@ -40,7 +47,7 @@ impl Plugin for SimPlugin {
                 (
                     advance_sim_clock,
                     power_flood_fill_system,
-                    interior_atmosphere_and_life_support_system,
+                    interior_simulation_system,
                 )
                     .chain(),
             );
