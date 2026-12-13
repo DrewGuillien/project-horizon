@@ -3,8 +3,12 @@
 //! Presentation and UI systems under `src/ui/` emit these `Message` types without
 //! mutating `SimClock` or `ShipInteriorGrid` directly (ADR-002).
 
-use crate::components::{GridPos, ShipInteriorGrid, TileKind};
+use crate::components::{
+    CrewExertion, CrewLocation, CrewMember, CrewOrder, GridPos, PersistentId, ShipInteriorGrid,
+    TileKind,
+};
 use crate::resources::SimClock;
+use crate::systems::crew::{CrewSimConfig, compute_crew_order_path};
 use bevy::prelude::*;
 
 /// System set in `Update` where `SimPlugin` applies queued player/playtester commands.
@@ -29,6 +33,13 @@ pub enum SetSimClock {
 pub struct ToggleDoor {
     pub ship_entity: Entity,
     pub tile: GridPos,
+}
+
+/// Player command message to assign a direct `CrewOrder` to a specific `CrewMember`.
+#[derive(Message, Debug, Clone, PartialEq, Eq)]
+pub struct AssignCrewOrder {
+    pub crew_entity: Entity,
+    pub order: CrewOrder,
 }
 
 /// Playtester hazard manipulation actions gated behind the `dev-tools` feature.
@@ -185,5 +196,76 @@ pub fn apply_dev_hazard_commands_system(
         if let Ok(mut grid) = grids.get_mut(cmd.ship_entity) {
             apply_dev_hazard_action(&mut grid, cmd.tile, cmd.action);
         }
+    }
+}
+
+/// Applies an `AssignCrewOrder` command to a living `CrewMember` on `grid`,
+/// immediately updating `current_order` and precomputing `loc.path` so paths
+/// render cleanly even while `SimClock.paused == true`.
+pub fn apply_assign_crew_order(
+    grid: &ShipInteriorGrid,
+    member: &mut CrewMember,
+    loc: &mut CrewLocation,
+    exertion: &mut CrewExertion,
+    order: &CrewOrder,
+    config: &CrewSimConfig,
+) -> bool {
+    if !member.health.is_finite() || member.health <= 0.0 {
+        return false;
+    }
+
+    match *order {
+        CrewOrder::FollowDepartmentStance => {
+            member.current_order = CrewOrder::FollowDepartmentStance;
+            loc.path.clear();
+            loc.move_progress = 0.0;
+            loc.work_progress = 0.0;
+            *exertion = CrewExertion::Idle;
+            true
+        }
+        CrewOrder::MoveToTile { x, y }
+        | CrewOrder::RepairTile { x, y }
+        | CrewOrder::FightFire { x, y } => {
+            if grid.index(x, y).is_none() {
+                return false;
+            }
+            member.current_order = order.clone();
+            loc.move_progress = 0.0;
+            loc.work_progress = 0.0;
+            loc.path = compute_crew_order_path(grid, loc.tile, order, config).unwrap_or_default();
+            true
+        }
+        CrewOrder::TreatPatient(patient_id) => {
+            member.current_order = CrewOrder::TreatPatient(patient_id);
+            loc.path.clear();
+            loc.move_progress = 0.0;
+            loc.work_progress = 0.0;
+            true
+        }
+    }
+}
+
+/// Consumes `AssignCrewOrder` messages and updates matching `CrewMember` and `CrewLocation` state.
+pub fn apply_assign_crew_order_system(
+    mut commands: MessageReader<AssignCrewOrder>,
+    config: Res<CrewSimConfig>,
+    ships: Query<(&PersistentId, &ShipInteriorGrid)>,
+    mut crew: Query<(&mut CrewMember, &mut CrewLocation, &mut CrewExertion)>,
+) {
+    for cmd in commands.read() {
+        let Ok((mut member, mut loc, mut exertion)) = crew.get_mut(cmd.crew_entity) else {
+            continue;
+        };
+        let Some((_, grid)) = ships.iter().find(|(pid, _)| **pid == loc.ship_id) else {
+            continue;
+        };
+        apply_assign_crew_order(
+            grid,
+            &mut member,
+            &mut loc,
+            &mut exertion,
+            &cmd.order,
+            &config,
+        );
     }
 }

@@ -1,6 +1,7 @@
 //! Presentation and UI plugin (strictly decoupled from simulation mutation).
 
 pub mod camera;
+pub mod crew_ui;
 #[cfg(feature = "dev-tools")]
 pub mod dev_tools;
 pub mod hud;
@@ -12,8 +13,21 @@ pub mod tile_picker;
 pub use camera::{
     CameraConfig, CameraRig, CameraZoomMode, MainCamera, apply_scroll_zoom, camera_apply_system,
     camera_input_system, camera_zoom_mode, clamp_pan_target, clamp_zoom_scale,
-    compute_cutaway_alpha, cursor_zoom_pan_offset, logical_drag_delta_to_world,
-    normalize_scroll_lines, smooth_step_factor, spawn_main_camera_system,
+    compute_cutaway_alpha, cursor_zoom_pan_offset, exceeds_drag_deadzone,
+    logical_drag_delta_to_world, normalize_scroll_lines, smooth_step_factor,
+    spawn_main_camera_system,
+};
+pub use crew_ui::{
+    CREW_PICK_RADIUS, CrewCancelOrderButton, CrewDeselectButton, CrewHudHeaderText,
+    CrewHudHealthBarFill, CrewHudOrderText, CrewHudStatsText, CrewOrderModeButton,
+    CrewOrderModeText, CrewOrderPathSegment, CrewOrderTargetGlyph, CrewRenderAssets,
+    CrewSelectionRing, CrewStatusHudRoot, CrewVisualRoot, CrewVisualSpec, DepartmentBadgeShape,
+    OrderGlyphKind, OrderVisualSpec, RenderedCrewRegistry, SelectedCrewState, Z_CREW_BADGE,
+    Z_CREW_SELECTION, Z_CREW_TOKEN, Z_ORDER_PATH, Z_ORDER_TARGET, crew_local_position,
+    crew_palette, crew_pointer_picking_system, crew_visual_spec, crew_world_position,
+    department_badge, format_crew_order_label, format_crew_status_summary, order_for_tile,
+    order_visual_spec, pick_crew_at_world_pos, rank_tag, spawn_crew_status_hud_system,
+    sync_crew_status_hud_system, sync_crew_visuals_system,
 };
 #[cfg(feature = "dev-tools")]
 pub use dev_tools::{
@@ -54,7 +68,7 @@ pub use tile_picker::{
 
 #[cfg(feature = "dev-tools")]
 use crate::systems::DevHazardCommand;
-use crate::systems::{SetSimClock, SimCommandSet, ToggleDoor};
+use crate::systems::{AssignCrewOrder, SetSimClock, SimCommandSet, ToggleDoor};
 use bevy::asset::AssetPlugin;
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
@@ -103,6 +117,9 @@ impl Plugin for UiPlugin {
         if !app.world().contains_resource::<Messages<ToggleDoor>>() {
             app.add_message::<ToggleDoor>();
         }
+        if !app.world().contains_resource::<Messages<AssignCrewOrder>>() {
+            app.add_message::<AssignCrewOrder>();
+        }
         #[cfg(feature = "dev-tools")]
         if !app
             .world()
@@ -116,6 +133,9 @@ impl Plugin for UiPlugin {
             .init_resource::<DiegeticOverlayState>()
             .init_resource::<RenderedShipRegistry>()
             .init_resource::<ShipRenderAssets>()
+            .init_resource::<CrewRenderAssets>()
+            .init_resource::<RenderedCrewRegistry>()
+            .init_resource::<SelectedCrewState>()
             .init_resource::<SelectedTileState>();
 
         #[cfg(feature = "dev-tools")]
@@ -123,7 +143,11 @@ impl Plugin for UiPlugin {
 
         app.add_systems(
             Startup,
-            (spawn_main_camera_system, spawn_sim_clock_hud_system),
+            (
+                spawn_main_camera_system,
+                spawn_sim_clock_hud_system,
+                spawn_crew_status_hud_system,
+            ),
         );
 
         #[cfg(feature = "dev-tools")]
@@ -133,9 +157,11 @@ impl Plugin for UiPlugin {
             Update,
             (
                 camera_input_system,
-                sim_clock_hotkey_system,
+                crew_pointer_picking_system,
                 tile_pointer_picking_system,
+                sim_clock_hotkey_system,
             )
+                .chain()
                 .before(SimCommandSet::Apply),
         );
 
@@ -150,8 +176,10 @@ impl Plugin for UiPlugin {
                 sync_ship_visuals_system,
                 animate_diegetic_overlays_system,
                 sync_submodule_visuals_system,
+                sync_crew_visuals_system,
                 sync_tile_reticles_system,
                 sync_sim_clock_hud_system,
+                sync_crew_status_hud_system,
             )
                 .chain()
                 .after(SimCommandSet::Apply),

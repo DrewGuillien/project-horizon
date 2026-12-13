@@ -9,18 +9,19 @@ pub mod spawner;
 pub use atmosphere::{
     AtmosphereFireConfig, atmosphere_and_fire_system, is_tile_permeable, step_atmosphere_and_fire,
 };
+pub use commands::{
+    AssignCrewOrder, SetSimClock, SimCommandSet, ToggleDoor, apply_assign_crew_order,
+    apply_assign_crew_order_system, apply_clock_commands_system, apply_door_commands_system,
+    apply_set_sim_clock, apply_toggle_door, tile_has_conduit, tile_has_door,
+};
 #[cfg(feature = "dev-tools")]
 pub use commands::{
     DevHazardAction, DevHazardCommand, apply_dev_hazard_action, apply_dev_hazard_commands_system,
 };
-pub use commands::{
-    SetSimClock, SimCommandSet, ToggleDoor, apply_clock_commands_system,
-    apply_door_commands_system, apply_set_sim_clock, apply_toggle_door, tile_has_conduit,
-    tile_has_door,
-};
 pub use crew::{
-    CrewSimConfig, find_crew_path, interior_simulation_system, is_tile_hazardous, is_tile_walkable,
-    step_crew_o2_and_health, step_crew_on_ship,
+    CrewSimConfig, compute_crew_order_path, find_crew_path, find_path_to_work_target,
+    interior_simulation_system, is_tile_hazardous, is_tile_walkable, step_crew_o2_and_health,
+    step_crew_on_ship,
 };
 pub use power::{
     interior_atmosphere_and_life_support_system, power_flood_fill_system, recompute_ship_power,
@@ -44,7 +45,8 @@ impl Plugin for SimPlugin {
             .init_resource::<AtmosphereFireConfig>()
             .init_resource::<CrewSimConfig>()
             .add_message::<SetSimClock>()
-            .add_message::<ToggleDoor>();
+            .add_message::<ToggleDoor>()
+            .add_message::<AssignCrewOrder>();
 
         #[cfg(feature = "dev-tools")]
         app.add_message::<DevHazardCommand>();
@@ -60,7 +62,12 @@ impl Plugin for SimPlugin {
         )
         .add_systems(
             Update,
-            (apply_clock_commands_system, apply_door_commands_system).in_set(SimCommandSet::Apply),
+            (
+                apply_clock_commands_system,
+                apply_door_commands_system,
+                apply_assign_crew_order_system,
+            )
+                .in_set(SimCommandSet::Apply),
         );
 
         #[cfg(feature = "dev-tools")]
