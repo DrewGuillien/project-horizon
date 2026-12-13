@@ -20,15 +20,19 @@ Design and backlog planning are decoupled from time-boxed autonomous execution a
 
 ## Execution & Concurrency Rules (Windows + Rust/Bevy)
 
-1. **PR-Only Implementation Rule (No Direct Commits to `main`):** Every implemented issue, feature, bugfix, or batched playtest pass **must** be developed on a dedicated branch (`feat/issue-<num>`, `fix/issue-<num>`, or `playtest/session-<YYYYMMDD>`) and opened as a **GitHub Pull Request** against `main`—even for solo or `points:1` changes—so every change has an inspectable `git diff` and review trail.
-2. **Mandatory Pre-PR Local Gate (Replaces Per-PR CI):** Because GitHub Actions CI runs on **merges to `main`** (not every PR push), every branch modifying Rust code or `.ron` assets must pass all three checks locally **before** opening or updating a PR, and record the result under `## Verification` in the PR body:
+1. **Pre-Work Git Sync (Multi-Machine Safety):** Because work moves between Laptop and Desktop, the Coordinator must verify git is clean and up-to-date before starting any workflow (`/design`, `/prototype`, `/sprint`, `/playtest`, `/bug`, `/sprint-retro`) or branching from `main`, using individual unchained commands:
+   - Run `git status --short`; if uncommitted or untracked changes exist, stop and ask the user whether to commit, stash, or discard before proceeding.
+   - Run `git fetch --prune origin` and inspect `git status -sb`.
+   - Ensure `main` is checked out (unless intentionally resuming an active feature or playtest branch) and fast-forward via `git pull --ff-only origin main` (or `git pull --ff-only` on a tracked branch). If `--ff-only` fails due to divergence, stop and ask the user.
+2. **PR-Only Implementation Rule (No Direct Commits to `main`):** Every implemented issue, feature, bugfix, or batched playtest pass **must** be developed on a dedicated branch (`feat/issue-<num>`, `fix/issue-<num>`, or `playtest/session-<YYYYMMDD>`) and opened as a **GitHub Pull Request** against `main`—even for solo or `points:1` changes—so every change has an inspectable `git diff` and review trail.
+3. **Mandatory Pre-PR Local Gate (Replaces Per-PR CI):** Because GitHub Actions CI runs on **merges to `main`** (not every PR push), every branch modifying Rust code or `.ron` assets must pass all three checks locally **before** opening or updating a PR, and record the result under `## Verification` in the PR body:
    - `cargo fmt --all -- --check`
    - `cargo clippy --all-targets -- -D warnings`
    - `cargo test --workspace`
-3. **Branch, Worktree & Build Safety:**
+4. **Branch, Worktree & Build Safety:**
    - Run implementers (`impl-ecs`, `impl-ui`, `impl-art`) sequentially on the main workspace **or** give parallel implementers (for disjoint-file issues) isolated `Workspace: "branch"` copies sharing `CARGO_TARGET_DIR` so Bevy is not recompiled from scratch per branch and `git checkout` calls never collide (note: concurrent Cargo runs still serialize on `target/`'s lock).
-4. **Time-Box Cutoff Safety:** During `/sprint`, enforce soft time-box cutoffs **only between issues** (after a PR merges or fails cleanly). Never leave half-implemented edits on dirty branches when time runs out.
-5. **Windows & Prefix-Safe Git/GitHub Tooling:**
+5. **Time-Box Cutoff Safety:** During `/sprint`, enforce soft time-box cutoffs **only between issues** (after a PR merges or fails cleanly). Never leave half-implemented edits on dirty branches when time runs out.
+6. **Windows & Prefix-Safe Git/GitHub Tooling:**
    - Use PowerShell (`scripts/init-github-labels.ps1`) when bootstrapping GitHub labels on Windows.
    - **Centralize `git` Writes & `gh` Commands in the Coordinator:** Coordinator creates/checks out `feat/issue-<num>`, commits/pushes verified working-tree edits, writes `git diff main...<branch>` to `<scratch>/diff-issue-<num>.patch` for read-only leaf reviewers, and runs all `gh` write/network commands (`gh issue edit`, `gh pr create`, `gh pr review --comment`, `gh pr edit`, `gh pr merge`) so subagents never stall on `.git` sandbox locks or permission prompts.
    - **Windows Non-Interactive Shell Paths:** In sandboxed Windows shells where `git`, `gh`, `cargo`, or MSVC `link.exe` are missing from `PATH`, invoke explicit binary paths (`C:\Program Files\Git\cmd\git.exe`, `C:\Program Files\GitHub CLI\gh.exe`, `%USERPROFILE%\.cargo\bin\cargo.exe` + `vcvars64.bat`) and ensure `C:\Program Files\Git\cmd` is on `PATH` for `gh pr create`/`gh pr merge`.
