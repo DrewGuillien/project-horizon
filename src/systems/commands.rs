@@ -1,0 +1,189 @@
+//! Decoupled player and playtester command messages applied by `SimPlugin`.
+//!
+//! Presentation and UI systems under `src/ui/` emit these `Message` types without
+//! mutating `SimClock` or `ShipInteriorGrid` directly (ADR-002).
+
+use crate::components::{GridPos, ShipInteriorGrid, TileKind};
+use crate::resources::SimClock;
+use bevy::prelude::*;
+
+/// System set in `Update` where `SimPlugin` applies queued player/playtester commands.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SimCommandSet {
+    Apply,
+}
+
+/// Player command message to control `SimClock` tactical pause and time compression.
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetSimClock {
+    /// Toggles `SimClock::paused`.
+    TogglePause,
+    /// Explicitly sets `SimClock::paused`.
+    SetPaused(bool),
+    /// Sets `SimClock::speed_multiplier` (`1`, `4`, or `16`) and optionally unpauses.
+    SetSpeed { multiplier: u8, unpause: bool },
+}
+
+/// Player command message to open or seal a `BulkheadDoor` or `Airlock` tile.
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToggleDoor {
+    pub ship_entity: Entity,
+    pub tile: GridPos,
+}
+
+/// Playtester hazard manipulation actions gated behind the `dev-tools` feature.
+#[cfg(feature = "dev-tools")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevHazardAction {
+    /// Injects a hull breach (`breach_severity = 1.0`) or clears an existing breach (`0.0`).
+    ToggleBreach,
+    /// Ignites a fire (`fire_intensity = 65.0`) on permeable tiles or extinguishes it (`0.0`).
+    ToggleFire,
+    /// Severs or restores a power conduit on conduit-capable tiles.
+    ToggleConduit,
+    /// Clears breaches and fires, restores conduits, and restores breathable O2 on the tile.
+    ClearTileHazards,
+}
+
+/// Playtester command message targeting a specific `ShipTile` (`dev-tools` feature).
+#[cfg(feature = "dev-tools")]
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DevHazardCommand {
+    pub ship_entity: Entity,
+    pub tile: GridPos,
+    pub action: DevHazardAction,
+}
+
+/// Returns `true` if a `TileKind` has an operable door/hatch (`BulkheadDoor` or `Airlock`).
+#[inline]
+pub fn tile_has_door(kind: TileKind) -> bool {
+    matches!(kind, TileKind::BulkheadDoor | TileKind::Airlock)
+}
+
+/// Returns `true` if a `TileKind` carries a physical power conduit slot.
+#[inline]
+pub fn tile_has_conduit(kind: TileKind) -> bool {
+    matches!(
+        kind,
+        TileKind::Floor | TileKind::Corridor | TileKind::BulkheadDoor | TileKind::Hardpoint
+    )
+}
+
+/// Applies a single `SetSimClock` command to `clock`.
+///
+/// Only valid RTwP multipliers (`1`, `4`, `16`) are accepted.
+pub fn apply_set_sim_clock(clock: &mut SimClock, cmd: SetSimClock) {
+    match cmd {
+        SetSimClock::TogglePause => {
+            clock.paused = !clock.paused;
+        }
+        SetSimClock::SetPaused(paused) => {
+            clock.paused = paused;
+        }
+        SetSimClock::SetSpeed {
+            multiplier,
+            unpause,
+        } => {
+            if matches!(multiplier, 1 | 4 | 16) {
+                clock.speed_multiplier = multiplier;
+                if unpause {
+                    clock.paused = false;
+                }
+            }
+        }
+    }
+}
+
+/// Applies a `ToggleDoor` command to `grid` at `pos`, returning `true` if a door toggled.
+pub fn apply_toggle_door(grid: &mut ShipInteriorGrid, pos: GridPos) -> bool {
+    let Some(tile) = grid.get_mut(pos.x(), pos.y()) else {
+        return false;
+    };
+    if !tile_has_door(tile.kind) {
+        return false;
+    }
+    tile.door_open = !tile.door_open;
+    true
+}
+
+/// Applies a `DevHazardAction` to `grid` at `pos`, returning `true` if the tile was modified.
+#[cfg(feature = "dev-tools")]
+pub fn apply_dev_hazard_action(
+    grid: &mut ShipInteriorGrid,
+    pos: GridPos,
+    action: DevHazardAction,
+) -> bool {
+    let Some(tile) = grid.get_mut(pos.x(), pos.y()) else {
+        return false;
+    };
+
+    match action {
+        DevHazardAction::ToggleBreach => {
+            tile.breach_severity = if tile.breach_severity > 0.0 { 0.0 } else { 1.0 };
+            true
+        }
+        DevHazardAction::ToggleFire => {
+            if matches!(tile.kind, TileKind::HullWall | TileKind::Hardpoint) {
+                return false;
+            }
+            tile.fire_intensity = if tile.fire_intensity > 0.0 { 0.0 } else { 65.0 };
+            true
+        }
+        DevHazardAction::ToggleConduit => {
+            if !tile_has_conduit(tile.kind) {
+                return false;
+            }
+            tile.conduit_intact = !tile.conduit_intact;
+            true
+        }
+        DevHazardAction::ClearTileHazards => {
+            tile.breach_severity = 0.0;
+            tile.fire_intensity = 0.0;
+            if tile_has_conduit(tile.kind) {
+                tile.conduit_intact = true;
+            }
+            if matches!(
+                tile.kind,
+                TileKind::Floor | TileKind::Corridor | TileKind::BulkheadDoor | TileKind::Airlock
+            ) {
+                tile.oxygen_pct = 100.0;
+            }
+            true
+        }
+    }
+}
+
+/// Consumes `SetSimClock` messages and updates the authoritative `SimClock` resource.
+pub fn apply_clock_commands_system(
+    mut commands: MessageReader<SetSimClock>,
+    mut clock: ResMut<SimClock>,
+) {
+    for &cmd in commands.read() {
+        apply_set_sim_clock(&mut clock, cmd);
+    }
+}
+
+/// Consumes `ToggleDoor` messages and updates matching `ShipInteriorGrid` door tiles.
+pub fn apply_door_commands_system(
+    mut commands: MessageReader<ToggleDoor>,
+    mut grids: Query<&mut ShipInteriorGrid>,
+) {
+    for cmd in commands.read() {
+        if let Ok(mut grid) = grids.get_mut(cmd.ship_entity) {
+            apply_toggle_door(&mut grid, cmd.tile);
+        }
+    }
+}
+
+/// Consumes `DevHazardCommand` messages (`dev-tools`) and applies playtester hazard mutations.
+#[cfg(feature = "dev-tools")]
+pub fn apply_dev_hazard_commands_system(
+    mut commands: MessageReader<DevHazardCommand>,
+    mut grids: Query<&mut ShipInteriorGrid>,
+) {
+    for cmd in commands.read() {
+        if let Ok(mut grid) = grids.get_mut(cmd.ship_entity) {
+            apply_dev_hazard_action(&mut grid, cmd.tile, cmd.action);
+        }
+    }
+}

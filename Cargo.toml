@@ -3,6 +3,10 @@ name = "project_horizon"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["dev-tools"]
+dev-tools = []
+
 [dependencies]
 bevy = "0.20.1"
 ron = "0.12.3"
