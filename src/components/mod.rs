@@ -210,9 +210,18 @@ pub enum SkillType {
 pub enum CrewOrder {
     #[default]
     FollowDepartmentStance,
-    MoveToTile { x: u16, y: u16 },
-    RepairTile { x: u16, y: u16 },
-    FightFire { x: u16, y: u16 },
+    MoveToTile {
+        x: u16,
+        y: u16,
+    },
+    RepairTile {
+        x: u16,
+        y: u16,
+    },
+    FightFire {
+        x: u16,
+        y: u16,
+    },
     TreatPatient(PersistentId),
 }
 

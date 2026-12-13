@@ -77,11 +77,7 @@ pub(crate) fn sanitize_pct(val: f32) -> f32 {
 
 #[inline]
 pub(crate) fn sanitize_nonneg(val: f32) -> f32 {
-    if val.is_finite() {
-        val.max(0.0)
-    } else {
-        0.0
-    }
+    if val.is_finite() { val.max(0.0) } else { 0.0 }
 }
 
 /// Invokes `f(n_idx)` for each in-bounds orthogonal neighbor of `(x, y)`.
@@ -195,7 +191,11 @@ fn diffuse_oxygen(
     dt_secs: f32,
     config: &AtmosphereFireConfig,
 ) {
-    let prev_o2: Vec<f32> = grid.tiles.iter().map(|t| sanitize_pct(t.oxygen_pct)).collect();
+    let prev_o2: Vec<f32> = grid
+        .tiles
+        .iter()
+        .map(|t| sanitize_pct(t.oxygen_pct))
+        .collect();
     let mut delta_o2 = vec![0.0_f32; prev_o2.len()];
 
     // Cap per-edge coefficient below 0.25 so 4-neighbor explicit diffusion remains monotonic.
@@ -274,7 +274,11 @@ fn step_fire(
     dt_secs: f32,
     config: &AtmosphereFireConfig,
 ) {
-    let post_vent_o2: Vec<f32> = grid.tiles.iter().map(|t| sanitize_pct(t.oxygen_pct)).collect();
+    let post_vent_o2: Vec<f32> = grid
+        .tiles
+        .iter()
+        .map(|t| sanitize_pct(t.oxygen_pct))
+        .collect();
     let prev_fire: Vec<f32> = grid
         .tiles
         .iter()
@@ -318,10 +322,7 @@ fn step_fire(
     for y in 0..height {
         for x in 0..width {
             let idx = y * width + x;
-            if !permeable[idx]
-                || prev_fire[idx] < spread_threshold
-                || post_vent_o2[idx] < min_o2
-            {
+            if !permeable[idx] || prev_fire[idx] < spread_threshold || post_vent_o2[idx] < min_o2 {
                 continue;
             }
             let spread = spread_rate * (prev_fire[idx] / 100.0) * dt_secs;

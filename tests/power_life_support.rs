@@ -84,15 +84,7 @@ fn single_path_flood_fill_and_corridor_severance_cuts_downstream_power() {
 
     // 9x3 grid: Reactor room (1..=2) | closed BulkheadDoor (3) | Corridor (4..=5) | Room B (6..=7)
     // Plus an Airlock at (4, 2) which has conduit_intact = false.
-    let mut grid = build_grid(
-        9,
-        3,
-        &[
-            "#########",
-            "#..+==..#",
-            "####A####",
-        ],
-    );
+    let mut grid = build_grid(9, 3, &["#########", "#..+==..#", "####A####"]);
     // Pre-mark an isolated tile as power_connected = true to verify stale power is cleared.
     grid.get_mut(7, 1).expect("tile").power_connected = true;
 
@@ -226,13 +218,7 @@ fn redundant_corridor_loop_preserves_downstream_power_until_all_paths_severed() 
     let grid = build_grid(
         7,
         5,
-        &[
-            "#######",
-            "#====.#",
-            "#.###.#",
-            "#====.#",
-            "#######",
-        ],
+        &["#######", "#====.#", "#.###.#", "#====.#", "#######"],
     );
     let ship = app.world_mut().spawn((ship_pid, grid)).id();
     app.world_mut()
@@ -257,7 +243,11 @@ fn redundant_corridor_loop_preserves_downstream_power_until_all_paths_severed() 
         let g = app.world().get::<ShipInteriorGrid>(ship).expect("grid");
         assert!(!g.get(3, 1).expect("severed upper").power_connected);
         assert!(g.get(4, 1).expect("backfed upper").power_connected);
-        assert!(g.get(5, 2).expect("downstream via lower loop").power_connected);
+        assert!(
+            g.get(5, 2)
+                .expect("downstream via lower loop")
+                .power_connected
+        );
     }
 
     // Sever lower branch as well -> downstream (5, 2) loses power immediately.
@@ -287,17 +277,7 @@ fn multi_tile_reactor_orthogonal_only_and_multi_ship_isolation() {
     let ship_b_pid = PersistentId(3002);
 
     // 2x2 reactor at (1, 1)..=(2, 2); (3, 3) is only diagonally adjacent to (2, 2) through walls.
-    let grid_a = build_grid(
-        5,
-        5,
-        &[
-            "#####",
-            "#..##",
-            "#..##",
-            "###.#",
-            "#####",
-        ],
-    );
+    let grid_a = build_grid(5, 5, &["#####", "#..##", "#..##", "###.#", "#####"]);
     let grid_b = build_grid(4, 3, &["####", "#..#", "####"]);
 
     let ship_a = app.world_mut().spawn((ship_a_pid, grid_a)).id();
@@ -323,12 +303,7 @@ fn multi_tile_reactor_orthogonal_only_and_multi_ship_isolation() {
     assert!(!gb.get(2, 1).expect("ship B").power_connected);
 }
 
-fn make_life_support(
-    ship_id: PersistentId,
-    x: u16,
-    y: u16,
-    o2_per_sec: f32,
-) -> Submodule {
+fn make_life_support(ship_id: PersistentId, x: u16, y: u16, o2_per_sec: f32) -> Submodule {
     Submodule {
         def_id: "test_lifesupport".to_string(),
         display_name: "Test Life Support".to_string(),
@@ -478,12 +453,17 @@ fn life_support_replenishes_local_o2_only_when_powered_active_healthy_and_unbrea
     let breach_ship = app.world_mut().spawn((breach_pid, breach_grid)).id();
     app.world_mut()
         .spawn((PersistentId(4011), make_reactor(breach_pid, 1, 1, 1, 1)));
-    app.world_mut()
-        .spawn((PersistentId(4012), make_life_support(breach_pid, 2, 1, 12.0)));
+    app.world_mut().spawn((
+        PersistentId(4012),
+        make_life_support(breach_pid, 2, 1, 12.0),
+    ));
 
     step_ticks(&mut app, 64);
     {
-        let g = app.world().get::<ShipInteriorGrid>(breach_ship).expect("breach grid");
+        let g = app
+            .world()
+            .get::<ShipInteriorGrid>(breach_ship)
+            .expect("breach grid");
         assert_eq!(
             g.get(2, 1).expect("breached ls").oxygen_pct,
             0.0,
@@ -561,7 +541,10 @@ fn life_support_scales_with_sim_clock_0x_1x_4x_16x_and_is_deterministic() {
 
     let g_1x = app_1x.world().get::<ShipInteriorGrid>(ship_1x).expect("1x");
     let g_4x = app_4x.world().get::<ShipInteriorGrid>(ship_4x).expect("4x");
-    let g_16x = app_16x.world().get::<ShipInteriorGrid>(ship_16x).expect("16x");
+    let g_16x = app_16x
+        .world()
+        .get::<ShipInteriorGrid>(ship_16x)
+        .expect("16x");
 
     assert!((total_interior_o2(g_1x) - 12.0).abs() < 0.01);
 
@@ -572,8 +555,14 @@ fn life_support_scales_with_sim_clock_0x_1x_4x_16x_and_is_deterministic() {
         .zip(g_16x.tiles.iter())
         .enumerate()
     {
-        assert_eq!(t1.oxygen_pct, t4.oxygen_pct, "1x vs 4x mismatch at tile {idx}");
-        assert_eq!(t1.oxygen_pct, t16.oxygen_pct, "1x vs 16x mismatch at tile {idx}");
+        assert_eq!(
+            t1.oxygen_pct, t4.oxygen_pct,
+            "1x vs 4x mismatch at tile {idx}"
+        );
+        assert_eq!(
+            t1.oxygen_pct, t16.oxygen_pct,
+            "1x vs 16x mismatch at tile {idx}"
+        );
     }
 }
 

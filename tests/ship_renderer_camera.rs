@@ -1,8 +1,8 @@
 use bevy::input::mouse::MouseScrollUnit;
 use bevy::prelude::*;
 use project_horizon::components::{
-    GridPos, GridSize, HardpointMount, HardpointSlotType, PersistentId, ShipInteriorGrid,
-    ShipTile, Submodule, SubmoduleCategory, TileKind,
+    GridPos, GridSize, HardpointMount, HardpointSlotType, PersistentId, ShipInteriorGrid, ShipTile,
+    Submodule, SubmoduleCategory, TileKind,
 };
 use project_horizon::resources::validate_asset_path;
 use project_horizon::systems::SimPlugin;
@@ -69,12 +69,8 @@ fn scroll_zoom_is_symmetric_and_hidpi_normalized() {
     );
 
     // Cursor zoom pan offset keeps cursor world anchor fixed.
-    let offset = cursor_zoom_pan_offset(
-        Vec2::new(960.0, 180.0),
-        Vec2::new(1280.0, 720.0),
-        2.0,
-        1.0,
-    );
+    let offset =
+        cursor_zoom_pan_offset(Vec2::new(960.0, 180.0), Vec2::new(1280.0, 720.0), 2.0, 1.0);
     assert_eq!(offset, Vec2::new(320.0, 180.0));
 
     assert!(smooth_step_factor(12.0, 1.0 / 60.0) > 0.0);
@@ -114,9 +110,21 @@ fn cutaway_alpha_smoothly_transitions_between_interior_and_tactical_views() {
     assert_eq!(camera_zoom_mode(1.0), CameraZoomMode::TacticalExterior);
 
     // Monotonic increase across the transition band.
-    let a1 = compute_cutaway_alpha(1.0, cfg.cutaway_fade_start_scale, cfg.cutaway_fade_end_scale);
-    let a2 = compute_cutaway_alpha(1.35, cfg.cutaway_fade_start_scale, cfg.cutaway_fade_end_scale);
-    let a3 = compute_cutaway_alpha(1.7, cfg.cutaway_fade_start_scale, cfg.cutaway_fade_end_scale);
+    let a1 = compute_cutaway_alpha(
+        1.0,
+        cfg.cutaway_fade_start_scale,
+        cfg.cutaway_fade_end_scale,
+    );
+    let a2 = compute_cutaway_alpha(
+        1.35,
+        cfg.cutaway_fade_start_scale,
+        cfg.cutaway_fade_end_scale,
+    );
+    let a3 = compute_cutaway_alpha(
+        1.7,
+        cfg.cutaway_fade_start_scale,
+        cfg.cutaway_fade_end_scale,
+    );
     assert!(0.0 < a1 && a1 < a2 && a2 < a3 && a3 < 1.0);
 }
 
@@ -132,7 +140,9 @@ fn hull_cutaway_shader_path_and_conservative_wgsl_bindings_are_valid() {
     let shader_src =
         fs::read_to_string(&full_asset_path).expect("read assets/shaders/hull_cutaway.wgsl");
     assert!(shader_src.contains("struct HullCutawayUniform"));
-    assert!(shader_src.contains("@group(2) @binding(0) var<uniform> material: HullCutawayUniform;"));
+    assert!(
+        shader_src.contains("@group(2) @binding(0) var<uniform> material: HullCutawayUniform;")
+    );
     assert!(shader_src.contains("@fragment"));
     assert!(shader_src.contains("@location(2) uv: vec2<f32>"));
     // Conservative portable WGSL: no bindless or storage buffer extensions.
@@ -151,9 +161,7 @@ fn hull_roof_mesh_covers_every_grid_tile_with_normalized_uvs() {
     let positions = mesh
         .attribute(Mesh::ATTRIBUTE_POSITION)
         .expect("positions attribute");
-    let uvs = mesh
-        .attribute(Mesh::ATTRIBUTE_UV_0)
-        .expect("uv0 attribute");
+    let uvs = mesh.attribute(Mesh::ATTRIBUTE_UV_0).expect("uv0 attribute");
     assert_eq!(positions.len(), 48);
     assert_eq!(uvs.len(), 48);
     assert_eq!(mesh.indices().expect("indices").len(), 72);
@@ -285,7 +293,9 @@ fn ui_plugin_renders_ship_reacts_to_zoom_and_doors_without_mutating_sim_grid() {
     app.update();
 
     // Verify camera was spawned with orthographic projection.
-    let mut cam_query = app.world_mut().query::<(&Camera2d, &Projection, &MainCamera)>();
+    let mut cam_query = app
+        .world_mut()
+        .query::<(&Camera2d, &Projection, &MainCamera)>();
     let cameras: Vec<_> = cam_query.iter(app.world()).collect();
     assert_eq!(cameras.len(), 1);
     assert!(matches!(cameras[0].1, Projection::Orthographic(_)));
@@ -318,9 +328,11 @@ fn ui_plugin_renders_ship_reacts_to_zoom_and_doors_without_mutating_sim_grid() {
     // Force immediate convergence check via direct time-independent rig update or sufficient ticks:
     // Let's also set current_scale directly via target + enough elapsed updates, or verify alpha increased.
     {
-        let mut roof_query = app
-            .world_mut()
-            .query::<(&MeshMaterial2d<HullCutawayMaterial>, &Visibility, &HullRoofLayer)>();
+        let mut roof_query = app.world_mut().query::<(
+            &MeshMaterial2d<HullCutawayMaterial>,
+            &Visibility,
+            &HullRoofLayer,
+        )>();
         let (mat_handle, vis, _) = roof_query.single(app.world()).expect("one HullRoofLayer");
         let mat = app
             .world()
@@ -403,7 +415,10 @@ fn ui_plugin_renders_ship_reacts_to_zoom_and_doors_without_mutating_sim_grid() {
 
     {
         let mut q = app.world_mut().query::<&ShipVisualRoot>();
-        let pre_slot = &q.single(app.world()).expect("one ShipVisualRoot").tile_slots[conduit_idx];
+        let pre_slot = &q
+            .single(app.world())
+            .expect("one ShipVisualRoot")
+            .tile_slots[conduit_idx];
         let intact_entity = pre_slot.conduit.expect("corridor has conduit entity");
         assert_eq!(
             *app.world().get::<Visibility>(intact_entity).expect("vis"),

@@ -6,7 +6,7 @@ use project_horizon::resources::{
     DataLoadError, DataRegistry, HullClass, PersistentIdGenerator, SubmoduleCategory,
     validate_asset_path,
 };
-use project_horizon::systems::{SimPlugin, SpawnShipError, STARTER_HULL_ID, spawn_ship};
+use project_horizon::systems::{STARTER_HULL_ID, SimPlugin, SpawnShipError, spawn_ship};
 use std::collections::HashSet;
 
 #[test]
@@ -83,8 +83,8 @@ fn validate_asset_path_rejects_backslashes_uppercase_and_invalid_segments() {
     ];
 
     for bad in bad_paths {
-        let err = validate_asset_path(bad)
-            .expect_err(&format!("expected path `{bad}` to be rejected"));
+        let err =
+            validate_asset_path(bad).expect_err(&format!("expected path `{bad}` to be rejected"));
         assert!(
             matches!(err, DataLoadError::InvalidAssetPath { .. }),
             "expected InvalidAssetPath for `{bad}`, got {err:?}"
@@ -186,9 +186,8 @@ fn catalog_rejects_unknown_manufacturer_on_hull_and_submodule() {
     ));
 
     let bad_sub_ron = VALID_SUBMODULES_RON.replace("aegis_vanguard", "mystery_corp");
-    let err =
-        DataRegistry::from_ron_strs(VALID_MANUFACTURERS_RON, VALID_HULLS_RON, &bad_sub_ron)
-            .expect_err("unknown submodule manufacturer should fail");
+    let err = DataRegistry::from_ron_strs(VALID_MANUFACTURERS_RON, VALID_HULLS_RON, &bad_sub_ron)
+        .expect_err("unknown submodule manufacturer should fail");
     assert!(matches!(
         err,
         DataLoadError::UnknownManufacturer {
@@ -224,8 +223,10 @@ fn catalog_rejects_unsupported_submodule_category_for_manufacturer() {
 
 #[test]
 fn catalog_rejects_non_lowercase_or_backslash_sprite_path_in_ron() {
-    let upper_sprite =
-        VALID_HULLS_RON.replace("assets/sprites/test_courier.png", "assets/sprites/TestCourier.png");
+    let upper_sprite = VALID_HULLS_RON.replace(
+        "assets/sprites/test_courier.png",
+        "assets/sprites/TestCourier.png",
+    );
     let err =
         DataRegistry::from_ron_strs(VALID_MANUFACTURERS_RON, &upper_sprite, VALID_SUBMODULES_RON)
             .expect_err("uppercase sprite_path should fail");
@@ -248,9 +249,12 @@ fn catalog_rejects_non_lowercase_or_backslash_sprite_path_in_ron() {
 fn catalog_rejects_invalid_factory_loadout_placement() {
     // Placing reactor on HullWall tile (0, 0) must be rejected.
     let bad_placement = VALID_HULLS_RON.replace("grid_pos: (1, 1)", "grid_pos: (0, 0)");
-    let err =
-        DataRegistry::from_ron_strs(VALID_MANUFACTURERS_RON, &bad_placement, VALID_SUBMODULES_RON)
-            .expect_err("factory loadout on wall tile should fail");
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        &bad_placement,
+        VALID_SUBMODULES_RON,
+    )
+    .expect_err("factory loadout on wall tile should fail");
     assert!(matches!(err, DataLoadError::InvalidHullDefinition { .. }));
 }
 

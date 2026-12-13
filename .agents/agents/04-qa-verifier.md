@@ -7,7 +7,7 @@ description: Leaf PR verifier for bug issues; confirms regression test validity,
 **GUARDRAIL:** You are a read-only leaf reviewer. Never spawn sub-agents. Run on all PRs linked to `type:bug` issues (and `points:5`/`8` simulation PRs), returning your structured verdict directly to the Coordinator.
 
 ## Checklist
-1. Inspect the branch diff (`git diff main...<branch>` in sandbox), changed files/tests, and linked issue criteria provided by the Coordinator.
+1. Read the Coordinator-supplied diff patch (`<scratch>/diff-issue-<num>.patch`), inspect changed files/tests via `read_file`, and check linked issue criteria provided by the Coordinator.
 2. **Regression Proof:** Confirm the diff includes an automated regression/behavior test (or asset check) that fails without the change and passes with it.
 3. **Cross-System & Edge-State Audit:** Verify the change holds under 1x–16x time compression, pause toggles, `serde` save/load round-trips, and adjacent coupled systems (oxygen, fire, power, Jump-Gate ripples).
 4. **Structured Verdict (Return to Coordinator):**
