@@ -160,10 +160,15 @@ pub fn venting_chevron_pose(
     paused: bool,
 ) -> (Vec2, Quat, Vec3) {
     let safe_dir = dir.try_normalize().unwrap_or(Vec2::X);
+    let safe_phase = if anim_phase.is_finite() {
+        anim_phase
+    } else {
+        0.0
+    };
     let p = if paused {
         PAUSED_VENT_PHASES[index % PAUSED_VENT_PHASES.len()]
     } else {
-        (anim_phase + (index as f32) / (VENT_DIRECTIONS.len() as f32)).rem_euclid(1.0)
+        (safe_phase + (index as f32) / (VENT_DIRECTIONS.len() as f32)).rem_euclid(1.0)
     };
 
     let severity_boost = if breach_severity.is_finite() && breach_severity > 0.0 {
@@ -191,7 +196,7 @@ pub fn venting_chevron_pose(
 /// Holds a steady, legible base scale while `paused == true` and pulses subtly while unpaused.
 pub fn fire_glyph_scales(tier: FireIntensityTier, anim_phase: f32, paused: bool) -> (Vec3, Vec3) {
     let base_mult = tier.base_scale_multiplier().max(0.85);
-    let flicker = if paused {
+    let flicker = if paused || !anim_phase.is_finite() {
         1.0
     } else {
         let wave = (anim_phase * std::f32::consts::TAU).sin();

@@ -62,15 +62,7 @@ fn sim_plugin_spawns_five_starter_crew_with_persistent_ids_departments_ranks_and
         (*pid, g.clone())
     };
 
-    let mut used_pids: HashSet<PersistentId> = HashSet::new();
-    used_pids.insert(ship_pid);
-    {
-        let mut sub_q = app.world_mut().query::<&PersistentId>();
-        for &pid in sub_q.iter(app.world()) {
-            used_pids.insert(pid);
-        }
-    }
-    // Reset to just ship + submodules so we verify crew IDs don't collide with them or each other.
+    // Collect ship + submodule IDs so we verify crew IDs don't collide with them or each other.
     let mut non_crew_pids: HashSet<PersistentId> = HashSet::new();
     non_crew_pids.insert(ship_pid);
     {

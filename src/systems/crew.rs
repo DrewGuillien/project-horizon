@@ -243,14 +243,6 @@ pub fn find_crew_path(
     find_crew_path_with_cost(grid, start, goal, allow_hazards, config).map(|(path, _)| path)
 }
 
-#[inline]
-fn tile_supports_conduit(kind: TileKind) -> bool {
-    matches!(
-        kind,
-        TileKind::Floor | TileKind::Corridor | TileKind::BulkheadDoor | TileKind::Hardpoint
-    )
-}
-
 fn reset_to_idle(member: &mut CrewMember, loc: &mut CrewLocation, exertion: &mut CrewExertion) {
     member.current_order = CrewOrder::FollowDepartmentStance;
     loc.path.clear();
@@ -458,7 +450,7 @@ fn step_crew_order(
             };
             let (kind, target_walkable, breach_sev, conduit_intact) = tile_info;
             let needs_breach = breach_sev > 0.0;
-            let needs_conduit = tile_supports_conduit(kind) && !conduit_intact;
+            let needs_conduit = kind.supports_conduit() && !conduit_intact;
             if !needs_breach && !needs_conduit {
                 reset_to_idle(member, loc, exertion);
                 return;
@@ -483,7 +475,7 @@ fn step_crew_order(
                         - sanitize_nonneg(config.breach_repair_rate_per_sec) * dt_secs)
                         .max(0.0);
                     tile.breach_severity = if next < 1e-4 { 0.0 } else { next };
-                } else if tile_supports_conduit(tile.kind) && !tile.conduit_intact {
+                } else if tile.kind.supports_conduit() && !tile.conduit_intact {
                     loc.work_progress = sanitize_nonneg(loc.work_progress)
                         + sanitize_nonneg(config.conduit_repair_rate_per_sec) * dt_secs;
                     if loc.work_progress >= 1.0 {
@@ -493,7 +485,7 @@ fn step_crew_order(
                 }
 
                 let done = tile.breach_severity == 0.0
-                    && (!tile_supports_conduit(tile.kind) || tile.conduit_intact);
+                    && (!tile.kind.supports_conduit() || tile.conduit_intact);
                 if done {
                     reset_to_idle(member, loc, exertion);
                 }

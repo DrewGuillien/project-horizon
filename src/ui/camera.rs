@@ -5,12 +5,9 @@
 //! Linux, and macOS.
 
 use crate::components::ShipInteriorGrid;
-use crate::ui::tile_picker::HudInputBlocker;
+use crate::ui::tile_picker::HudPointerBlockers;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
-use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
-use bevy::ui::Pressed;
-use bevy::ui_widgets::Button;
 use bevy::window::PrimaryWindow;
 
 /// Marker component for the primary 2D tactical/interior camera.
@@ -286,8 +283,7 @@ pub fn camera_input_system(
     mut wheel_messages: MessageReader<MouseWheel>,
     windows: Query<&Window, With<PrimaryWindow>>,
     ship_transforms: Query<&Transform, (With<ShipInteriorGrid>, Without<MainCamera>)>,
-    hud_blockers: Query<(&Hovered, Option<&Node>), With<HudInputBlocker>>,
-    pressed_buttons: Query<(), (With<Button>, With<Pressed>)>,
+    hud_blockers: HudPointerBlockers,
     config: Res<CameraConfig>,
     mut rig: ResMut<CameraRig>,
 ) {
@@ -364,10 +360,7 @@ pub fn camera_input_system(
     let cursor_logical = window.cursor_position();
     let viewport_logical = Vec2::new(window.width(), window.height());
 
-    let pointer_blocked_by_hud = hud_blockers.iter().any(|(h, node)| {
-        let visible = node.is_none_or(|n| n.display != Display::None);
-        visible && h.get()
-    }) || !pressed_buttons.is_empty();
+    let pointer_blocked_by_hud = hud_blockers.is_blocked();
 
     let right_down = mouse_buttons.pressed(MouseButton::Right);
     let single_frame_right_click = !right_down

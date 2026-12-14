@@ -73,11 +73,8 @@ pub fn tile_has_door(kind: TileKind) -> bool {
 
 /// Returns `true` if a `TileKind` carries a physical power conduit slot.
 #[inline]
-pub fn tile_has_conduit(kind: TileKind) -> bool {
-    matches!(
-        kind,
-        TileKind::Floor | TileKind::Corridor | TileKind::BulkheadDoor | TileKind::Hardpoint
-    )
+pub const fn tile_has_conduit(kind: TileKind) -> bool {
+    kind.supports_conduit()
 }
 
 /// Applies a single `SetSimClock` command to `clock`.
