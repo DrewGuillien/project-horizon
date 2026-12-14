@@ -1,10 +1,11 @@
-//! Deterministic `FixedUpdate` tile atmosphere (O2 diffusion & vacuum venting)
+//! Deterministic `FixedUpdate` tile atmosphere (multi-gas diffusion & vacuum venting)
 //! and fire cellular automata for `ShipInteriorGrid`.
 
 use crate::components::{ShipInteriorGrid, ShipTile, TileKind};
-use crate::resources::SimClock;
+use crate::resources::{DataRegistry, GasDef, SimClock};
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
 
 /// Configurable physical constants for ship interior atmosphere and fire simulation.
 #[derive(Resource, Serialize, Deserialize, Debug, Clone)]
@@ -137,15 +138,17 @@ pub fn atmosphere_and_fire_system(
     time: Res<Time<Fixed>>,
     clock: Res<SimClock>,
     config: Res<AtmosphereFireConfig>,
+    registry: Option<Res<DataRegistry>>,
     mut grids: Query<&mut ShipInteriorGrid>,
 ) {
     let Some((total_steps, step_dt)) = compute_sim_substeps(&time, &clock, &config) else {
         return;
     };
+    let gas_defs = registry.as_deref().map(|r| &r.gases);
 
     for mut grid in &mut grids {
         for _ in 0..total_steps {
-            step_atmosphere_and_fire(&mut grid, step_dt, &config);
+            step_atmosphere_and_fire(&mut grid, step_dt, &config, gas_defs);
         }
     }
 }
@@ -167,6 +170,7 @@ pub fn step_atmosphere_and_fire(
     grid: &mut ShipInteriorGrid,
     dt_secs: f32,
     config: &AtmosphereFireConfig,
+    gas_defs: Option<&HashMap<String, GasDef>>,
 ) {
     if !dt_secs.is_finite() || dt_secs <= 0.0 {
         return;
@@ -178,49 +182,83 @@ pub fn step_atmosphere_and_fire(
 
     let permeable: Vec<bool> = grid.tiles.iter().map(is_tile_permeable).collect();
 
-    diffuse_oxygen(grid, width, height, &permeable, dt_secs, config);
+    diffuse_gases(grid, width, height, &permeable, dt_secs, config, gas_defs);
     vent_breaches(grid, width, height, &permeable, dt_secs, config);
-    step_fire(grid, width, height, &permeable, dt_secs, config);
+    step_fire(grid, width, height, &permeable, dt_secs, config, gas_defs);
 }
 
-fn diffuse_oxygen(
+fn sanitize_tile_gases(tile: &mut ShipTile) {
+    if is_structural_sealed(tile.kind) {
+        tile.gases.clear();
+        return;
+    }
+    tile.gases.retain(|_, val| {
+        if val.is_finite() && *val > 0.0 {
+            *val = val.clamp(0.0, 100.0);
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn collect_sorted_gas_ids(grid: &ShipInteriorGrid) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    for tile in &grid.tiles {
+        for gas_id in tile.gases.keys() {
+            ids.insert(gas_id.clone());
+        }
+    }
+    ids.into_iter().collect()
+}
+
+fn diffuse_gases(
     grid: &mut ShipInteriorGrid,
     width: usize,
     height: usize,
     permeable: &[bool],
     dt_secs: f32,
     config: &AtmosphereFireConfig,
+    gas_defs: Option<&HashMap<String, GasDef>>,
 ) {
-    let prev_o2: Vec<f32> = grid
-        .tiles
-        .iter()
-        .map(|t| sanitize_pct(t.oxygen_pct))
-        .collect();
-    let mut delta_o2 = vec![0.0_f32; prev_o2.len()];
-
-    // Cap per-edge coefficient below 0.25 so 4-neighbor explicit diffusion remains monotonic.
-    let diff_coeff = (sanitize_nonneg(config.o2_diffusion_rate_per_sec) * dt_secs).min(0.24);
-    for y in 0..height {
-        for x in 0..width {
-            let idx = y * width + x;
-            if !permeable[idx] {
-                continue;
-            }
-            for_each_cardinal_neighbor(x, y, width, height, |n_idx| {
-                if permeable[n_idx] {
-                    delta_o2[idx] += diff_coeff * (prev_o2[n_idx] - prev_o2[idx]);
-                }
-            });
-        }
+    for tile in &mut grid.tiles {
+        sanitize_tile_gases(tile);
     }
 
-    for (idx, tile) in grid.tiles.iter_mut().enumerate() {
-        if permeable[idx] {
-            tile.oxygen_pct = sanitize_pct(prev_o2[idx] + delta_o2[idx]);
-        } else if is_structural_sealed(tile.kind) {
-            tile.oxygen_pct = 0.0;
-        } else {
-            tile.oxygen_pct = prev_o2[idx];
+    let sorted_gas_ids = collect_sorted_gas_ids(grid);
+    let base_rate = sanitize_nonneg(config.o2_diffusion_rate_per_sec);
+
+    for gas_id in sorted_gas_ids {
+        let rate_mult = gas_defs
+            .and_then(|defs| defs.get(gas_id.as_str()))
+            .map_or(1.0, |def| sanitize_nonneg(def.diffusion_rate_mult));
+        // Cap per-edge coefficient below 0.25 so 4-neighbor explicit diffusion remains monotonic.
+        let diff_coeff = (base_rate * rate_mult * dt_secs).min(0.24);
+        if diff_coeff <= 0.0 {
+            continue;
+        }
+
+        let prev: Vec<f32> = grid.tiles.iter().map(|t| t.gas_pct(&gas_id)).collect();
+        let mut delta = vec![0.0_f32; prev.len()];
+
+        for y in 0..height {
+            for x in 0..width {
+                let idx = y * width + x;
+                if !permeable[idx] {
+                    continue;
+                }
+                for_each_cardinal_neighbor(x, y, width, height, |n_idx| {
+                    if permeable[n_idx] {
+                        delta[idx] += diff_coeff * (prev[n_idx] - prev[idx]);
+                    }
+                });
+            }
+        }
+
+        for (idx, tile) in grid.tiles.iter_mut().enumerate() {
+            if permeable[idx] {
+                tile.set_gas_pct(&gas_id, sanitize_pct(prev[idx] + delta[idx]));
+            }
         }
     }
 }
@@ -258,10 +296,45 @@ fn vent_breaches(
             }
 
             if effective_breach > 0.0 {
-                let current_o2 = grid.tiles[idx].oxygen_pct;
-                let drain = (current_o2 * prop_rate + base_rate) * effective_breach * dt_secs;
-                grid.tiles[idx].oxygen_pct = sanitize_pct(current_o2 - drain);
+                let tile = &mut grid.tiles[idx];
+                let mut gas_ids: Vec<String> = tile.gases.keys().cloned().collect();
+                gas_ids.sort();
+                let total_gas: f32 = gas_ids.iter().map(|id| tile.gas_pct(id)).sum();
+                if total_gas > 0.0 {
+                    let total_drain =
+                        (total_gas * prop_rate + base_rate) * effective_breach * dt_secs;
+                    let remaining_ratio = ((total_gas - total_drain) / total_gas).clamp(0.0, 1.0);
+                    for gas_id in gas_ids {
+                        let current = tile.gas_pct(&gas_id);
+                        tile.set_gas_pct(&gas_id, sanitize_pct(current * remaining_ratio));
+                    }
+                }
             }
+        }
+    }
+}
+
+#[inline]
+fn gas_supports_combustion(gas_id: &str, gas_defs: Option<&HashMap<String, GasDef>>) -> bool {
+    match gas_defs {
+        Some(defs) => defs.get(gas_id).is_some_and(|def| def.supports_combustion),
+        None => gas_id == "oxygen",
+    }
+}
+
+fn consume_combustible_gases(
+    tile: &mut ShipTile,
+    entries: &[(String, f32)],
+    oxidizer_total: f32,
+    total_consumed: f32,
+) {
+    if entries.len() == 1 {
+        let (gas_id, pct) = &entries[0];
+        tile.set_gas_pct(gas_id, sanitize_pct(*pct - total_consumed));
+    } else if oxidizer_total > 0.0 {
+        for (gas_id, pct) in entries {
+            let share = total_consumed * (*pct / oxidizer_total);
+            tile.set_gas_pct(gas_id, sanitize_pct(*pct - share));
         }
     }
 }
@@ -273,22 +346,35 @@ fn step_fire(
     permeable: &[bool],
     dt_secs: f32,
     config: &AtmosphereFireConfig,
+    gas_defs: Option<&HashMap<String, GasDef>>,
 ) {
-    let post_vent_o2: Vec<f32> = grid
-        .tiles
-        .iter()
-        .map(|t| sanitize_pct(t.oxygen_pct))
-        .collect();
+    let mut post_vent_oxidizer = Vec::with_capacity(grid.tiles.len());
+    let mut combustible_entries = Vec::with_capacity(grid.tiles.len());
+
+    for tile in &grid.tiles {
+        let mut entries: Vec<(String, f32)> = tile
+            .gases
+            .keys()
+            .filter(|gas_id| gas_supports_combustion(gas_id, gas_defs))
+            .filter_map(|gas_id| {
+                let pct = tile.gas_pct(gas_id);
+                (pct > 0.0).then(|| (gas_id.clone(), pct))
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let total: f32 = entries.iter().map(|(_, pct)| *pct).sum();
+        post_vent_oxidizer.push(total);
+        combustible_entries.push(entries);
+    }
+
     let prev_fire: Vec<f32> = grid
         .tiles
         .iter()
         .map(|t| sanitize_pct(t.fire_intensity))
         .collect();
-
-    let mut next_o2 = post_vent_o2.clone();
     let mut next_fire = prev_fire.clone();
 
-    let min_o2 = sanitize_pct(config.fire_combustion_min_o2_pct);
+    let min_oxidizer = sanitize_pct(config.fire_combustion_min_o2_pct);
     let spread_threshold = sanitize_pct(config.fire_spread_threshold);
     let o2_consumption = sanitize_nonneg(config.fire_o2_consumption_at_max);
     let growth_rate = sanitize_nonneg(config.fire_growth_rate_per_sec);
@@ -306,12 +392,17 @@ fn step_fire(
             continue;
         }
 
-        let o2 = post_vent_o2[idx];
-        if o2 >= min_o2 {
-            let consumed = o2_consumption * (fire / 100.0) * dt_secs;
-            next_o2[idx] = sanitize_pct(o2 - consumed);
+        let oxidizer = post_vent_oxidizer[idx];
+        if oxidizer >= min_oxidizer {
+            let total_consumed = o2_consumption * (fire / 100.0) * dt_secs;
+            consume_combustible_gases(
+                &mut grid.tiles[idx],
+                &combustible_entries[idx],
+                oxidizer,
+                total_consumed,
+            );
 
-            let growth = growth_rate * (o2 / 100.0) * dt_secs;
+            let growth = growth_rate * (oxidizer.min(100.0) / 100.0) * dt_secs;
             next_fire[idx] = sanitize_pct(fire + growth);
         } else {
             let decayed = (fire - extinguish_rate * dt_secs).max(0.0);
@@ -322,12 +413,15 @@ fn step_fire(
     for y in 0..height {
         for x in 0..width {
             let idx = y * width + x;
-            if !permeable[idx] || prev_fire[idx] < spread_threshold || post_vent_o2[idx] < min_o2 {
+            if !permeable[idx]
+                || prev_fire[idx] < spread_threshold
+                || post_vent_oxidizer[idx] < min_oxidizer
+            {
                 continue;
             }
             let spread = spread_rate * (prev_fire[idx] / 100.0) * dt_secs;
             for_each_cardinal_neighbor(x, y, width, height, |n_idx| {
-                if permeable[n_idx] && post_vent_o2[n_idx] >= min_o2 {
+                if permeable[n_idx] && post_vent_oxidizer[n_idx] >= min_oxidizer {
                     next_fire[n_idx] = sanitize_pct(next_fire[n_idx] + spread);
                 }
             });
@@ -335,7 +429,6 @@ fn step_fire(
     }
 
     for (idx, tile) in grid.tiles.iter_mut().enumerate() {
-        tile.oxygen_pct = next_o2[idx];
         tile.fire_intensity = next_fire[idx];
     }
 }

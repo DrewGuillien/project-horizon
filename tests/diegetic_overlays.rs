@@ -19,10 +19,14 @@ fn sample_tile(kind: TileKind) -> ShipTile {
         kind,
         TileKind::Floor | TileKind::Corridor | TileKind::BulkheadDoor | TileKind::Hardpoint
     );
+    let mut gases = std::collections::HashMap::new();
+    if is_pressurized {
+        gases.insert("oxygen".to_string(), 100.0);
+    }
     ShipTile {
         kind,
         door_open: matches!(kind, TileKind::BulkheadDoor),
-        oxygen_pct: if is_pressurized { 100.0 } else { 0.0 },
+        gases,
         fire_intensity: 0.0,
         power_connected: has_conduit,
         conduit_intact: has_conduit,
@@ -222,7 +226,7 @@ fn overlays_spawn_update_and_clean_up_across_o2_breach_fire_paused_and_power_sta
             .world_mut()
             .get_mut::<ShipInteriorGrid>(ship_entity)
             .unwrap();
-        grid.tiles[1].oxygen_pct = 35.0;
+        grid.tiles[1].set_gas_pct("oxygen", 35.0);
     }
     app.update();
 
@@ -257,7 +261,7 @@ fn overlays_spawn_update_and_clean_up_across_o2_breach_fire_paused_and_power_sta
             .world_mut()
             .get_mut::<ShipInteriorGrid>(ship_entity)
             .unwrap();
-        grid.tiles[1].oxygen_pct = 12.0;
+        grid.tiles[1].set_gas_pct("oxygen", 12.0);
     }
     app.update();
     let crit_fill_h = app
@@ -279,7 +283,7 @@ fn overlays_spawn_update_and_clean_up_across_o2_breach_fire_paused_and_power_sta
             .world_mut()
             .get_mut::<ShipInteriorGrid>(ship_entity)
             .unwrap();
-        grid.tiles[1].oxygen_pct = 0.0;
+        grid.tiles[1].set_gas_pct("oxygen", 0.0);
         grid.tiles[1].breach_severity = 1.5;
     }
     app.update();
@@ -533,14 +537,14 @@ fn ui_plugin_overlays_strictly_read_sim_state_without_mutating_tiles_or_clock() 
     });
 
     let mut hazard_floor = sample_tile(TileKind::Floor);
-    hazard_floor.oxygen_pct = 18.5;
+    hazard_floor.set_gas_pct("oxygen", 18.5);
     hazard_floor.fire_intensity = 60.0;
     hazard_floor.breach_severity = 1.1;
     hazard_floor.power_connected = false;
     hazard_floor.conduit_intact = false;
 
     let mut vacuum_corridor = sample_tile(TileKind::Corridor);
-    vacuum_corridor.oxygen_pct = 0.0;
+    vacuum_corridor.set_gas_pct("oxygen", 0.0);
     vacuum_corridor.power_connected = false;
 
     let initial_tiles = vec![hazard_floor, vacuum_corridor];
@@ -564,7 +568,7 @@ fn ui_plugin_overlays_strictly_read_sim_state_without_mutating_tiles_or_clock() 
     for (before, after) in initial_tiles.iter().zip(grid.tiles.iter()) {
         assert_eq!(before.kind, after.kind);
         assert_eq!(before.door_open, after.door_open);
-        assert_eq!(before.oxygen_pct, after.oxygen_pct);
+        assert_eq!(before.gases, after.gases);
         assert_eq!(before.fire_intensity, after.fire_intensity);
         assert_eq!(before.power_connected, after.power_connected);
         assert_eq!(before.conduit_intact, after.conduit_intact);
@@ -597,7 +601,7 @@ fn sim_plugin_and_ui_plugin_end_to_end_reflect_atmosphere_and_power_changes() {
             .get_mut::<ShipInteriorGrid>(ship_entity)
             .unwrap();
         grid.tiles[target_idx].breach_severity = 1.0;
-        grid.tiles[target_idx].oxygen_pct = 28.0;
+        grid.tiles[target_idx].set_gas_pct("oxygen", 28.0);
         grid.tiles[target_idx].conduit_intact = false;
         grid.tiles[target_idx].power_connected = false;
     }

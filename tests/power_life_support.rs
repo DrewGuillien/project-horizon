@@ -6,12 +6,17 @@ use project_horizon::components::{
 };
 use project_horizon::resources::SimClock;
 use project_horizon::systems::SimPlugin;
+use std::collections::HashMap;
 
 fn make_tile(kind: TileKind, door_open: bool, oxygen_pct: f32) -> ShipTile {
+    let mut gases = HashMap::new();
+    if oxygen_pct > 0.0 {
+        gases.insert("oxygen".to_string(), oxygen_pct);
+    }
     ShipTile {
         kind,
         door_open,
-        oxygen_pct,
+        gases,
         fire_intensity: 0.0,
         power_connected: false,
         conduit_intact: matches!(
@@ -56,7 +61,8 @@ fn make_reactor(ship_id: PersistentId, x: u16, y: u16, width: u16, height: u16) 
         footprint: GridSize { width, height },
         power_output_mw: 18.0,
         power_draw_mw: 0.0,
-        oxygen_generation_per_sec: 0.0,
+        gas_generation: HashMap::new(),
+        gas_scrubbing: HashMap::new(),
         active: true,
         health: 100.0,
     }
@@ -304,6 +310,10 @@ fn multi_tile_reactor_orthogonal_only_and_multi_ship_isolation() {
 }
 
 fn make_life_support(ship_id: PersistentId, x: u16, y: u16, o2_per_sec: f32) -> Submodule {
+    let mut gas_generation = HashMap::new();
+    if o2_per_sec != 0.0 {
+        gas_generation.insert("oxygen".to_string(), o2_per_sec);
+    }
     Submodule {
         def_id: "test_lifesupport".to_string(),
         display_name: "Test Life Support".to_string(),
@@ -317,14 +327,19 @@ fn make_life_support(ship_id: PersistentId, x: u16, y: u16, o2_per_sec: f32) -> 
         },
         power_output_mw: 0.0,
         power_draw_mw: 3.5,
-        oxygen_generation_per_sec: o2_per_sec,
+        gas_generation,
+        gas_scrubbing: HashMap::new(),
         active: true,
         health: 100.0,
     }
 }
 
 fn total_interior_o2(grid: &ShipInteriorGrid) -> f32 {
-    grid.tiles.iter().map(|t| t.oxygen_pct).sum()
+    grid.tiles.iter().map(|t| t.gas_pct("oxygen")).sum()
+}
+
+fn total_interior_gas(grid: &ShipInteriorGrid, gas_id: &str) -> f32 {
+    grid.tiles.iter().map(|t| t.gas_pct(gas_id)).sum()
 }
 
 #[test]
@@ -335,7 +350,7 @@ fn life_support_replenishes_local_o2_only_when_powered_active_healthy_and_unbrea
     // Reactor (1,1) -> Corridor (2,1) -> Life Support (3,1) -> Floor (4,1).
     let mut grid = build_grid(6, 3, &["######", "#.=..#", "######"]);
     for x in 1..=4 {
-        grid.get_mut(x, 1).expect("tile").oxygen_pct = 0.0;
+        grid.get_mut(x, 1).expect("tile").set_gas_pct("oxygen", 0.0);
     }
 
     let ship = app.world_mut().spawn((ship_pid, grid)).id();
@@ -357,8 +372,8 @@ fn life_support_replenishes_local_o2_only_when_powered_active_healthy_and_unbrea
             (total - 12.0).abs() < 0.01,
             "expected ~12.0 total O2 after 1.0s, got {total}"
         );
-        assert!(g.get(3, 1).expect("ls tile").oxygen_pct > 0.0);
-        assert!(g.get(4, 1).expect("neighbor").oxygen_pct > 0.0);
+        assert!(g.get(3, 1).expect("ls tile").gas_pct("oxygen") > 0.0);
+        assert!(g.get(4, 1).expect("neighbor").gas_pct("oxygen") > 0.0);
     }
 
     // Sever conduit at (2, 1): power_connected drops on (3, 1) and O2 stops increasing.
@@ -447,8 +462,14 @@ fn life_support_replenishes_local_o2_only_when_powered_active_healthy_and_unbrea
     // Separate breached check: 4x3 ship with Reactor (1,1) + Life Support (2,1) at 0% O2 and breach_severity = 0.5.
     let breach_pid = PersistentId(4010);
     let mut breach_grid = build_grid(4, 3, &["####", "#..#", "####"]);
-    breach_grid.get_mut(1, 1).expect("r").oxygen_pct = 0.0;
-    breach_grid.get_mut(2, 1).expect("ls").oxygen_pct = 0.0;
+    breach_grid
+        .get_mut(1, 1)
+        .expect("r")
+        .set_gas_pct("oxygen", 0.0);
+    breach_grid
+        .get_mut(2, 1)
+        .expect("ls")
+        .set_gas_pct("oxygen", 0.0);
     breach_grid.get_mut(2, 1).expect("ls").breach_severity = 0.5;
     let breach_ship = app.world_mut().spawn((breach_pid, breach_grid)).id();
     app.world_mut()
@@ -465,12 +486,12 @@ fn life_support_replenishes_local_o2_only_when_powered_active_healthy_and_unbrea
             .get::<ShipInteriorGrid>(breach_ship)
             .expect("breach grid");
         assert_eq!(
-            g.get(2, 1).expect("breached ls").oxygen_pct,
+            g.get(2, 1).expect("breached ls").gas_pct("oxygen"),
             0.0,
             "breached Life Support tile must not generate O2"
         );
         assert_eq!(
-            g.get(1, 1).expect("reactor tile").oxygen_pct,
+            g.get(1, 1).expect("reactor tile").gas_pct("oxygen"),
             0.0,
             "no O2 should leak in from breached Life Support"
         );
@@ -502,7 +523,7 @@ fn setup_life_support_clock_scenario(paused: bool, speed_multiplier: u8) -> (App
     let ship_pid = PersistentId(5001);
     let mut grid = build_grid(6, 3, &["######", "#.=..#", "######"]);
     for x in 1..=4 {
-        grid.get_mut(x, 1).expect("tile").oxygen_pct = 0.0;
+        grid.get_mut(x, 1).expect("tile").set_gas_pct("oxygen", 0.0);
     }
 
     let ship = app.world_mut().spawn((ship_pid, grid)).id();
@@ -555,14 +576,64 @@ fn life_support_scales_with_sim_clock_0x_1x_4x_16x_and_is_deterministic() {
         .zip(g_16x.tiles.iter())
         .enumerate()
     {
-        assert_eq!(
-            t1.oxygen_pct, t4.oxygen_pct,
-            "1x vs 4x mismatch at tile {idx}"
+        assert_eq!(t1.gases, t4.gases, "1x vs 4x mismatch at tile {idx}");
+        assert_eq!(t1.gases, t16.gases, "1x vs 16x mismatch at tile {idx}");
+    }
+}
+
+#[test]
+fn life_support_generates_and_scrubs_multiple_gases_when_powered_and_active() {
+    let mut app = setup_headless_sim_app();
+    let ship_pid = PersistentId(5501);
+
+    let mut grid = build_grid(6, 3, &["######", "#.=..#", "######"]);
+    for x in 1..=4 {
+        let tile = grid.get_mut(x, 1).expect("tile");
+        tile.gases.clear();
+        tile.set_gas_pct("carbon_dioxide", 25.0);
+    }
+
+    let ship = app.world_mut().spawn((ship_pid, grid)).id();
+    app.world_mut()
+        .spawn((PersistentId(5502), make_reactor(ship_pid, 1, 1, 1, 1)));
+
+    let mut ls = make_life_support(ship_pid, 3, 1, 10.0);
+    ls.gas_generation.insert("nitrogen".to_string(), 6.0);
+    ls.gas_scrubbing.insert("carbon_dioxide".to_string(), 15.0);
+    let ls_ent = app.world_mut().spawn((PersistentId(5503), ls)).id();
+
+    // Run 1.0s: generates 10.0 O2 and 6.0 N2 while scrubbing 15.0 CO2 (100.0 -> 85.0).
+    step_ticks(&mut app, 64);
+    {
+        let g = app.world().get::<ShipInteriorGrid>(ship).expect("grid");
+        let total_o2 = total_interior_gas(g, "oxygen");
+        let total_n2 = total_interior_gas(g, "nitrogen");
+        let total_co2 = total_interior_gas(g, "carbon_dioxide");
+        assert!(
+            (total_o2 - 10.0).abs() < 0.05,
+            "expected ~10 O2, got {total_o2}"
         );
-        assert_eq!(
-            t1.oxygen_pct, t16.oxygen_pct,
-            "1x vs 16x mismatch at tile {idx}"
+        assert!(
+            (total_n2 - 6.0).abs() < 0.05,
+            "expected ~6 N2, got {total_n2}"
         );
+        assert!(
+            (total_co2 - 85.0).abs() < 0.05,
+            "expected ~85 CO2 after scrubbing 15, got {total_co2}"
+        );
+    }
+
+    // Deactivating Life Support stops both generation and scrubbing.
+    app.world_mut()
+        .get_mut::<Submodule>(ls_ent)
+        .expect("ls")
+        .active = false;
+    step_ticks(&mut app, 64);
+    {
+        let g = app.world().get::<ShipInteriorGrid>(ship).expect("grid");
+        assert!((total_interior_gas(g, "oxygen") - 10.0).abs() < 0.05);
+        assert!((total_interior_gas(g, "nitrogen") - 6.0).abs() < 0.05);
+        assert!((total_interior_gas(g, "carbon_dioxide") - 85.0).abs() < 0.05);
     }
 }
 
@@ -572,8 +643,18 @@ fn non_finite_submodules_out_of_bounds_and_malformed_grids_never_panic() {
     let ship_pid = PersistentId(6001);
 
     let mut grid = build_grid(4, 3, &["####", "#..#", "####"]);
-    grid.get_mut(1, 1).expect("tile").oxygen_pct = f32::NAN;
-    grid.get_mut(2, 1).expect("tile").oxygen_pct = 250.0;
+    grid.get_mut(1, 1)
+        .expect("tile")
+        .gases
+        .insert("oxygen".to_string(), f32::NAN);
+    grid.get_mut(2, 1)
+        .expect("tile")
+        .gases
+        .insert("oxygen".to_string(), 250.0);
+    grid.get_mut(2, 1)
+        .expect("tile")
+        .gases
+        .insert("carbon_dioxide".to_string(), -10.0);
     let ship = app.world_mut().spawn((ship_pid, grid)).id();
 
     // Malformed grid (width*height != tiles.len()) and grid without PersistentId.
@@ -614,6 +695,9 @@ fn non_finite_submodules_out_of_bounds_and_malformed_grids_never_panic() {
     app.world_mut().spawn((PersistentId(6008), huge_reactor));
 
     let mut huge_ls = make_life_support(ship_pid, 1, 1, 12.0);
+    huge_ls
+        .gas_scrubbing
+        .insert("carbon_dioxide".to_string(), 4.0);
     huge_ls.footprint = GridSize {
         width: u16::MAX,
         height: u16::MAX,
@@ -624,8 +708,10 @@ fn non_finite_submodules_out_of_bounds_and_malformed_grids_never_panic() {
 
     let g = app.world().get::<ShipInteriorGrid>(ship).expect("ship");
     for tile in &g.tiles {
-        assert!(tile.oxygen_pct.is_finite());
-        assert!((0.0..=100.0).contains(&tile.oxygen_pct));
+        for &pct in tile.gases.values() {
+            assert!(pct.is_finite());
+            assert!((0.0..=100.0).contains(&pct));
+        }
     }
     assert_eq!(
         app.world()

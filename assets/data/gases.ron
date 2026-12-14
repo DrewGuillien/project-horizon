@@ -1,0 +1,20 @@
+[
+    (
+        id: "oxygen",
+        display_name: "Oxygen (O2)",
+        supports_combustion: true,
+        diffusion_rate_mult: 1.0,
+    ),
+    (
+        id: "nitrogen",
+        display_name: "Nitrogen (N2)",
+        supports_combustion: false,
+        diffusion_rate_mult: 1.0,
+    ),
+    (
+        id: "carbon_dioxide",
+        display_name: "Carbon Dioxide (CO2)",
+        supports_combustion: false,
+        diffusion_rate_mult: 0.9,
+    ),
+]

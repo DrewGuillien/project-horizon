@@ -5,7 +5,7 @@ use crate::components::{
     CrewExertion, CrewLocation, CrewMember, CrewOrder, GridPos, PersistentId, ShipInteriorGrid,
     ShipTile, Submodule, TileKind,
 };
-use crate::resources::SimClock;
+use crate::resources::{DataRegistry, SimClock};
 use crate::systems::atmosphere::{
     AtmosphereFireConfig, compute_sim_substeps, sanitize_nonneg, sanitize_pct,
     step_atmosphere_and_fire, valid_grid_dimensions,
@@ -80,7 +80,8 @@ pub fn is_tile_walkable(tile: &ShipTile) -> bool {
 #[inline]
 pub fn is_tile_hazardous(tile: &ShipTile, config: &CrewSimConfig) -> bool {
     let fire_unsafe = !tile.fire_intensity.is_finite() || tile.fire_intensity > 0.0;
-    let o2_unsafe = !tile.oxygen_pct.is_finite() || tile.oxygen_pct < config.low_o2_threshold_pct;
+    let o2_raw_nonfinite = tile.gases.get("oxygen").is_some_and(|v| !v.is_finite());
+    let o2_unsafe = o2_raw_nonfinite || tile.gas_pct("oxygen") < config.low_o2_threshold_pct;
     fire_unsafe || o2_unsafe
 }
 
@@ -566,15 +567,15 @@ pub fn step_crew_o2_and_health(
         CrewExertion::Working => config.working_o2_drain_per_sec,
         CrewExertion::FightingFire => config.fighting_fire_o2_drain_per_sec,
     };
-    let current_o2 = sanitize_pct(tile.oxygen_pct);
+    let current_o2 = sanitize_pct(tile.gas_pct("oxygen"));
     let drain = sanitize_nonneg(drain_rate) * dt_secs;
-    tile.oxygen_pct = sanitize_pct(current_o2 - drain);
+    let next_o2 = sanitize_pct(current_o2 - drain);
+    tile.set_gas_pct("oxygen", next_o2);
 
     let mut health_loss = 0.0_f32;
     let low_o2_threshold = sanitize_pct(config.low_o2_threshold_pct);
-    if low_o2_threshold > 0.0 && tile.oxygen_pct < low_o2_threshold {
-        let deficit_ratio =
-            ((low_o2_threshold - tile.oxygen_pct) / low_o2_threshold).clamp(0.0, 1.0);
+    if low_o2_threshold > 0.0 && next_o2 < low_o2_threshold {
+        let deficit_ratio = ((low_o2_threshold - next_o2) / low_o2_threshold).clamp(0.0, 1.0);
         health_loss += sanitize_nonneg(config.hypoxia_damage_per_sec) * deficit_ratio * dt_secs;
     }
 
@@ -627,11 +628,13 @@ pub fn step_crew_on_ship(
 
 /// Unified `FixedUpdate` interior simulation system running Life Support, crew actions/O2/health,
 /// and atmosphere/fire cellular automata in lockstep deterministic substeps scaled by `SimClock`.
+#[allow(clippy::too_many_arguments)]
 pub fn interior_simulation_system(
     time: Res<Time<Fixed>>,
     clock: Res<SimClock>,
     atmo_config: Res<AtmosphereFireConfig>,
     crew_config: Res<CrewSimConfig>,
+    registry: Option<Res<DataRegistry>>,
     mut ships: Query<(Option<&PersistentId>, &mut ShipInteriorGrid)>,
     submodules: Query<&Submodule>,
     mut crew_query: Query<(
@@ -644,6 +647,7 @@ pub fn interior_simulation_system(
     let Some((total_steps, step_dt)) = compute_sim_substeps(&time, &clock, &atmo_config) else {
         return;
     };
+    let gas_defs = registry.as_deref().map(|r| &r.gases);
 
     let mut subs_by_ship: HashMap<PersistentId, Vec<&Submodule>> = HashMap::new();
     for sub in &submodules {
@@ -678,11 +682,11 @@ pub fn interior_simulation_system(
                     step_dt,
                     &crew_config,
                 );
-                step_atmosphere_and_fire(&mut grid, step_dt, &atmo_config);
+                step_atmosphere_and_fire(&mut grid, step_dt, &atmo_config, gas_defs);
             }
         } else {
             for _ in 0..total_steps {
-                step_atmosphere_and_fire(&mut grid, step_dt, &atmo_config);
+                step_atmosphere_and_fire(&mut grid, step_dt, &atmo_config, gas_defs);
             }
         }
     }

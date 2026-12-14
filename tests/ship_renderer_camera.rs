@@ -25,7 +25,7 @@ fn sample_tile(kind: TileKind, door_open: bool) -> ShipTile {
     ShipTile {
         kind,
         door_open,
-        oxygen_pct: 100.0,
+        gases: std::collections::HashMap::from([("oxygen".to_string(), 100.0)]),
         fire_intensity: 0.0,
         power_connected: true,
         conduit_intact: true,
@@ -233,7 +233,7 @@ fn all_tile_kinds_door_states_and_submodules_have_distinct_silhouettes() {
 
     // Hazard and severed conduit cues map cleanly.
     let mut damaged_floor = sample_tile(TileKind::Floor, false);
-    damaged_floor.oxygen_pct = 25.0;
+    damaged_floor.set_gas_pct("oxygen", 25.0);
     damaged_floor.fire_intensity = 40.0;
     damaged_floor.breach_severity = 0.8;
     damaged_floor.conduit_intact = false;
@@ -273,7 +273,8 @@ fn all_tile_kinds_door_states_and_submodules_have_distinct_silhouettes() {
             },
             power_output_mw: 0.0,
             power_draw_mw: 1.0,
-            oxygen_generation_per_sec: 0.0,
+            gas_generation: std::collections::HashMap::new(),
+            gas_scrubbing: std::collections::HashMap::new(),
             active: true,
             health: 100.0,
         };
@@ -372,7 +373,7 @@ fn ui_plugin_renders_ship_reacts_to_zoom_and_doors_without_mutating_sim_grid() {
     for (before, after) in initial_grid.tiles.iter().zip(grid_after_ui.tiles.iter()) {
         assert_eq!(before.kind, after.kind);
         assert_eq!(before.door_open, after.door_open);
-        assert_eq!(before.oxygen_pct, after.oxygen_pct);
+        assert_eq!(before.gases, after.gases);
         assert_eq!(before.fire_intensity, after.fire_intensity);
         assert_eq!(before.power_connected, after.power_connected);
         assert_eq!(before.conduit_intact, after.conduit_intact);

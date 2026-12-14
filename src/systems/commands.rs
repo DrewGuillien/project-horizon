@@ -154,7 +154,7 @@ pub fn apply_dev_hazard_action(
                 tile.kind,
                 TileKind::Floor | TileKind::Corridor | TileKind::BulkheadDoor | TileKind::Airlock
             ) {
-                tile.oxygen_pct = 100.0;
+                tile.set_gas_pct("oxygen", 100.0);
             }
             true
         }

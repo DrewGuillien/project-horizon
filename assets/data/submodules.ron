@@ -8,7 +8,6 @@
         power_output_mw: 18.0,
         power_draw_mw: 0.0,
         heat_generation: 5.0,
-        oxygen_generation_per_sec: 0.0,
         brand_synergy: None,
         non_matching_penalty: (
             requires_adapter_module: false,
@@ -24,7 +23,7 @@
         power_output_mw: 0.0,
         power_draw_mw: 3.5,
         heat_generation: 1.5,
-        oxygen_generation_per_sec: 12.0,
+        gas_generation: { "oxygen": 12.0 },
     ),
     (
         id: "med_autodoc_basic",
@@ -35,7 +34,6 @@
         power_output_mw: 0.0,
         power_draw_mw: 2.0,
         heat_generation: 1.0,
-        oxygen_generation_per_sec: 0.0,
     ),
     (
         id: "cargo_rack_standard",
@@ -46,7 +44,6 @@
         power_output_mw: 0.0,
         power_draw_mw: 0.5,
         heat_generation: 0.2,
-        oxygen_generation_per_sec: 0.0,
     ),
     (
         id: "helios_reactor_m2",
@@ -57,7 +54,6 @@
         power_output_mw: 42.0,
         power_draw_mw: 0.0,
         heat_generation: 14.0,
-        oxygen_generation_per_sec: 0.0,
         brand_synergy: Some((
             matching_manufacturer: "helios_dynamics",
             bonus_description: "+15% power output when installed in a Helios hull or wired to Helios thrusters.",
@@ -77,6 +73,5 @@
         power_output_mw: 0.0,
         power_draw_mw: 1.0,
         heat_generation: 1.0,
-        oxygen_generation_per_sec: 0.0,
     ),
 ]

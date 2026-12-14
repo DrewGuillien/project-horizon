@@ -7,14 +7,14 @@ use project_horizon::resources::{
     validate_asset_path,
 };
 use project_horizon::systems::{STARTER_HULL_ID, SimPlugin, SpawnShipError, spawn_ship};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[test]
 fn bulkhead_door_tile_ron_and_bincode_round_trip() {
-    let tile = ShipTile {
+    let mut tile = ShipTile {
         kind: TileKind::BulkheadDoor,
         door_open: true,
-        oxygen_pct: 98.5,
+        gases: HashMap::new(),
         fire_intensity: 0.0,
         power_connected: true,
         conduit_intact: true,
@@ -22,12 +22,20 @@ fn bulkhead_door_tile_ron_and_bincode_round_trip() {
         deep_scar_level: 0,
         submodule_id: Some(PersistentId(42)),
     };
+    tile.set_gas_pct("oxygen", 98.5);
+    tile.set_gas_pct("nitrogen", 1.5);
+    tile.set_gas_pct("carbon_dioxide", 0.0);
+    assert_eq!(tile.gas_pct("oxygen"), 98.5);
+    assert_eq!(tile.gas_pct("nitrogen"), 1.5);
+    assert_eq!(tile.gas_pct("carbon_dioxide"), 0.0);
 
     let ron_str = ron::to_string(&tile).expect("serialize ShipTile to RON");
     let decoded_ron: ShipTile = ron::from_str(&ron_str).expect("deserialize ShipTile from RON");
     assert_eq!(decoded_ron.kind, TileKind::BulkheadDoor);
     assert!(decoded_ron.door_open);
-    assert_eq!(decoded_ron.oxygen_pct, 98.5);
+    assert_eq!(decoded_ron.gas_pct("oxygen"), 98.5);
+    assert_eq!(decoded_ron.gas_pct("nitrogen"), 1.5);
+    assert_eq!(decoded_ron.gas_pct("carbon_dioxide"), 0.0);
     assert_eq!(decoded_ron.submodule_id, Some(PersistentId(42)));
 
     let bytes = bincode::serde::encode_to_vec(&tile, bincode::config::standard())
@@ -37,15 +45,15 @@ fn bulkhead_door_tile_ron_and_bincode_round_trip() {
             .expect("deserialize ShipTile from bincode");
     assert_eq!(decoded_bin.kind, TileKind::BulkheadDoor);
     assert!(decoded_bin.door_open);
-    assert_eq!(decoded_bin.oxygen_pct, 98.5);
+    assert_eq!(decoded_bin.gas_pct("oxygen"), 98.5);
+    assert_eq!(decoded_bin.gas_pct("nitrogen"), 1.5);
     assert_eq!(decoded_bin.submodule_id, Some(PersistentId(42)));
 }
 
 #[test]
-fn legacy_ship_tile_ron_without_door_open_defaults_to_closed() {
+fn legacy_ship_tile_ron_without_door_open_or_gases_uses_defaults() {
     let legacy_ron = r#"(
         kind: Airlock,
-        oxygen_pct: 100.0,
         fire_intensity: 0.0,
         power_connected: true,
         conduit_intact: true,
@@ -55,15 +63,18 @@ fn legacy_ship_tile_ron_without_door_open_defaults_to_closed() {
     )"#;
 
     let decoded: ShipTile =
-        ron::from_str(legacy_ron).expect("deserialize legacy ShipTile RON without door_open");
+        ron::from_str(legacy_ron).expect("deserialize ShipTile RON without door_open/gases");
     assert_eq!(decoded.kind, TileKind::Airlock);
     assert!(!decoded.door_open);
+    assert!(decoded.gases.is_empty());
+    assert_eq!(decoded.gas_pct("oxygen"), 0.0);
 }
 
 #[test]
 fn validate_asset_path_accepts_lowercase_snake_case_forward_slashes() {
     assert!(validate_asset_path("assets/data/manufacturers.ron").is_ok());
     assert!(validate_asset_path("assets/data/hulls.ron").is_ok());
+    assert!(validate_asset_path("assets/data/gases.ron").is_ok());
     assert!(validate_asset_path("assets/sprites/aegis_mule_mk1.png").is_ok());
 }
 
@@ -146,12 +157,34 @@ const VALID_HULLS_RON: &str = r######"[
     ),
 ]"######;
 
+const VALID_GASES_RON: &str = r##"[
+    (
+        id: "oxygen",
+        display_name: "Oxygen (O2)",
+        supports_combustion: true,
+        diffusion_rate_mult: 1.0,
+    ),
+    (
+        id: "nitrogen",
+        display_name: "Nitrogen (N2)",
+        supports_combustion: false,
+        diffusion_rate_mult: 1.0,
+    ),
+    (
+        id: "carbon_dioxide",
+        display_name: "Carbon Dioxide (CO2)",
+        supports_combustion: false,
+        diffusion_rate_mult: 0.9,
+    ),
+]"##;
+
 #[test]
 fn catalog_accepts_valid_manufacturer_hull_and_submodules() {
     let registry = DataRegistry::from_ron_strs(
         VALID_MANUFACTURERS_RON,
         VALID_HULLS_RON,
         VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
     )
     .expect("valid catalog should load");
 
@@ -169,14 +202,24 @@ fn catalog_accepts_valid_manufacturer_hull_and_submodules() {
             .category,
         SubmoduleCategory::Reactor
     );
+    assert!(
+        registry
+            .gas("oxygen")
+            .expect("oxygen present")
+            .supports_combustion
+    );
 }
 
 #[test]
 fn catalog_rejects_unknown_manufacturer_on_hull_and_submodule() {
     let bad_hull_ron = VALID_HULLS_RON.replace("aegis_vanguard", "mystery_corp");
-    let err =
-        DataRegistry::from_ron_strs(VALID_MANUFACTURERS_RON, &bad_hull_ron, VALID_SUBMODULES_RON)
-            .expect_err("unknown hull manufacturer should fail");
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        &bad_hull_ron,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+    )
+    .expect_err("unknown hull manufacturer should fail");
     assert!(matches!(
         err,
         DataLoadError::UnknownManufacturer {
@@ -186,8 +229,13 @@ fn catalog_rejects_unknown_manufacturer_on_hull_and_submodule() {
     ));
 
     let bad_sub_ron = VALID_SUBMODULES_RON.replace("aegis_vanguard", "mystery_corp");
-    let err = DataRegistry::from_ron_strs(VALID_MANUFACTURERS_RON, VALID_HULLS_RON, &bad_sub_ron)
-        .expect_err("unknown submodule manufacturer should fail");
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        &bad_sub_ron,
+        VALID_GASES_RON,
+    )
+    .expect_err("unknown submodule manufacturer should fail");
     assert!(matches!(
         err,
         DataLoadError::UnknownManufacturer {
@@ -204,6 +252,7 @@ fn catalog_rejects_unsupported_hull_class_for_manufacturer() {
         VALID_MANUFACTURERS_RON,
         &gunship_as_aegis,
         VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
     )
     .expect_err("Aegis should not support Gunship class");
     assert!(matches!(err, DataLoadError::UnsupportedHullClass { .. }));
@@ -212,12 +261,122 @@ fn catalog_rejects_unsupported_hull_class_for_manufacturer() {
 #[test]
 fn catalog_rejects_unsupported_submodule_category_for_manufacturer() {
     let weapon_as_aegis = VALID_SUBMODULES_RON.replace("Reactor", "Weapon");
-    let err =
-        DataRegistry::from_ron_strs(VALID_MANUFACTURERS_RON, VALID_HULLS_RON, &weapon_as_aegis)
-            .expect_err("Aegis should not support Weapon category");
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        &weapon_as_aegis,
+        VALID_GASES_RON,
+    )
+    .expect_err("Aegis should not support Weapon category");
     assert!(matches!(
         err,
         DataLoadError::UnsupportedSubmoduleCategory { .. }
+    ));
+}
+
+#[test]
+fn catalog_rejects_duplicate_invalid_gases_and_unknown_submodule_gas_refs() {
+    let dup_gases = r#"[
+        (id: "oxygen", display_name: "Oxygen", supports_combustion: true, diffusion_rate_mult: 1.0),
+        (id: "oxygen", display_name: "Oxygen Dup", supports_combustion: true, diffusion_rate_mult: 1.0),
+    ]"#;
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        dup_gases,
+    )
+    .expect_err("duplicate gas id should fail");
+    assert!(matches!(
+        err,
+        DataLoadError::DuplicateId { kind: "gas", .. }
+    ));
+
+    let neg_mult_gases = r#"[
+        (id: "oxygen", display_name: "Oxygen", supports_combustion: true, diffusion_rate_mult: -0.25),
+    ]"#;
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        neg_mult_gases,
+    )
+    .expect_err("negative diffusion_rate_mult should fail");
+    assert!(matches!(err, DataLoadError::InvalidGasDefinition { .. }));
+
+    let empty_id_gases = r#"[
+        (id: "", display_name: "Empty", supports_combustion: false, diffusion_rate_mult: 1.0),
+    ]"#;
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        empty_id_gases,
+    )
+    .expect_err("empty gas id should fail");
+    assert!(matches!(err, DataLoadError::InvalidGasDefinition { .. }));
+
+    let unknown_gen_sub = r#"[
+        (
+            id: "aegis_reactor_s1",
+            display_name: "Aegis S1 Standard Reactor",
+            manufacturer_id: "aegis_vanguard",
+            category: Reactor,
+            footprint: (width: 1, height: 1),
+            power_output_mw: 15.0,
+            gas_generation: { "plasma_vapor": 4.0 },
+        ),
+    ]"#;
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        unknown_gen_sub,
+        VALID_GASES_RON,
+    )
+    .expect_err("unknown gas in gas_generation should fail");
+    assert!(matches!(err, DataLoadError::UnknownGas { .. }));
+
+    let unknown_scrub_sub = r#"[
+        (
+            id: "aegis_reactor_s1",
+            display_name: "Aegis S1 Standard Reactor",
+            manufacturer_id: "aegis_vanguard",
+            category: Reactor,
+            footprint: (width: 1, height: 1),
+            power_output_mw: 15.0,
+            gas_scrubbing: { "methane": 2.0 },
+        ),
+    ]"#;
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        unknown_scrub_sub,
+        VALID_GASES_RON,
+    )
+    .expect_err("unknown gas in gas_scrubbing should fail");
+    assert!(matches!(err, DataLoadError::UnknownGas { .. }));
+
+    let neg_rate_sub = r#"[
+        (
+            id: "aegis_reactor_s1",
+            display_name: "Aegis S1 Standard Reactor",
+            manufacturer_id: "aegis_vanguard",
+            category: Reactor,
+            footprint: (width: 1, height: 1),
+            power_output_mw: 15.0,
+            gas_generation: { "oxygen": -1.0 },
+        ),
+    ]"#;
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        neg_rate_sub,
+        VALID_GASES_RON,
+    )
+    .expect_err("negative gas_generation rate should fail");
+    assert!(matches!(
+        err,
+        DataLoadError::InvalidSubmoduleDefinition { .. }
     ));
 }
 
@@ -227,9 +386,13 @@ fn catalog_rejects_non_lowercase_or_backslash_sprite_path_in_ron() {
         "assets/sprites/test_courier.png",
         "assets/sprites/TestCourier.png",
     );
-    let err =
-        DataRegistry::from_ron_strs(VALID_MANUFACTURERS_RON, &upper_sprite, VALID_SUBMODULES_RON)
-            .expect_err("uppercase sprite_path should fail");
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        &upper_sprite,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+    )
+    .expect_err("uppercase sprite_path should fail");
     assert!(matches!(err, DataLoadError::InvalidAssetPath { .. }));
 
     let backslash_sprite = VALID_HULLS_RON.replace(
@@ -240,6 +403,7 @@ fn catalog_rejects_non_lowercase_or_backslash_sprite_path_in_ron() {
         VALID_MANUFACTURERS_RON,
         &backslash_sprite,
         VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
     )
     .expect_err("backslash sprite_path should fail");
     assert!(matches!(err, DataLoadError::InvalidAssetPath { .. }));
@@ -253,6 +417,7 @@ fn catalog_rejects_invalid_factory_loadout_placement() {
         VALID_MANUFACTURERS_RON,
         &bad_placement,
         VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
     )
     .expect_err("factory loadout on wall tile should fail");
     assert!(matches!(err, DataLoadError::InvalidHullDefinition { .. }));
@@ -266,6 +431,18 @@ fn starter_ron_catalog_loads_and_validates_from_disk() {
     assert!(registry.manufacturer("helios_dynamics").is_some());
     assert!(registry.manufacturer("civilian_contractors").is_some());
 
+    let o2 = registry.gas("oxygen").expect("oxygen in gases.ron");
+    assert!(o2.supports_combustion);
+    assert_eq!(o2.diffusion_rate_mult, 1.0);
+    let n2 = registry.gas("nitrogen").expect("nitrogen in gases.ron");
+    assert!(!n2.supports_combustion);
+    assert_eq!(n2.diffusion_rate_mult, 1.0);
+    let co2 = registry
+        .gas("carbon_dioxide")
+        .expect("carbon_dioxide in gases.ron");
+    assert!(!co2.supports_combustion);
+    assert_eq!(co2.diffusion_rate_mult, 0.9);
+
     let mule = registry
         .hull("aegis_mule_mk1")
         .expect("aegis_mule_mk1 should exist in hulls.ron");
@@ -277,7 +454,10 @@ fn starter_ron_catalog_loads_and_validates_from_disk() {
     assert_eq!(mule.factory_loadout.len(), 4);
 
     assert!(registry.submodule("aegis_reactor_s1").is_some());
-    assert!(registry.submodule("aegis_lifesupport_s1").is_some());
+    let ls = registry
+        .submodule("aegis_lifesupport_s1")
+        .expect("aegis_lifesupport_s1");
+    assert_eq!(ls.gas_generation.get("oxygen").copied(), Some(12.0));
     assert!(registry.submodule("med_autodoc_basic").is_some());
     assert!(registry.submodule("cargo_rack_standard").is_some());
     assert!(registry.submodule("helios_reactor_m2").is_some());
@@ -300,14 +480,15 @@ fn load_from_dir_rejects_non_lowercase_dir_and_exact_casing_mismatch() {
         .as_nanos();
     let temp_dir = std::env::temp_dir().join(format!("horizon_casing_test_{unique}"));
     std::fs::create_dir_all(&temp_dir).expect("create temp test dir");
-    std::fs::write(temp_dir.join("Manufacturers.ron"), VALID_MANUFACTURERS_RON)
-        .expect("write Manufacturers.ron");
+    std::fs::write(temp_dir.join("manufacturers.ron"), VALID_MANUFACTURERS_RON)
+        .expect("write manufacturers.ron");
     std::fs::write(temp_dir.join("hulls.ron"), VALID_HULLS_RON).expect("write hulls.ron");
     std::fs::write(temp_dir.join("submodules.ron"), VALID_SUBMODULES_RON)
         .expect("write submodules.ron");
+    std::fs::write(temp_dir.join("Gases.ron"), VALID_GASES_RON).expect("write Gases.ron");
 
     let err = DataRegistry::load_from_dir_unvalidated_root(&temp_dir)
-        .expect_err("exact filename casing mismatch on disk must fail even on Windows NTFS");
+        .expect_err("exact filename casing mismatch on Gases.ron must fail");
     let _ = std::fs::remove_dir_all(&temp_dir);
     assert!(matches!(err, DataLoadError::IoError { .. }));
 }
@@ -361,6 +542,16 @@ fn spawn_aegis_mule_mk1_populates_grid_tiles_and_persistent_submodules() {
             .count(),
         3
     );
+    for tile in &grid.tiles {
+        if matches!(
+            tile.kind,
+            TileKind::Floor | TileKind::Corridor | TileKind::BulkheadDoor | TileKind::Airlock
+        ) {
+            assert_eq!(tile.gas_pct("oxygen"), 100.0);
+        } else {
+            assert!(tile.gases.is_empty());
+        }
+    }
 
     let mut sub_query = world.query::<(&PersistentId, &Submodule)>();
     let spawned_subs: Vec<(PersistentId, Submodule)> = sub_query
@@ -368,6 +559,11 @@ fn spawn_aegis_mule_mk1_populates_grid_tiles_and_persistent_submodules() {
         .map(|(pid, sub)| (*pid, sub.clone()))
         .collect();
     assert_eq!(spawned_subs.len(), 4);
+    let ls = spawned_subs
+        .iter()
+        .find(|(_, sub)| sub.def_id == "aegis_lifesupport_s1")
+        .expect("spawned life support");
+    assert_eq!(ls.1.gas_generation.get("oxygen").copied(), Some(12.0));
 
     let mut seen_pids = HashSet::new();
     seen_pids.insert(ship_pid);
