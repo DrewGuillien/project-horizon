@@ -32,3 +32,16 @@ Every ship tile and submodule should support recognizable visual state progressi
 - **4-Arc Directional Shields & Projectiles:** Fore/Aft/Port/Starboard shield arcs render as four segmented perimeter arcs whose stroke thickness and segmented pips reflect charge % plus directional hit flashes. **Kinetic** rounds render as crisp metallic tracer slugs with spall sparks; **Thermal** shots render as luminous plasma bolts/beams with thermal flare.
 - **Helios Gunship & Target/Combat Drones:** `helios_gladius_mk1` expresses Helios Dynamics' angular high-output aesthetic with luminous reactor/bus accents and clear hardpoint pylons. Simplified `drones.ron` adversaries use compact geometric silhouettes (target buoy, patrol turret, hostile gunship drone) clearly distinct from multi-tile crewed player ships.
 - **Deep Scar Progression (`1–3`) & Thermal Badges:** `deep_scar_level` `1–3` escalates visually on tiles (Level 1 scorched plating, Level 2 buckled structural ribs + hash marks, Level 3 jagged breach weld + hazard badge). Overheating submodules pulse with a thermal warning chevron badge and ring indicator.
+
+## 7. Minimum Asset & Placeholder Matrix (Phases 1–5)
+To keep every completed feature runnable in `cargo run` before Vertical Slice polish, Phase 2 introduces lightweight `.png` placeholder sprites under `assets/sprites/` alongside procedural overlays, exercising Bevy `AssetServer` loading and case-sensitive `snake_case` path checks early:
+
+| Phase / Feature | Minimum Required Assets & Placeholders | Phase 5 Production Upgrade |
+|---|---|---|
+| **Phase 1: Grid, Gas, Fire, Power & Crew** | `manufacturers.ron`, `hulls.ron`, `submodules.ron`, `gases.ron`, `hull_cutaway.wgsl`, procedural tiles/crew/overlays. | Tile/submodule/crew sprite sheets replacing procedural primitives. |
+| **Phase 1: Multi-Species & Multi-Gas** | `species.ron` (`"human"`), procedural `"humanoid_standard"` token, hatched toxic-gas pattern + gas badges. | Multi-species sprite sheets & portrait variants. |
+| **Phase 2: Hulls, Flight & Drones** | Box/geometric `.png` placeholders (`assets/sprites/ships/aegis_mule_mk1.png`, `ships/helios_gladius_mk1.png`, `drones/drone_stationary_target.png`, `drones/drone_patrol_turret.png`, `drones/drone_hostile_gunship.png`), procedural starfield dots, Bezier splines, velocity ghost, `Helm` placeholder console. | Detailed corporate hull roof/exterior sprite sheets & animated thrusters. |
+| **Phase 2: Shields, Weapons & Scars** | Procedural 4-arc shield shells, Kinetic/Thermal projectile tracers/bolts, target reticle, Deep Scar `1–3` & thermal overheat tile overlays. | Particle emitters, beam shaders & bespoke scar decals. |
+| **Phase 3: Command & Mentorship (Planned)** | `traits.ron`, procedural Department Stance icons & Senior→Junior mentorship link badges. | Officer portrait frames & trait badge icons. |
+| **Phase 4: 2-System Map & Economy (Planned)** | `commodities.ron`, placeholder station/Jump Gate/courier `.png` icons, procedural Sector Map & Market Ledger UI. | Bespoke station exterior sprites & system background art. |
+| **Phase 5: Persistence & Events (Planned)** | `events.ron`, save/load RON/bincode files, Narrative Event modal UI. | Final event illustration cards & audio/VFX polish. |
