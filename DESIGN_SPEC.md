@@ -32,9 +32,11 @@ A long-form ("marathon, not a sprint") spacefaring ship and crew management RPG 
   - *Aegis-Vanguard Industrial:* Specializes in rugged Courier and Freighter hulls, standard Reactors, Life Support, and Cargo Bays. Standardized open-rail architecture with generous conduit redundancy and zero cross-brand penalties.
   - *Helios Dynamics:* Specializes in Gunship hulls, high-output Plasma Reactors, Thrusters, Shields, and Weapons. Pairing Helios reactors with Helios thrusters/weapons yields +15% thermal/power efficiency, whereas mixing third-party submodules requires installing bulky **Bus Adapter Modules** or accepting heat buildup.
 - **Persistent Physical Wear & Scars:**
-  - Standard field repairs restore structural hit points during or after combat.
-  - Severe hull breaches, reactor meltdowns, or prolonged fires leave **Deep Scars** on specific grid tiles—visually altering the hull sprite, capping local structural integrity, or leaking atmosphere until repaired at an equipped drydock for significant credits and time.
+  - Standard field repairs restore structural hit points, patch breaches, and splice conduits during or after combat.
+  - Severe weapon impacts, reactor meltdowns, prolonged fires, or sustained breaches cross severity thresholds to inflict **Deep Scars** (`deep_scar_level` `1–3`) on specific grid tiles—visually altering the hull/tile overlay, capping local tile maximum structural integrity, and imposing persistent slow atmospheric leaks or halved conduit reliability until repaired at an equipped drydock for significant credits and time.
   - Ships support custom naming, hull registry codes, and color/emblem liveries.
+- **Per-Submodule Thermal Load & Brand Coupling:**
+  - Active and firing submodules accumulate local thermal load from `heat_generation`, dissipating passively each fixed tick. Unadapted cross-manufacturer mismatches apply `non_matching_penalty.extra_heat_multiplier` (`1.20x`) unless a `BusAdapter` module is installed and powered on the ship; matching *Helios Dynamics* hulls/reactors/thrusters/weapons apply `+15%` efficiency synergy. Overheating throttles submodule output/fire-rate and risks igniting `fire_intensity` on the occupied tile.
 
 ### 2.2 Ship Interior Simulation (Tile-Level Physics)
 
@@ -52,14 +54,32 @@ A long-form ("marathon, not a sprint") spacefaring ship and crew management RPG 
 - **Department Heads & Junior Mentees:**
   - Crew organize into functional departments (**Helm/Navigation**, **Engineering**, **Gunnery/Tactical**, **Medbay**, **Logistics/Cargo**).
   - Each department is led by a **Senior Officer (Department Head)** who can be assigned **Junior Mentees**.
-  - **Control Model (RTwP):** Players can pause at any time and issue direct micro-orders to any individual crew member during emergencies. During routine operations and standard combat, players issue high-level **Department Stances** (e.g., *Engineering: Prioritize Conduit Repair over Hull Patching*), and Juniors automatically shadow and assist their Senior.
+- **Control Model & Station Manning (RTwP):**
+  - Players can pause at any time (`0x`) and issue direct micro-orders to any individual crew member during emergencies.
+  - **Mandatory Station Manning (Phase 2+):** Automated uncrewed stations are excluded from Phase 2. Helm flight execution and each active exterior Weapon hardpoint require at least **1 crew member** actively stationed on their control tile (unless a future submodule explicitly supports automation). Crew `Piloting` and `Gunnery` skills scale maneuver responsiveness, reload rate, and accuracy.
+  - **Department Stances (Phase 3):** High-level department priorities and automatic Junior shadowing under Senior Officers unlock in Phase 3 alongside behavioral traits.
 - **Multi-Species Crew Infrastructure & Modifier Pipeline:**
   - While the Vertical Slice ships with **Human** crew (`"human"` in `assets/data/species.ron`), the simulation builds multi-species and trait infrastructure early.
   - **Hybrid Species + Trait Model:** Each `SpeciesDef` defines baseline Phase 1 biological multipliers (movement speed, respiratory gas consumption, repair/work rate, firefighting rate, hazard damage resistance, max health), optional innate `default_traits`, respiratory/toxic/byproduct gas rules, and base crew silhouette/sprite metadata. Individual and inherited behavioral traits live in `CrewMember.traits` (`traits.ron` loading deferred until behavioral traits land in Phase 2+).
   - **Multiplicative Stacking:** Effective Phase 1 crew stats combine `species baseline × active trait multipliers` (clamped to safe bounds). Phase 2+ hooks (combat effectiveness, mentorship XP gain, fatigue/morale) extend this modifier struct when Phase 2 begins.
-- **Mentorship & Loss:**
-  - Juniors earn accelerated skill XP and inherit behavioral traits when working alongside a Senior during voyages and crises.
+- **Mentorship & Loss (Phase 3+):**
+  - Beginning in Phase 3, Juniors earn accelerated skill XP and inherit behavioral traits (`assets/data/traits.ron`) when working alongside a Senior during voyages and crises.
   - If a beloved Senior Medbay Officer dies in a boarding action, the player faces a genuine operational and emotional crisis—promoting a half-trained Junior who worked under them for 10 hours carries weight that hiring a random stranger at a port never could.
+
+### 2.5 Space Flight, Bezier Navigation & RTwP Combat
+
+- **Bezier Flight Planner & Semi-Newtonian Physics:**
+  - Players plot **chained cubic Bezier flight plans** directly in the 2D tactical plane (`C1`-continuous entry tangent derived from ship velocity, draggable control handles, per-waypoint speed targets, and Facing Mode: *Follow Tangent* or *Lock Target Bearing*). Routes can be created or adjusted while paused (`0x`) or in real time (`1x`–`16x`), freeing attention for interior crisis management while the route executes.
+  - Ships move under **Flight-Assist Semi-Newtonian Physics**: real mass, linear/angular inertia, directional thruster vectors (`MainThruster` / maneuvering thrust), and auto-damping when idle. Autopilot steers thrusters to track the Bezier curve and speed profile—losing thruster power, taking thruster damage, or pulling crew off Helm causes realistic physical drift off the plotted line.
+- **4-Arc Directional Shields & Exterior Armor:**
+  - `Shield` submodules power four independent directional shield arcs (**Fore**, **Aft**, **Port**, **Starboard**) wrapping the vessel. Incoming shots resolve against the struck arc first; excess or penetrating damage hits per-tile exterior armor before breaching into `ShipInteriorGrid`.
+- **Exterior Hardpoints, Weapons & RTwP Targeting:**
+  - Players click hostile contacts to designate a primary target and toggle per-hardpoint firing modes (**Hold Fire**, **Fire at Will**, **Focus Target**) constrained by turret firing arcs and power/manning status.
+  - **Kinetic Weapons** (railguns/autocannons) retain higher shield bleed-through, shatter exterior armor, sever floor conduits, and inflict heavy structural tile damage. **Thermal Weapons** (plasma/lasers) drain directional shields rapidly, spike target heat, and ignite interior fires.
+- **Exterior-to-Interior Penetration & Deep Scars:**
+  - Projectiles piercing shields and exterior armor raycast into `ShipInteriorGrid`, damaging struck tiles and submodules, inducing `breach_severity`, igniting `fire_intensity`, and severing `conduit_intact`. Crossing severity thresholds (heavy structural impact, prolonged fire, or sustained breach) increments `deep_scar_level` (`1–3`).
+- **Tactical Target & Combat Drones (`assets/data/drones.ron`):**
+  - Phase 2 validates flight, shields, weapons, and interior damage coupling against simplified hull-HP/shielded **Target & Combat Drones** (e.g., stationary target drone, patrolling turret drone, hostile gunship drone) spawnable in the tactical sandbox, deferring full AI interior-grid crew simulation to Phase 3+.
 
 ### 2.4 Interstellar Travel, Downtime & Emergent Economy
 
@@ -95,32 +115,28 @@ horizon_game/
 │   │   ├── manufacturers.ron
 │   │   ├── hulls.ron
 │   │   ├── submodules.ron
+│   │   ├── drones.ron          # Phase 2 target & combat drone presets
 │   │   ├── gases.ron
 │   │   ├── species.ron
 │   │   ├── commodities.ron
-│   │   ├── traits.ron          # Deferred until behavioral traits phase
+│   │   ├── traits.ron          # Deferred until Phase 3 command & mentorship
 │   │   └── events.ron
 │   ├── sprites/
 │   └── shaders/
 │       └── hull_cutaway.wgsl
 └── src/
     ├── main.rs                 # App setup, plugin registration, state transitions
-    ├── sim/
-    │   ├── mod.rs
-    │   ├── clock.rs            # Tactical pause & 1x/4x/16x time compression
-    │   ├── ship_grid.rs        # Interior tiles, O2/fire diffusion, power routing, scars
-    │   ├── crew.rs             # Needs, skills, department stances, mentorship XP
-    │   ├── space_physics.rs    # 2D Newtonian/arcade flight, weapons, projectiles
-    │   ├── economy.rs          # Station stockpiles, price curves, threshold triggers
-    │   ├── galaxy.rs           # Star systems, Jump Gates, courier information lag
-    │   └── narrative.rs        # World flags, faction standing, dynamic event deck
-    ├── persistence/
-    │   └── save_load.rs        # Serialization of SimState to RON/bincode snapshots
-    ├── render/
-    │   ├── camera.rs           # Seamless space-to-interior zoom controller
-    │   ├── ship_view.rs        # Layered hull + cutaway shader + tile overlays
-    │   └── ui/                 # RTwP HUD, Department command panel, Market ledger
-    └── data_loader.rs          # RON asset loading and cross-reference validation
+    ├── components/             # Pure serde ECS components (ShipInteriorGrid, CrewMember, flight/combat)
+    ├── resources/              # SimClock, PersistentIdGenerator, DataRegistry
+    ├── systems/
+    │   ├── mod.rs              # SimPlugin FixedUpdate & SimCommandSet registration
+    │   ├── atmosphere.rs       # Multi-gas cellular automata, venting, fire spread
+    │   ├── power.rs            # Orthogonal conduit flood-fill, life support & thermal coupling
+    │   ├── crew.rs             # A* pathfinding, station manning, needs & orders
+    │   ├── space_physics.rs    # Bezier autopilot, semi-Newtonian flight, 4-arc shields, weapons, raycast impacts
+    │   ├── commands.rs         # Player/dev-tools command events
+    │   └── spawner.rs          # Ship, crew & drone spawning from DataRegistry
+    └── ui/                     # Cutaway camera, ship/crew/tactical renderers, Bezier editor, RTwP HUD
 ```
 
 ### 3.3 Core ECS Components & Resources
@@ -355,11 +371,12 @@ pub struct CourierPacket {
 - **Star Systems (2):** *Valen Reach* (Aegis-Vanguard Industrial Core, 4 stations) & *Cinder Expanse* (Helios/Freeport Frontier, 4 stations), connected by 1 bidirectional Jump Gate corridor.
 - **Factions (3):** *Aegis-Vanguard Industrial* (Corp), *Helios Dynamics* (Corp), and *The Freeport Syndicate* (Pirate/Independent).
 - **Crew Species (1 Active, Multi-Species Infrastructure):** *Human* (`"human"` in `species.ron`) for the Vertical Slice, built atop full `gases.ron` multi-gas atmosphere and `species.ron` modifier/silhouette infrastructure.
-- **Playable Ships (3 Hull Classes):**
-  1. *Light Courier* (4–6 crew) — Starter vessel.
-  2. *Medium Armed Freighter / Gunship* (8–12 crew) — First major expansion requiring dedicated Department Heads.
-  3. *Heavy Industrial Cruiser* (15–20 crew) — Multi-department flagship testing full O2 scaling, power routing, and mentorship chains.
-- **Submodules (~15):** 3 Reactors, 2 Life Support tiers, 2 Medbay tiers, 3 Thrusters, 2 Shields, 3 Weapons, 1 Bus Adapter, 1 Cargo Bay, plus 1 high-cost Experimental Jump Drive.
+- **Playable Ships (3 Hull Classes; Phase 1–2 ships 2 active hulls):**
+  1. *Light Courier* (`aegis_mule_mk1`, 4–6 crew) — Starter vessel equipped for flight, directional shielding, and nose gunnery in Phase 2.
+  2. *Helios Gunship* (`helios_gladius_mk1` or equivalent Gunship class, 6–8 crew) — High-output Helios hull validating `+15%` brand synergy and cross-brand heat penalties in Phase 2.
+  3. *Medium Armed Freighter* (8–12 crew) & *Heavy Industrial Cruiser* (15–20 crew) — Larger multi-department expansions for Phases 3–4.
+- **Target & Combat Drones (`drones.ron`):** 3 simplified hull-HP/shielded drone archetypes (Stationary Target Drone, Patrol Turret Drone, Hostile Gunship Drone) for Phase 2 combat sandbox testing.
+- **Submodules (~15+):** Reactors, Life Support tiers, Medbay tiers, Helm station, Thrusters, 4-Arc Shields, Kinetic & Thermal Weapons, Bus Adapter, Cargo Bay, plus late-tier Experimental Jump Drive.
 
 ### Development Milestones
 
@@ -370,19 +387,27 @@ pub struct CourierPacket {
 - Implement deterministic multi-gas tile diffusion, proportional vacuum venting, closed `BulkheadDoor`/`Airlock` isolation, species-scaled gas consumption/byproducts/toxicity, fire propagation (via `supports_combustion` gases), and orthogonal conduit power flood-fill.
 - Implement A* pathfinding for crew members (scaled by species/trait modifiers), pause-friendly direct micro-orders, procedural colorblind-safe tile/overlay visuals (including species silhouettes + Dept colors + Rank badges), `hull_cutaway.wgsl` zoom transition, and `dev-tools` playtest hazard triggers.
 
-#### Phase 2: Unified 2D Space Flight & RTwP Combat
+#### Phase 2: Unified 2D Space Flight, Bezier Navigation & RTwP Combat
 
-- Add 2D space flight physics, directional thrusters, and exterior weapon hardpoints.
-- Implement projectile impacts that damage exterior armor, breach interior tiles, sever power conduits, and inflict **Deep Scars**.
-- Build Department Stances and the **Senior Officer → Junior Mentee** XP/shadowing loop.
+- Add **Flight-Assist Semi-Newtonian** 2D space flight physics, directional thrusters, and an interactive **chained cubic Bezier flight planner** (`C1` velocity-tangent entry, draggable handles, per-waypoint speed targets, Facing Mode: *Follow Tangent* / *Lock Target Bearing*) editable paused or in real time.
+- Enforce **mandatory station manning** for `Helm` and exterior `Weapon` hardpoints (no automation in Phase 2), scaling maneuver responsiveness, reload rate, and accuracy by `Piloting`/`Gunnery` crew skills.
+- Implement **4-Arc Directional Shields** (`Fore`/`Aft`/`Port`/`Starboard`), per-tile exterior armor, RTwP target selection, per-hardpoint firing modes (*Hold Fire* / *Fire at Will* / *Focus Target*), and **Kinetic** vs **Thermal** weapon projectiles.
+- Implement **per-submodule thermal load**, Helios `+15%` synergy, `1.20x` cross-brand heat penalty (mitigated by `BusAdapter`), and overheat throttling/fire ignition.
+- Implement **exterior-to-interior raycast penetration** damaging tiles/submodules, breaching hulls, severing conduits, and inflicting **Deep Scars** (`deep_scar_level` `1–3`) with persistent structural caps, slow atmospheric leaks, or halved conduit reliability until drydock overhaul.
+- Expand `submodules.ron`, update `aegis_mule_mk1`'s `factory_loadout`, add 1 playable Helios Gunship hull, and add 3 Target/Combat Drone presets in `assets/data/drones.ron` (plus `dev-tools` combat/drone controls).
 
-#### Phase 3: 2-System Map, Jump Gates & Emergent Economy
+#### Phase 3: Command Hierarchy, Department Stances & Mentorship
+
+- Build **Department Stances** and automated **Senior Officer → Junior Mentee** shadowing, accelerated skill XP, and behavioral trait inheritance (`assets/data/traits.ron`).
+- Lay groundwork for multi-crew AI interior simulation on full NPC vessels.
+
+#### Phase 4: 2-System Map, Jump Gates & Emergent Economy
 
 - Build the 2-system sector map with 8 total stations, continuous travel, and the Jump Gate transit/toll mechanic.
 - Implement `MarketNode` supply/demand ticks, commodity trading UI, and threshold-based scarcity triggers.
 - Implement physical NPC courier ships carrying `CourierPacket` updates across the Jump Gate to create realistic information lag.
 
-#### Phase 4: Persistence, Narrative Events & Polish
+#### Phase 5: Persistence, Narrative Events & Polish
 
 - Finalize `serde` save/load snapshots preserving every tile scar, crew relationship/mentorship tree, market stockpile, and world flag.
 - Wire up the RON event deck (`events.ron`) to react dynamically to market cornering, faction standing, and crew composition.
