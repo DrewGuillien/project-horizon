@@ -1,10 +1,11 @@
 use bevy::input::mouse::MouseScrollUnit;
 use bevy::prelude::*;
+use bevy::time::TimeUpdateStrategy;
 use project_horizon::components::{
     GridPos, GridSize, HardpointMount, HardpointSlotType, PersistentId, ShipInteriorGrid, ShipTile,
     Submodule, SubmoduleCategory, TileKind,
 };
-use project_horizon::resources::validate_asset_path;
+use project_horizon::resources::{SimClock, validate_asset_path};
 use project_horizon::systems::SimPlugin;
 use project_horizon::ui::{
     CUTAWAY_HIDE_THRESHOLD, CameraConfig, CameraRig, CameraZoomMode, ConduitState,
@@ -18,6 +19,7 @@ use project_horizon::ui::{
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 fn sample_tile(kind: TileKind, door_open: bool) -> ShipTile {
     ShipTile {
@@ -288,8 +290,18 @@ fn all_tile_kinds_door_states_and_submodules_have_distinct_silhouettes() {
 fn ui_plugin_renders_ship_reacts_to_zoom_and_doors_without_mutating_sim_grid() {
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
+        1.0 / 60.0,
+    )));
+    app.insert_resource(SimClock {
+        paused: true,
+        speed_multiplier: 1,
+        total_elapsed_seconds: 0.0,
+    });
 
-    // Startup spawns starter ship + MainCamera; first Update populates render entities.
+    // Startup spawns starter ship + MainCamera; run two updates so render entities and initial
+    // FixedUpdate power flood-fill settle before snapshotting ShipInteriorGrid.
+    app.update();
     app.update();
 
     // Verify camera was spawned with orthographic projection.

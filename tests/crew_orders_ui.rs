@@ -1,0 +1,765 @@
+use bevy::ecs::message::MessageCursor;
+use bevy::picking::hover::Hovered;
+use bevy::prelude::*;
+use bevy::time::TimeUpdateStrategy;
+use bevy::ui_widgets::Activate;
+use project_horizon::components::{
+    CrewExertion, CrewLocation, CrewMember, CrewOrder, CrewRank, Department, GridPos, HullClass,
+    PersistentId, ShipHull, ShipInteriorGrid, ShipTile, TileKind,
+};
+use project_horizon::resources::SimClock;
+use project_horizon::systems::{AssignCrewOrder, SimPlugin};
+use project_horizon::ui::{
+    CREW_PICK_RADIUS, CameraRig, CrewCancelOrderButton, CrewHudHeaderText, CrewHudOrderText,
+    CrewHudStatsText, CrewOrderPathSegment, CrewOrderTargetGlyph, CrewSelectionRing,
+    CrewStatusHudRoot, DepartmentBadgeShape, HudInputBlocker, MainCamera, OrderGlyphKind,
+    SelectedCrewState, TILE_SIZE, UiPlugin, Z_CREW_BADGE, Z_CREW_SELECTION, Z_CREW_TOKEN,
+    Z_ORDER_PATH, Z_ORDER_TARGET, crew_visual_spec, crew_world_position,
+    format_crew_status_summary, grid_to_local_center, order_for_tile, order_visual_spec,
+};
+use std::collections::HashMap;
+use std::time::Duration;
+
+fn read_all_messages<M: Message + Clone>(world: &World) -> Vec<M> {
+    let messages = world.resource::<Messages<M>>();
+    let mut cursor = MessageCursor::<M>::default();
+    cursor.read(messages).cloned().collect()
+}
+
+fn make_tile(kind: TileKind, door_open: bool) -> ShipTile {
+    ShipTile {
+        kind,
+        door_open,
+        oxygen_pct: if matches!(kind, TileKind::HullWall | TileKind::Hardpoint) {
+            0.0
+        } else {
+            100.0
+        },
+        fire_intensity: 0.0,
+        power_connected: true,
+        conduit_intact: !matches!(kind, TileKind::HullWall | TileKind::Airlock),
+        breach_severity: 0.0,
+        deep_scar_level: 0,
+        submodule_id: None,
+    }
+}
+
+fn make_crew_member(name: &str, department: Department, rank: CrewRank, health: f32) -> CrewMember {
+    CrewMember {
+        name: name.to_string(),
+        department,
+        rank,
+        mentor_id: None,
+        skills: HashMap::new(),
+        traits: Vec::new(),
+        health,
+        morale: 90.0,
+        fatigue: 0.0,
+        current_order: CrewOrder::FollowDepartmentStance,
+    }
+}
+
+fn move_camera_and_cursor_to_world(app: &mut App, world_target: Vec2) {
+    {
+        let mut cam_q = app
+            .world_mut()
+            .query_filtered::<&mut Transform, With<MainCamera>>();
+        let mut cam_t = cam_q.single_mut(app.world_mut()).expect("MainCamera");
+        cam_t.translation.x = world_target.x;
+        cam_t.translation.y = world_target.y;
+    }
+    let mut rig = app.world_mut().resource_mut::<CameraRig>();
+    rig.target_position = world_target;
+    rig.initialized = false;
+
+    let mut win_q = app
+        .world_mut()
+        .query_filtered::<&mut Window, With<bevy::window::PrimaryWindow>>();
+    if let Ok(mut win) = win_q.single_mut(app.world_mut()) {
+        let center = Vec2::new(win.width() * 0.5, win.height() * 0.5);
+        win.set_cursor_position(Some(center));
+    }
+}
+
+fn click_mouse_button(app: &mut App, button: MouseButton) {
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(button);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .release(button);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear();
+}
+
+fn tap_key(app: &mut App, key: KeyCode) {
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(key);
+    app.update();
+    let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+    input.release(key);
+    input.clear();
+}
+
+#[test]
+fn order_for_tile_maps_hazards_with_deterministic_precedence() {
+    let pos = GridPos(3, 2);
+
+    // Clean walkable & door tiles -> MoveToTile.
+    for kind in [
+        TileKind::Floor,
+        TileKind::Corridor,
+        TileKind::BulkheadDoor,
+        TileKind::Airlock,
+    ] {
+        let tile = make_tile(kind, false);
+        assert_eq!(
+            order_for_tile(pos, &tile),
+            Some(CrewOrder::MoveToTile { x: 3, y: 2 })
+        );
+    }
+
+    // Intact HullWall and Hardpoint with no damage -> None.
+    assert_eq!(
+        order_for_tile(pos, &make_tile(TileKind::HullWall, false)),
+        None
+    );
+    assert_eq!(
+        order_for_tile(pos, &make_tile(TileKind::Hardpoint, false)),
+        None
+    );
+
+    // Burning tile -> FightFire.
+    let mut burning = make_tile(TileKind::Floor, false);
+    burning.fire_intensity = 40.0;
+    assert_eq!(
+        order_for_tile(pos, &burning),
+        Some(CrewOrder::FightFire { x: 3, y: 2 })
+    );
+
+    // Breached Floor or breached HullWall -> RepairTile.
+    let mut breached_floor = make_tile(TileKind::Floor, false);
+    breached_floor.breach_severity = 0.75;
+    assert_eq!(
+        order_for_tile(pos, &breached_floor),
+        Some(CrewOrder::RepairTile { x: 3, y: 2 })
+    );
+
+    let mut breached_wall = make_tile(TileKind::HullWall, false);
+    breached_wall.breach_severity = 1.0;
+    assert_eq!(
+        order_for_tile(pos, &breached_wall),
+        Some(CrewOrder::RepairTile { x: 3, y: 2 })
+    );
+
+    // Severed conduit on Corridor or Hardpoint -> RepairTile.
+    let mut severed_corridor = make_tile(TileKind::Corridor, false);
+    severed_corridor.conduit_intact = false;
+    assert_eq!(
+        order_for_tile(pos, &severed_corridor),
+        Some(CrewOrder::RepairTile { x: 3, y: 2 })
+    );
+
+    let mut severed_hp = make_tile(TileKind::Hardpoint, false);
+    severed_hp.conduit_intact = false;
+    assert_eq!(
+        order_for_tile(pos, &severed_hp),
+        Some(CrewOrder::RepairTile { x: 3, y: 2 })
+    );
+
+    // Multi-hazard deterministic precedence: FightFire > RepairTile (breach/conduit) > MoveToTile.
+    let mut multi = make_tile(TileKind::Floor, false);
+    multi.fire_intensity = 25.0;
+    multi.breach_severity = 1.0;
+    multi.conduit_intact = false;
+    assert_eq!(
+        order_for_tile(pos, &multi),
+        Some(CrewOrder::FightFire { x: 3, y: 2 })
+    );
+
+    // Non-burnable HullWall with stray fire value + breach resolves to RepairTile.
+    let mut wall_stray = make_tile(TileKind::HullWall, false);
+    wall_stray.fire_intensity = 10.0;
+    wall_stray.breach_severity = 0.5;
+    assert_eq!(
+        order_for_tile(pos, &wall_stray),
+        Some(CrewOrder::RepairTile { x: 3, y: 2 })
+    );
+}
+
+#[test]
+fn crew_visual_spec_and_status_summary_pair_color_with_shape_and_text_cues() {
+    let departments = [
+        Department::Helm,
+        Department::Engineering,
+        Department::Gunnery,
+        Department::Medbay,
+        Department::Logistics,
+    ];
+    let mut seen_colors = Vec::new();
+    let mut seen_shapes: Vec<DepartmentBadgeShape> = Vec::new();
+
+    for dept in departments {
+        let member = make_crew_member("Officer Test", dept, CrewRank::SeniorOfficer, 100.0);
+        let spec = crew_visual_spec(&member);
+        assert!(!seen_colors.contains(&spec.department_color));
+        assert!(!seen_shapes.contains(&spec.badge_shape));
+        seen_colors.push(spec.department_color);
+        seen_shapes.push(spec.badge_shape);
+    }
+
+    let mut engineer = make_crew_member(
+        "Chief Marcus Cole",
+        Department::Engineering,
+        CrewRank::SeniorOfficer,
+        72.0,
+    );
+    engineer.current_order = CrewOrder::RepairTile { x: 4, y: 2 };
+    let summary = format_crew_status_summary(&engineer, Some(CrewExertion::Working));
+    assert!(summary.contains("Chief Marcus Cole"));
+    assert!(summary.contains("Engineering"));
+    assert!(summary.contains("[+]"));
+    assert!(summary.contains("72%"));
+    assert!(summary.contains("[W] Repair (4, 2)"));
+
+    let move_spec = order_visual_spec(&CrewOrder::MoveToTile { x: 1, y: 2 }).unwrap();
+    let repair_spec = order_visual_spec(&CrewOrder::RepairTile { x: 1, y: 2 }).unwrap();
+    let fire_spec = order_visual_spec(&CrewOrder::FightFire { x: 1, y: 2 }).unwrap();
+    assert_eq!(move_spec.kind, OrderGlyphKind::Move);
+    assert_eq!(repair_spec.kind, OrderGlyphKind::Repair);
+    assert_eq!(fire_spec.kind, OrderGlyphKind::FightFire);
+    assert_ne!(move_spec.color, repair_spec.color);
+    assert_ne!(repair_spec.color, fire_spec.color);
+    assert_ne!(move_spec.color, fire_spec.color);
+    assert_eq!(order_visual_spec(&CrewOrder::FollowDepartmentStance), None);
+
+    // All crew & order Z-layers stay strictly beneath Z_HULL_ROOF (10.0).
+    for z in [
+        Z_ORDER_PATH,
+        Z_ORDER_TARGET,
+        Z_CREW_SELECTION,
+        Z_CREW_TOKEN,
+        Z_CREW_BADGE,
+    ] {
+        assert!(z < 10.0);
+    }
+}
+
+#[test]
+fn ui_plugin_selects_crew_and_emits_orders_without_direct_sim_mutation() {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, UiPlugin));
+    app.insert_resource(SimClock {
+        paused: true,
+        speed_multiplier: 1,
+        total_elapsed_seconds: 10.0,
+    });
+
+    let mut window = Window {
+        resolution: (1280, 720).into(),
+        ..default()
+    };
+    window.set_cursor_position(Some(Vec2::new(640.0, 360.0)));
+    app.world_mut().spawn((window, bevy::window::PrimaryWindow));
+
+    let ship_pid = PersistentId(1);
+    let mut grid = ShipInteriorGrid {
+        width: 5,
+        height: 3,
+        tiles: vec![make_tile(TileKind::Floor, false); 15],
+    };
+    // Tile (2, 1): burning, Tile (3, 1): breached, Tile (4, 1): severed conduit.
+    grid.get_mut(2, 1).unwrap().fire_intensity = 55.0;
+    grid.get_mut(3, 1).unwrap().breach_severity = 1.0;
+    grid.get_mut(4, 1).unwrap().conduit_intact = false;
+
+    app.world_mut().spawn((
+        ship_pid,
+        ShipHull {
+            hull_id: "test_hull".into(),
+            display_name: "Test Hull".into(),
+            manufacturer_id: "aegis_vanguard".into(),
+            hull_class: HullClass::LightCourier,
+            base_hull_hp: 400.0,
+            current_hull_hp: 400.0,
+            mass_tons: 150.0,
+            hardpoints: Vec::new(),
+        },
+        grid.clone(),
+        Transform::default(),
+    ));
+
+    let crew_1 = app
+        .world_mut()
+        .spawn((
+            PersistentId(10),
+            make_crew_member(
+                "Cmdr. Elena Vance",
+                Department::Helm,
+                CrewRank::SeniorOfficer,
+                95.0,
+            ),
+            CrewLocation {
+                ship_id: ship_pid,
+                tile: GridPos(0, 1),
+                move_progress: 0.0,
+                path: Vec::new(),
+                work_progress: 0.0,
+            },
+            CrewExertion::Idle,
+        ))
+        .id();
+
+    let crew_2 = app
+        .world_mut()
+        .spawn((
+            PersistentId(11),
+            make_crew_member(
+                "Chief Marcus Cole",
+                Department::Engineering,
+                CrewRank::Specialist,
+                80.0,
+            ),
+            CrewLocation {
+                ship_id: ship_pid,
+                tile: GridPos(1, 1),
+                move_progress: 0.0,
+                path: Vec::new(),
+                work_progress: 0.0,
+            },
+            CrewExertion::Idle,
+        ))
+        .id();
+
+    app.update();
+
+    // 1. Left-click crew_1 while paused -> selects crew_1, shows selection ring & HUD card.
+    let crew_1_world = grid_to_local_center(0, 1, 5, 3, TILE_SIZE);
+    move_camera_and_cursor_to_world(&mut app, crew_1_world);
+    click_mouse_button(&mut app, MouseButton::Left);
+
+    assert_eq!(
+        app.world().resource::<SelectedCrewState>().selected,
+        Some(crew_1)
+    );
+
+    {
+        let mut ring_q = app.world_mut().query::<(&CrewSelectionRing, &Visibility)>();
+        let mut found_1 = false;
+        let mut found_2 = false;
+        for (ring, vis) in ring_q.iter(app.world()) {
+            if ring.crew_entity == crew_1 {
+                assert_ne!(*vis, Visibility::Hidden);
+                found_1 = true;
+            } else if ring.crew_entity == crew_2 {
+                assert_eq!(*vis, Visibility::Hidden);
+                found_2 = true;
+            }
+        }
+        assert!(found_1 && found_2);
+    }
+
+    {
+        let mut hud_q = app
+            .world_mut()
+            .query_filtered::<&Node, With<CrewStatusHudRoot>>();
+        assert_eq!(hud_q.single(app.world()).unwrap().display, Display::Flex);
+        let mut header_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<CrewHudHeaderText>>();
+        assert!(
+            header_q
+                .single(app.world())
+                .unwrap()
+                .0
+                .contains("Elena Vance")
+        );
+        let mut stats_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<CrewHudStatsText>>();
+        let stats_txt = &stats_q.single(app.world()).unwrap().0;
+        assert!(stats_txt.contains("Helm"));
+        assert!(stats_txt.contains("95%"));
+    }
+
+    // 2. Right-click clean tile (1, 0), burning tile (2, 1), breached tile (3, 1).
+    for (tx, ty, expected_order) in [
+        (1_u16, 0_u16, CrewOrder::MoveToTile { x: 1, y: 0 }),
+        (2, 1, CrewOrder::FightFire { x: 2, y: 1 }),
+        (3, 1, CrewOrder::RepairTile { x: 3, y: 1 }),
+    ] {
+        let tile_world = grid_to_local_center(tx, ty, 5, 3, TILE_SIZE);
+        move_camera_and_cursor_to_world(&mut app, tile_world);
+        click_mouse_button(&mut app, MouseButton::Right);
+
+        let msgs = read_all_messages::<AssignCrewOrder>(app.world());
+        assert!(
+            msgs.contains(&AssignCrewOrder {
+                crew_entity: crew_1,
+                order: expected_order,
+            }),
+            "expected AssignCrewOrder for tile ({tx}, {ty})"
+        );
+    }
+
+    // 3. Explicit Order Mode [M] + Left-Click severed conduit tile (4, 1).
+    tap_key(&mut app, KeyCode::KeyM);
+    assert!(app.world().resource::<SelectedCrewState>().order_mode);
+    let severed_world = grid_to_local_center(4, 1, 5, 3, TILE_SIZE);
+    move_camera_and_cursor_to_world(&mut app, severed_world);
+    click_mouse_button(&mut app, MouseButton::Left);
+
+    assert!(!app.world().resource::<SelectedCrewState>().order_mode);
+    let msgs = read_all_messages::<AssignCrewOrder>(app.world());
+    assert!(msgs.contains(&AssignCrewOrder {
+        crew_entity: crew_1,
+        order: CrewOrder::RepairTile { x: 4, y: 1 },
+    }));
+
+    // 4. Verify UiPlugin NEVER mutated CrewMember or CrewLocation directly!
+    let member_1 = app.world().get::<CrewMember>(crew_1).unwrap();
+    let loc_1 = app.world().get::<CrewLocation>(crew_1).unwrap();
+    assert_eq!(member_1.current_order, CrewOrder::FollowDepartmentStance);
+    assert!(loc_1.path.is_empty());
+    assert_eq!(loc_1.tile, GridPos(0, 1));
+}
+
+#[test]
+fn right_drag_pans_camera_without_emitting_crew_order_and_hud_blocks_orders() {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
+    app.update();
+
+    let mut window = Window {
+        resolution: (1280, 720).into(),
+        ..default()
+    };
+    window.set_cursor_position(Some(Vec2::new(640.0, 360.0)));
+    app.world_mut().spawn((window, bevy::window::PrimaryWindow));
+
+    let (crew_entity, grid, ship_tf) = {
+        let (ship_pid, grid, ship_tf) = {
+            let mut ship_q = app
+                .world_mut()
+                .query::<(&PersistentId, &ShipInteriorGrid, Option<&Transform>)>();
+            let (ship_pid, grid, tf) = ship_q.single(app.world()).expect("starter ship");
+            (*ship_pid, grid.clone(), tf.copied().unwrap_or_default())
+        };
+
+        let mut crew_q = app.world_mut().query::<(Entity, &CrewLocation)>();
+        let (ce, _) = crew_q
+            .iter(app.world())
+            .find(|(_, loc)| loc.ship_id == ship_pid)
+            .expect("starter crew");
+        (ce, grid, ship_tf)
+    };
+
+    // Select the crew member by clicking their world position.
+    let crew_world = {
+        let loc = app.world().get::<CrewLocation>(crew_entity).unwrap();
+        crew_world_position(loc, &grid, &ship_tf)
+    };
+    move_camera_and_cursor_to_world(&mut app, crew_world);
+    click_mouse_button(&mut app, MouseButton::Left);
+    assert_eq!(
+        app.world().resource::<SelectedCrewState>().selected,
+        Some(crew_entity)
+    );
+
+    // Simulate a right-mouse drag exceeding deadzone (30px > 6px).
+    let initial_target_pos = app.world().resource::<CameraRig>().target_position;
+    {
+        let mut win_q = app
+            .world_mut()
+            .query_filtered::<&mut Window, With<bevy::window::PrimaryWindow>>();
+        win_q
+            .single_mut(app.world_mut())
+            .unwrap()
+            .set_cursor_position(Some(Vec2::new(640.0, 360.0)));
+    }
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Right);
+    app.update();
+
+    {
+        let mut win_q = app
+            .world_mut()
+            .query_filtered::<&mut Window, With<bevy::window::PrimaryWindow>>();
+        win_q
+            .single_mut(app.world_mut())
+            .unwrap()
+            .set_cursor_position(Some(Vec2::new(670.0, 360.0)));
+    }
+    app.update();
+
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .release(MouseButton::Right);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear();
+
+    // Camera panned and NO AssignCrewOrder was emitted.
+    let final_target_pos = app.world().resource::<CameraRig>().target_position;
+    assert_ne!(final_target_pos, initial_target_pos);
+    assert!(read_all_messages::<AssignCrewOrder>(app.world()).is_empty());
+    assert_eq!(
+        app.world()
+            .get::<CrewMember>(crew_entity)
+            .unwrap()
+            .current_order,
+        CrewOrder::FollowDepartmentStance
+    );
+
+    // Right-clicking while a visible HudInputBlocker is hovered does NOT emit AssignCrewOrder.
+    let blocker = {
+        let mut q = app
+            .world_mut()
+            .query_filtered::<(Entity, &Node), With<HudInputBlocker>>();
+        q.iter(app.world())
+            .find_map(|(e, node)| (node.display != Display::None).then_some(e))
+            .expect("visible HudInputBlocker")
+    };
+    app.world_mut().entity_mut(blocker).insert(Hovered(true));
+    click_mouse_button(&mut app, MouseButton::Right);
+    assert!(read_all_messages::<AssignCrewOrder>(app.world()).is_empty());
+}
+
+#[test]
+fn sim_and_ui_end_to_end_crew_selection_paused_orders_paths_and_execution() {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
+        1.0 / 60.0,
+    )));
+    app.update();
+
+    let mut window = Window {
+        resolution: (1280, 720).into(),
+        ..default()
+    };
+    window.set_cursor_position(Some(Vec2::new(640.0, 360.0)));
+    app.world_mut().spawn((window, bevy::window::PrimaryWindow));
+
+    // Pause simulation via Spacebar.
+    tap_key(&mut app, KeyCode::Space);
+    assert!(app.world().resource::<SimClock>().paused);
+
+    let (ship_entity, grid, ship_tf, crew_entity, start_tile) = {
+        let (se, spid, grid, stf) = {
+            let mut ship_q =
+                app.world_mut()
+                    .query::<(Entity, &PersistentId, &ShipInteriorGrid, Option<&Transform>)>();
+            let (se, spid, g, tf) = ship_q.single(app.world()).expect("starter ship");
+            (se, *spid, g.clone(), tf.copied().unwrap_or_default())
+        };
+
+        let mut crew_q = app
+            .world_mut()
+            .query::<(Entity, &CrewMember, &CrewLocation)>();
+        let (ce, _, loc) = crew_q
+            .iter(app.world())
+            .find(|(_, m, l)| l.ship_id == spid && m.department == Department::Engineering)
+            .expect("starter engineer");
+        (se, grid, stf, ce, loc.tile)
+    };
+
+    // Click crew member while paused -> selection ring + status summary appear.
+    let crew_world = {
+        let loc = app.world().get::<CrewLocation>(crew_entity).unwrap();
+        crew_world_position(loc, &grid, &ship_tf)
+    };
+    assert!(crew_world.distance(crew_world) < CREW_PICK_RADIUS);
+    move_camera_and_cursor_to_world(&mut app, crew_world);
+    click_mouse_button(&mut app, MouseButton::Left);
+    assert_eq!(
+        app.world().resource::<SelectedCrewState>().selected,
+        Some(crew_entity)
+    );
+
+    // Find a distant walkable Floor/Corridor tile to move to.
+    let dest_tile = {
+        let mut best = None;
+        for y in 0..grid.height {
+            for x in 0..grid.width {
+                let tile = grid.get(x, y).unwrap();
+                if matches!(tile.kind, TileKind::Floor | TileKind::Corridor)
+                    && GridPos(x, y) != start_tile
+                    && x.abs_diff(start_tile.x()) + y.abs_diff(start_tile.y()) >= 3
+                {
+                    best = Some(GridPos(x, y));
+                    break;
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+        }
+        best.expect("distant floor tile exists")
+    };
+
+    // Right-click destination tile while paused -> SimPlugin applies MoveToTile & populates path,
+    // and UiPlugin immediately renders world-space path segments & target tile glyph.
+    let dest_world = grid_to_local_center(
+        dest_tile.x(),
+        dest_tile.y(),
+        grid.width,
+        grid.height,
+        TILE_SIZE,
+    );
+    move_camera_and_cursor_to_world(&mut app, dest_world);
+    click_mouse_button(&mut app, MouseButton::Right);
+
+    assert_eq!(
+        app.world()
+            .get::<CrewMember>(crew_entity)
+            .unwrap()
+            .current_order,
+        CrewOrder::MoveToTile {
+            x: dest_tile.x(),
+            y: dest_tile.y(),
+        }
+    );
+    assert!(
+        !app.world()
+            .get::<CrewLocation>(crew_entity)
+            .unwrap()
+            .path
+            .is_empty(),
+        "path must be precomputed immediately even while paused"
+    );
+
+    {
+        let mut glyph_q = app
+            .world_mut()
+            .query::<(&CrewOrderTargetGlyph, &Visibility, &Transform)>();
+        let (_, vis, tf) = glyph_q
+            .iter(app.world())
+            .find(|(g, _, _)| g.crew_entity == crew_entity)
+            .expect("target glyph exists");
+        assert_ne!(*vis, Visibility::Hidden);
+        assert!((tf.translation.truncate() - dest_world).length() < 1e-3);
+        assert!(tf.translation.z < 10.0);
+
+        let mut seg_q = app.world_mut().query::<&CrewOrderPathSegment>();
+        let seg_count = seg_q
+            .iter(app.world())
+            .filter(|s| s.crew_entity == crew_entity)
+            .count();
+        assert!(
+            seg_count > 0,
+            "order path segments must render in world space"
+        );
+    }
+
+    {
+        let mut order_txt_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<CrewHudOrderText>>();
+        let order_txt = &order_txt_q.single(app.world()).unwrap().0;
+        assert!(order_txt.contains(&format!("Move to ({}, {})", dest_tile.x(), dest_tile.y())));
+    }
+
+    // Ignite fire on dest_tile and right-click it -> FightFire order & glyph update.
+    app.world_mut()
+        .get_mut::<ShipInteriorGrid>(ship_entity)
+        .unwrap()
+        .get_mut(dest_tile.x(), dest_tile.y())
+        .unwrap()
+        .fire_intensity = 60.0;
+    move_camera_and_cursor_to_world(&mut app, dest_world);
+    click_mouse_button(&mut app, MouseButton::Right);
+    assert_eq!(
+        app.world()
+            .get::<CrewMember>(crew_entity)
+            .unwrap()
+            .current_order,
+        CrewOrder::FightFire {
+            x: dest_tile.x(),
+            y: dest_tile.y(),
+        }
+    );
+
+    // Click Cancel Order HUD button -> resets to FollowDepartmentStance and hides path/target.
+    let cancel_btn = {
+        let mut q = app
+            .world_mut()
+            .query_filtered::<Entity, With<CrewCancelOrderButton>>();
+        q.single(app.world()).expect("cancel button")
+    };
+    app.world_mut().trigger(Activate { entity: cancel_btn });
+    app.update();
+    assert_eq!(
+        app.world()
+            .get::<CrewMember>(crew_entity)
+            .unwrap()
+            .current_order,
+        CrewOrder::FollowDepartmentStance
+    );
+    {
+        let mut glyph_q = app
+            .world_mut()
+            .query::<(&CrewOrderTargetGlyph, &Visibility)>();
+        let (_, vis) = glyph_q
+            .iter(app.world())
+            .find(|(g, _)| g.crew_entity == crew_entity)
+            .expect("target glyph exists");
+        assert_eq!(*vis, Visibility::Hidden);
+
+        let mut seg_q = app.world_mut().query::<&CrewOrderPathSegment>();
+        assert_eq!(
+            seg_q
+                .iter(app.world())
+                .filter(|s| s.crew_entity == crew_entity)
+                .count(),
+            0
+        );
+    }
+
+    // Clear fire, re-issue MoveToTile, unpause at 16x, and verify crew completes order & clears glyph.
+    app.world_mut()
+        .get_mut::<ShipInteriorGrid>(ship_entity)
+        .unwrap()
+        .get_mut(dest_tile.x(), dest_tile.y())
+        .unwrap()
+        .fire_intensity = 0.0;
+    move_camera_and_cursor_to_world(&mut app, dest_world);
+    click_mouse_button(&mut app, MouseButton::Right);
+    tap_key(&mut app, KeyCode::Digit3); // Unpause at 16x
+
+    for _ in 0..120 {
+        app.update();
+        if app.world().get::<CrewLocation>(crew_entity).unwrap().tile == dest_tile {
+            break;
+        }
+    }
+    app.update();
+
+    assert_eq!(
+        app.world().get::<CrewLocation>(crew_entity).unwrap().tile,
+        dest_tile
+    );
+    assert_eq!(
+        app.world()
+            .get::<CrewMember>(crew_entity)
+            .unwrap()
+            .current_order,
+        CrewOrder::FollowDepartmentStance
+    );
+    {
+        let mut glyph_q = app
+            .world_mut()
+            .query::<(&CrewOrderTargetGlyph, &Visibility)>();
+        let (_, vis) = glyph_q
+            .iter(app.world())
+            .find(|(g, _)| g.crew_entity == crew_entity)
+            .expect("target glyph exists");
+        assert_eq!(*vis, Visibility::Hidden);
+    }
+}

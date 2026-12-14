@@ -6,6 +6,7 @@
 use crate::components::{GridPos, ShipInteriorGrid};
 use crate::systems::{ToggleDoor, tile_has_door};
 use crate::ui::camera::{CameraRig, MainCamera};
+use crate::ui::crew_ui::SelectedCrewState;
 use crate::ui::ship_view::{ShipRenderAssets, TILE_SIZE, grid_to_local_center};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
@@ -127,15 +128,16 @@ pub fn pick_tile_at_world_pos<'a>(
 
 /// Updates `SelectedTileState` from mouse cursor position and left clicks, emitting `ToggleDoor`
 /// when clicking an already-selected `BulkheadDoor` or `Airlock` tile.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn tile_pointer_picking_system(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &Transform, &GlobalTransform), With<MainCamera>>,
     rig: Res<CameraRig>,
     ships: Query<(Entity, &ShipInteriorGrid, Option<&Transform>)>,
-    hud_blockers: Query<&Hovered, With<HudInputBlocker>>,
+    hud_blockers: Query<(&Hovered, Option<&Node>), With<HudInputBlocker>>,
     pressed_buttons: Query<(), (With<Button>, With<Pressed>)>,
+    selected_crew: Option<Res<SelectedCrewState>>,
     mut selected_state: ResMut<SelectedTileState>,
     mut door_writer: MessageWriter<ToggleDoor>,
 ) {
@@ -151,8 +153,10 @@ pub fn tile_pointer_picking_system(
         }
     }
 
-    let pointer_blocked_by_hud =
-        hud_blockers.iter().any(|h| h.get()) || !pressed_buttons.is_empty();
+    let pointer_blocked_by_hud = hud_blockers.iter().any(|(h, node)| {
+        let visible = node.is_none_or(|n| n.display != Display::None);
+        visible && h.get()
+    }) || !pressed_buttons.is_empty();
     if pointer_blocked_by_hud {
         selected_state.hovered = None;
         return;
@@ -192,7 +196,8 @@ pub fn tile_pointer_picking_system(
     let hovered_target = pick_tile_at_world_pos(world_pos, ships.iter());
     selected_state.hovered = hovered_target;
 
-    if mouse_buttons.just_pressed(MouseButton::Left) {
+    let left_click_consumed = selected_crew.is_some_and(|c| c.consumed_left_click);
+    if mouse_buttons.just_pressed(MouseButton::Left) && !left_click_consumed {
         if let Some(target) = hovered_target {
             let already_selected = selected_state.selected == Some(target);
             selected_state.selected = Some(target);

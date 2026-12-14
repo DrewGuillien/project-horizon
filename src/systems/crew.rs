@@ -259,7 +259,9 @@ fn reset_to_idle(member: &mut CrewMember, loc: &mut CrewLocation, exertion: &mut
     *exertion = CrewExertion::Idle;
 }
 
-fn find_path_to_work_target(
+/// Finds a deterministic A* path to `target` if walkable, or to the best adjacent walkable tile
+/// (ordered by `(cost, goal.y, goal.x)`) when `target` is unwalkable (e.g., breached `HullWall`).
+pub fn find_path_to_work_target(
     grid: &ShipInteriorGrid,
     start: GridPos,
     target: GridPos,
@@ -300,6 +302,41 @@ fn find_path_to_work_target(
         }
     }
     best.map(|(_, _, path)| path)
+}
+
+/// Computes the deterministic A* path for a `CrewOrder` from `start` on `grid`.
+///
+/// Returns `Some(Vec::new())` when already in position or for non-movement orders,
+/// or `None` if the target tile is invalid or unreachable.
+pub fn compute_crew_order_path(
+    grid: &ShipInteriorGrid,
+    start: GridPos,
+    order: &CrewOrder,
+    config: &CrewSimConfig,
+) -> Option<Vec<GridPos>> {
+    match *order {
+        CrewOrder::FollowDepartmentStance | CrewOrder::TreatPatient(_) => Some(Vec::new()),
+        CrewOrder::MoveToTile { x, y } => {
+            grid.get(x, y)?;
+            let target = GridPos(x, y);
+            if start == target {
+                Some(Vec::new())
+            } else {
+                find_crew_path(grid, start, target, true, config)
+            }
+        }
+        CrewOrder::RepairTile { x, y } | CrewOrder::FightFire { x, y } => {
+            let tile = grid.get(x, y)?;
+            let target = GridPos(x, y);
+            if start == target
+                || (!is_tile_walkable(tile) && manhattan_distance(start, target) == 1)
+            {
+                Some(Vec::new())
+            } else {
+                find_path_to_work_target(grid, start, target, config)
+            }
+        }
+    }
 }
 
 fn path_is_still_walkable(grid: &ShipInteriorGrid, path: &[GridPos]) -> bool {

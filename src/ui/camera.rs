@@ -5,8 +5,12 @@
 //! Linux, and macOS.
 
 use crate::components::ShipInteriorGrid;
+use crate::ui::tile_picker::HudInputBlocker;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
+use bevy::ui::Pressed;
+use bevy::ui_widgets::Button;
 use bevy::window::PrimaryWindow;
 
 /// Marker component for the primary 2D tactical/interior camera.
@@ -42,6 +46,8 @@ pub struct CameraConfig {
     pub zoom_smoothing: f32,
     pub pan_smoothing: f32,
     pub pan_half_extents: Vec2,
+    /// Logical cursor travel threshold (in px) distinguishing a right-click micro-order from a pan drag.
+    pub right_drag_deadzone_px: f32,
 }
 
 impl Default for CameraConfig {
@@ -60,6 +66,7 @@ impl Default for CameraConfig {
             zoom_smoothing: 12.0,
             pan_smoothing: 16.0,
             pan_half_extents: Vec2::new(4000.0, 4000.0),
+            right_drag_deadzone_px: 6.0,
         }
     }
 }
@@ -72,6 +79,11 @@ pub struct CameraRig {
     pub current_scale: f32,
     pub cutaway_alpha: f32,
     pub last_drag_cursor_logical: Option<Vec2>,
+    pub right_press_origin_logical: Option<Vec2>,
+    pub right_drag_exceeded_deadzone: bool,
+    pub right_button_was_down: bool,
+    /// `true` for the single frame when `MouseButton::Right` is released without dragging beyond deadzone.
+    pub right_click_released: bool,
     pub initialized: bool,
 }
 
@@ -89,9 +101,26 @@ impl Default for CameraRig {
             current_scale: cfg.default_scale,
             cutaway_alpha: alpha,
             last_drag_cursor_logical: None,
+            right_press_origin_logical: None,
+            right_drag_exceeded_deadzone: false,
+            right_button_was_down: false,
+            right_click_released: false,
             initialized: false,
         }
     }
+}
+
+/// Returns `true` when pointer travel between `origin` and `current` meets or exceeds `deadzone_px`.
+pub fn exceeds_drag_deadzone(origin: Vec2, current: Vec2, deadzone_px: f32) -> bool {
+    if !origin.is_finite() || !current.is_finite() {
+        return false;
+    }
+    let threshold = if deadzone_px.is_finite() {
+        deadzone_px.max(0.0)
+    } else {
+        0.0
+    };
+    origin.distance(current) >= threshold
 }
 
 impl CameraRig {
@@ -249,7 +278,7 @@ pub fn spawn_main_camera_system(
 }
 
 /// Reads keyboard, mouse drag, and scroll-wheel input to update `CameraRig` targets.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn camera_input_system(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -257,10 +286,13 @@ pub fn camera_input_system(
     mut wheel_messages: MessageReader<MouseWheel>,
     windows: Query<&Window, With<PrimaryWindow>>,
     ship_transforms: Query<&Transform, (With<ShipInteriorGrid>, Without<MainCamera>)>,
+    hud_blockers: Query<(&Hovered, Option<&Node>), With<HudInputBlocker>>,
+    pressed_buttons: Query<(), (With<Button>, With<Pressed>)>,
     config: Res<CameraConfig>,
     mut rig: ResMut<CameraRig>,
 ) {
     let dt = time.delta_secs();
+    rig.right_click_released = false;
 
     // 1. Keyboard WASD / Arrow panning (scaled by current zoom so pan speed feels consistent).
     let mut pan_dir = Vec2::ZERO;
@@ -322,6 +354,8 @@ pub fn camera_input_system(
     let Ok(window) = windows.single() else {
         wheel_messages.clear();
         rig.last_drag_cursor_logical = None;
+        rig.right_press_origin_logical = None;
+        rig.right_drag_exceeded_deadzone = false;
         rig.target_position = clamp_pan_target(rig.target_position, config.pan_half_extents);
         return;
     };
@@ -330,10 +364,43 @@ pub fn camera_input_system(
     let cursor_logical = window.cursor_position();
     let viewport_logical = Vec2::new(window.width(), window.height());
 
-    let dragging =
-        mouse_buttons.pressed(MouseButton::Middle) || mouse_buttons.pressed(MouseButton::Right);
+    let pointer_blocked_by_hud = hud_blockers.iter().any(|(h, node)| {
+        let visible = node.is_none_or(|n| n.display != Display::None);
+        visible && h.get()
+    }) || !pressed_buttons.is_empty();
 
-    if dragging {
+    let right_down = mouse_buttons.pressed(MouseButton::Right);
+    let single_frame_right_click = !right_down
+        && !rig.right_button_was_down
+        && mouse_buttons.just_pressed(MouseButton::Right)
+        && mouse_buttons.just_released(MouseButton::Right);
+
+    if (right_down && !rig.right_button_was_down) || single_frame_right_click {
+        if pointer_blocked_by_hud {
+            rig.right_press_origin_logical = None;
+            rig.right_drag_exceeded_deadzone = false;
+        } else {
+            rig.right_press_origin_logical = cursor_logical;
+            rig.right_drag_exceeded_deadzone = false;
+        }
+        rig.right_button_was_down = right_down;
+    }
+
+    if right_down
+        && !rig.right_drag_exceeded_deadzone
+        && let (Some(origin), Some(cur)) = (rig.right_press_origin_logical, cursor_logical)
+        && exceeds_drag_deadzone(origin, cur, config.right_drag_deadzone_px)
+    {
+        rig.right_drag_exceeded_deadzone = true;
+        if rig.last_drag_cursor_logical.is_none() {
+            rig.last_drag_cursor_logical = Some(origin);
+        }
+    }
+
+    let middle_dragging = mouse_buttons.pressed(MouseButton::Middle);
+    let right_dragging = right_down && rig.right_drag_exceeded_deadzone;
+
+    if middle_dragging || right_dragging {
         if let Some(current_cursor) = cursor_logical {
             if let Some(prev_cursor) = rig.last_drag_cursor_logical {
                 let delta_logical = current_cursor - prev_cursor;
@@ -342,8 +409,24 @@ pub fn camera_input_system(
             }
             rig.last_drag_cursor_logical = Some(current_cursor);
         }
-    } else {
+    } else if !right_down {
         rig.last_drag_cursor_logical = None;
+    }
+
+    if (!right_down && rig.right_button_was_down) || single_frame_right_click {
+        if let (Some(origin), Some(cur)) = (rig.right_press_origin_logical, cursor_logical)
+            && exceeds_drag_deadzone(origin, cur, config.right_drag_deadzone_px)
+        {
+            rig.right_drag_exceeded_deadzone = true;
+        }
+        rig.right_click_released =
+            rig.right_press_origin_logical.is_some() && !rig.right_drag_exceeded_deadzone;
+        rig.right_press_origin_logical = None;
+        rig.right_drag_exceeded_deadzone = false;
+        rig.right_button_was_down = false;
+        if !mouse_buttons.pressed(MouseButton::Middle) {
+            rig.last_drag_cursor_logical = None;
+        }
     }
 
     let mut total_scroll_lines = 0.0_f32;
