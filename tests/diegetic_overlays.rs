@@ -153,6 +153,25 @@ fn pure_overlay_classification_and_paused_poses_are_non_color_and_legible() {
     let (s_mid, _) = fire_glyph_scales(FireIntensityTier::Active, 0.0, true);
     let (s_high, _) = fire_glyph_scales(FireIntensityTier::Inferno, 0.0, true);
     assert!(s_low.x < s_mid.x && s_mid.x < s_high.x);
+
+    // Non-finite anim_phase produces finite, strictly positive outputs when unpaused.
+    for bad_phase in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let (pos, rot, scale) = venting_chevron_pose(Vec2::ZERO, Vec2::X, 0, bad_phase, 1.0, false);
+        assert!(pos.is_finite() && rot.is_finite() && scale.is_finite());
+        assert!(scale.x > 0.0 && scale.y > 0.0);
+
+        let (outer, inner) = fire_glyph_scales(FireIntensityTier::Inferno, bad_phase, false);
+        assert!(outer.is_finite() && inner.is_finite());
+        assert!(outer.x > 0.0 && outer.y > 0.0 && inner.x > 0.0 && inner.y > 0.0);
+    }
+
+    // TileKind::supports_conduit matches Floor, Corridor, BulkheadDoor, Hardpoint only.
+    assert!(TileKind::Floor.supports_conduit());
+    assert!(TileKind::Corridor.supports_conduit());
+    assert!(TileKind::BulkheadDoor.supports_conduit());
+    assert!(TileKind::Hardpoint.supports_conduit());
+    assert!(!TileKind::HullWall.supports_conduit());
+    assert!(!TileKind::Airlock.supports_conduit());
 }
 
 #[test]
@@ -595,5 +614,38 @@ fn sim_plugin_and_ui_plugin_end_to_end_reflect_atmosphere_and_power_changes() {
         slot.conduit_severed_parts
             .iter()
             .all(|&e| vis_of(&app, e) == Visibility::Inherited)
+    );
+}
+
+#[test]
+fn inferno_flame_glyph_never_overlaps_top_fire_intensity_pip() {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, UiPlugin));
+
+    let mut inferno_floor = sample_tile(TileKind::Floor);
+    inferno_floor.fire_intensity = 95.0;
+    spawn_test_ship(&mut app, vec![inferno_floor], 1, 1);
+    app.update();
+
+    let slot = tile_slot(&mut app, 0);
+    let fire_tf = app.world().get::<Transform>(slot.fire_badge).unwrap();
+    let top_pip_tf = app
+        .world()
+        .get::<Transform>(slot.fire_intensity_pips[2])
+        .unwrap();
+
+    // Even at peak unpaused pulse (flicker = 1.10), the Inferno flame bottom tip stays strictly above top pip.
+    let (peak_outer, _) = fire_glyph_scales(FireIntensityTier::Inferno, 0.25, false);
+    let flame_lowest_y = fire_tf.translation.y - peak_outer.y * 0.5;
+    let top_pip_highest_y = top_pip_tf.translation.y + top_pip_tf.scale.y * 0.5;
+    assert!(
+        top_pip_highest_y < flame_lowest_y,
+        "expected top pip top ({top_pip_highest_y}) < Inferno flame bottom ({flame_lowest_y})"
+    );
+    assert!(
+        top_pip_tf.translation.z > fire_tf.translation.z,
+        "expected fire pips Z ({}) > fire badge Z ({})",
+        top_pip_tf.translation.z,
+        fire_tf.translation.z
     );
 }

@@ -61,8 +61,8 @@ pub use ship_view::{
     sync_ship_visuals_system, sync_submodule_visuals_system, tile_visual_spec,
 };
 pub use tile_picker::{
-    HudInputBlocker, SelectedTileState, TileHoverReticle, TileSelectionReticle, TileTarget,
-    logical_cursor_to_world_2d, pick_tile_at_world_pos, sync_tile_reticles_system,
+    HudInputBlocker, HudPointerBlockers, SelectedTileState, TileHoverReticle, TileSelectionReticle,
+    TileTarget, logical_cursor_to_world_2d, pick_tile_at_world_pos, sync_tile_reticles_system,
     tile_pointer_picking_system, world_to_ship_grid_pos,
 };
 

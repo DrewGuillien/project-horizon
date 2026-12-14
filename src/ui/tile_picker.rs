@@ -8,6 +8,7 @@ use crate::systems::{ToggleDoor, tile_has_door};
 use crate::ui::camera::{CameraRig, MainCamera};
 use crate::ui::crew_ui::SelectedCrewState;
 use crate::ui::ship_view::{ShipRenderAssets, TILE_SIZE, grid_to_local_center};
+use bevy::ecs::system::SystemParam;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::ui::Pressed;
@@ -34,6 +35,24 @@ pub struct SelectedTileState {
 /// Marker component placed on HUD panels/buttons that should block world-space tile picking.
 #[derive(Component, Default, Debug, Clone, Copy)]
 pub struct HudInputBlocker;
+
+/// Shared `SystemParam` checking whether pointer input is blocked by a visible `HudInputBlocker`
+/// or an actively pressed HUD `Button`.
+#[derive(SystemParam)]
+pub struct HudPointerBlockers<'w, 's> {
+    hud_blockers: Query<'w, 's, (&'static Hovered, Option<&'static Node>), With<HudInputBlocker>>,
+    pressed_buttons: Query<'w, 's, (), (With<Button>, With<Pressed>)>,
+}
+
+impl HudPointerBlockers<'_, '_> {
+    /// Returns `true` when the pointer is hovering a visible `HudInputBlocker` or pressing a HUD button.
+    pub fn is_blocked(&self) -> bool {
+        self.hud_blockers.iter().any(|(h, node)| {
+            let visible = node.is_none_or(|n| n.display != Display::None);
+            visible && h.get()
+        }) || !self.pressed_buttons.is_empty()
+    }
+}
 
 /// Marker component for the world-space hover reticle root.
 #[derive(Component, Debug, Clone, Copy)]
@@ -135,8 +154,7 @@ pub fn tile_pointer_picking_system(
     cameras: Query<(&Camera, &Transform, &GlobalTransform), With<MainCamera>>,
     rig: Res<CameraRig>,
     ships: Query<(Entity, &ShipInteriorGrid, Option<&Transform>)>,
-    hud_blockers: Query<(&Hovered, Option<&Node>), With<HudInputBlocker>>,
-    pressed_buttons: Query<(), (With<Button>, With<Pressed>)>,
+    hud_blockers: HudPointerBlockers,
     selected_crew: Option<Res<SelectedCrewState>>,
     mut selected_state: ResMut<SelectedTileState>,
     mut door_writer: MessageWriter<ToggleDoor>,
@@ -153,11 +171,7 @@ pub fn tile_pointer_picking_system(
         }
     }
 
-    let pointer_blocked_by_hud = hud_blockers.iter().any(|(h, node)| {
-        let visible = node.is_none_or(|n| n.display != Display::None);
-        visible && h.get()
-    }) || !pressed_buttons.is_empty();
-    if pointer_blocked_by_hud {
+    if hud_blockers.is_blocked() {
         selected_state.hovered = None;
         return;
     }

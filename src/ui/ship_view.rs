@@ -274,10 +274,7 @@ pub fn tile_visual_spec(tile: &ShipTile, hardpoint: Option<&HardpointMount>) -> 
         }
     };
 
-    let has_conduit_slot = matches!(
-        tile.kind,
-        TileKind::Floor | TileKind::Corridor | TileKind::BulkheadDoor | TileKind::Hardpoint
-    );
+    let has_conduit_slot = tile.kind.supports_conduit();
     let conduit_state = if !has_conduit_slot {
         ConduitState::None
     } else if !tile.conduit_intact {
@@ -1499,7 +1496,8 @@ fn spawn_tile_visuals(
     let active_pips = spec.fire_tier.pip_count();
     let mut fire_intensity_pips = Vec::with_capacity(3);
     for pip_idx in 0..3 {
-        let pip_y = center.y - 2.5 + (pip_idx as f32) * 3.5;
+        // Keep the top pip cleanly below the Inferno flame glyph's lowest pulsing tip (+2.94).
+        let pip_y = center.y - 6.0 + (pip_idx as f32) * 3.5;
         let pip_mat = if pip_idx == 2 {
             assets.fire_core_mat.clone()
         } else {
@@ -1510,7 +1508,7 @@ fn spawn_tile_visuals(
                 .spawn((
                     Mesh2d(assets.unit_square.clone()),
                     MeshMaterial2d(pip_mat),
-                    Transform::from_xyz(center.x + 15.5, pip_y, Z_OVERLAY_GAUGE + 0.02)
+                    Transform::from_xyz(center.x + 15.5, pip_y, Z_HAZARD_OVERLAY + 0.04)
                         .with_scale(Vec3::new(7.5, 2.2, 1.0)),
                     visibility_from_bool(pip_idx < active_pips),
                 ))

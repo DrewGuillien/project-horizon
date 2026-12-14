@@ -763,3 +763,167 @@ fn sim_and_ui_end_to_end_crew_selection_paused_orders_paths_and_execution() {
         assert_eq!(*vis, Visibility::Hidden);
     }
 }
+
+#[test]
+fn order_mode_and_right_click_enforce_living_crew_and_same_ship_guards() {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, UiPlugin));
+
+    let mut window = Window {
+        resolution: (1280, 720).into(),
+        ..default()
+    };
+    window.set_cursor_position(Some(Vec2::new(640.0, 360.0)));
+    app.world_mut().spawn((window, bevy::window::PrimaryWindow));
+
+    let ship_a_pid = PersistentId(1);
+    let ship_b_pid = PersistentId(2);
+    let grid = ShipInteriorGrid {
+        width: 3,
+        height: 3,
+        tiles: vec![make_tile(TileKind::Floor, false); 9],
+    };
+
+    let spawn_test_hull = |app: &mut App, pid: PersistentId, pos: Vec3| {
+        app.world_mut().spawn((
+            pid,
+            ShipHull {
+                hull_id: format!("hull_{}", pid.0),
+                display_name: format!("Ship {}", pid.0),
+                manufacturer_id: "aegis_vanguard".into(),
+                hull_class: HullClass::LightCourier,
+                base_hull_hp: 400.0,
+                current_hull_hp: 400.0,
+                mass_tons: 150.0,
+                hardpoints: Vec::new(),
+            },
+            grid.clone(),
+            Transform::from_translation(pos),
+        ));
+    };
+
+    spawn_test_hull(&mut app, ship_a_pid, Vec3::ZERO);
+    let ship_b_offset = Vec2::new(600.0, 0.0);
+    spawn_test_hull(&mut app, ship_b_pid, ship_b_offset.extend(0.0));
+
+    let living_crew_a = app
+        .world_mut()
+        .spawn((
+            PersistentId(10),
+            make_crew_member(
+                "Living Crew",
+                Department::Helm,
+                CrewRank::SeniorOfficer,
+                90.0,
+            ),
+            CrewLocation {
+                ship_id: ship_a_pid,
+                tile: GridPos(0, 1),
+                move_progress: 0.0,
+                path: Vec::new(),
+                work_progress: 0.0,
+            },
+            CrewExertion::Idle,
+        ))
+        .id();
+
+    let downed_crew_a = app
+        .world_mut()
+        .spawn((
+            PersistentId(11),
+            make_crew_member(
+                "Downed Crew",
+                Department::Engineering,
+                CrewRank::Junior,
+                0.0,
+            ),
+            CrewLocation {
+                ship_id: ship_a_pid,
+                tile: GridPos(1, 1),
+                move_progress: 0.0,
+                path: Vec::new(),
+                work_progress: 0.0,
+            },
+            CrewExertion::Idle,
+        ))
+        .id();
+
+    let nan_health_crew_a = app
+        .world_mut()
+        .spawn((
+            PersistentId(12),
+            make_crew_member(
+                "Corrupt HP Crew",
+                Department::Medbay,
+                CrewRank::Junior,
+                f32::NAN,
+            ),
+            CrewLocation {
+                ship_id: ship_a_pid,
+                tile: GridPos(2, 1),
+                move_progress: 0.0,
+                path: Vec::new(),
+                work_progress: 0.0,
+            },
+            CrewExertion::Idle,
+        ))
+        .id();
+
+    app.update();
+
+    let ship_a_dest = grid_to_local_center(0, 0, 3, 3, TILE_SIZE);
+    let ship_b_dest = ship_b_offset + grid_to_local_center(1, 1, 3, 3, TILE_SIZE);
+
+    // 1. Downed crew (0.0 HP and NaN HP): neither [M] Order Mode left-click nor right-click emits orders.
+    for (crew_entity, tile_x) in [(downed_crew_a, 1_u16), (nan_health_crew_a, 2_u16)] {
+        let crew_world = grid_to_local_center(tile_x, 1, 3, 3, TILE_SIZE);
+        move_camera_and_cursor_to_world(&mut app, crew_world);
+        click_mouse_button(&mut app, MouseButton::Left);
+        assert_eq!(
+            app.world().resource::<SelectedCrewState>().selected,
+            Some(crew_entity)
+        );
+
+        tap_key(&mut app, KeyCode::KeyM);
+        assert!(app.world().resource::<SelectedCrewState>().order_mode);
+        move_camera_and_cursor_to_world(&mut app, ship_a_dest);
+        click_mouse_button(&mut app, MouseButton::Left);
+        assert!(!app.world().resource::<SelectedCrewState>().order_mode);
+        assert!(read_all_messages::<AssignCrewOrder>(app.world()).is_empty());
+
+        click_mouse_button(&mut app, MouseButton::Right);
+        assert!(read_all_messages::<AssignCrewOrder>(app.world()).is_empty());
+    }
+
+    // 2. Living crew aboard Ship A cannot be ordered onto Ship B via [M] Order Mode or right-click.
+    let living_world = grid_to_local_center(0, 1, 3, 3, TILE_SIZE);
+    move_camera_and_cursor_to_world(&mut app, living_world);
+    click_mouse_button(&mut app, MouseButton::Left);
+    assert_eq!(
+        app.world().resource::<SelectedCrewState>().selected,
+        Some(living_crew_a)
+    );
+
+    tap_key(&mut app, KeyCode::KeyM);
+    assert!(app.world().resource::<SelectedCrewState>().order_mode);
+    move_camera_and_cursor_to_world(&mut app, ship_b_dest);
+    click_mouse_button(&mut app, MouseButton::Left);
+    assert!(!app.world().resource::<SelectedCrewState>().order_mode);
+    assert!(read_all_messages::<AssignCrewOrder>(app.world()).is_empty());
+
+    click_mouse_button(&mut app, MouseButton::Right);
+    assert!(read_all_messages::<AssignCrewOrder>(app.world()).is_empty());
+
+    // 3. Living crew aboard Ship A CAN be ordered onto Ship A via [M] Order Mode.
+    tap_key(&mut app, KeyCode::KeyM);
+    move_camera_and_cursor_to_world(&mut app, ship_a_dest);
+    click_mouse_button(&mut app, MouseButton::Left);
+    let msgs = read_all_messages::<AssignCrewOrder>(app.world());
+    assert_eq!(
+        msgs,
+        vec![AssignCrewOrder {
+            crew_entity: living_crew_a,
+            order: CrewOrder::MoveToTile { x: 0, y: 0 },
+        }]
+    );
+}

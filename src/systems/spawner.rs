@@ -185,10 +185,7 @@ fn default_tile_for_kind(kind: TileKind) -> ShipTile {
         kind,
         TileKind::Floor | TileKind::Corridor | TileKind::BulkheadDoor | TileKind::Airlock
     );
-    let has_conduit = matches!(
-        kind,
-        TileKind::Floor | TileKind::Corridor | TileKind::BulkheadDoor | TileKind::Hardpoint
-    );
+    let has_conduit = kind.supports_conduit();
     let door_open = matches!(kind, TileKind::BulkheadDoor);
 
     ShipTile {

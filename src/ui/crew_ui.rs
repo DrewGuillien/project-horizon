@@ -15,7 +15,10 @@ use crate::ui::hud::hud_palette;
 use crate::ui::ship_view::{
     RenderedShipRegistry, ShipRenderAssets, TILE_SIZE, grid_to_local_center,
 };
-use crate::ui::tile_picker::{HudInputBlocker, logical_cursor_to_world_2d, pick_tile_at_world_pos};
+use crate::ui::tile_picker::{
+    HudInputBlocker, HudPointerBlockers, TileTarget, logical_cursor_to_world_2d,
+    pick_tile_at_world_pos,
+};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::text::{FontSize, FontWeight};
@@ -496,6 +499,36 @@ pub struct CrewCancelOrderButton;
 #[derive(Component, Debug, Clone, Copy)]
 pub struct CrewDeselectButton;
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn try_emit_tile_order(
+    crew_entity: Entity,
+    target: Option<TileTarget>,
+    ships: &Query<(Entity, &PersistentId, &ShipInteriorGrid, Option<&Transform>)>,
+    crew: &Query<(Entity, &CrewMember, &CrewLocation)>,
+    order_writer: &mut MessageWriter<AssignCrewOrder>,
+) -> bool {
+    let Some(target) = target else {
+        return false;
+    };
+    let Ok((_, ship_pid, grid, _)) = ships.get(target.ship_entity) else {
+        return false;
+    };
+    let Ok((_, member, loc)) = crew.get(crew_entity) else {
+        return false;
+    };
+    if !member.health.is_finite() || member.health <= 0.0 || loc.ship_id != *ship_pid {
+        return false;
+    }
+    let Some(tile) = grid.get(target.pos.x(), target.pos.y()) else {
+        return false;
+    };
+    let Some(order) = order_for_tile(target.pos, tile) else {
+        return false;
+    };
+    order_writer.write(AssignCrewOrder { crew_entity, order });
+    true
+}
+
 /// Handles crew selection (left-click), Order Mode (`M` / `Escape`), and micro-order emission
 /// (right-click without drag or Order Mode left-click) without mutating `CrewMember` directly.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -507,8 +540,7 @@ pub fn crew_pointer_picking_system(
     rig: Res<CameraRig>,
     ships: Query<(Entity, &PersistentId, &ShipInteriorGrid, Option<&Transform>)>,
     crew: Query<(Entity, &CrewMember, &CrewLocation)>,
-    hud_blockers: Query<(&Hovered, Option<&Node>), With<HudInputBlocker>>,
-    pressed_buttons: Query<(), (With<Button>, With<Pressed>)>,
+    hud_blockers: HudPointerBlockers,
     mut selected_crew: ResMut<SelectedCrewState>,
     mut order_writer: MessageWriter<AssignCrewOrder>,
 ) {
@@ -534,11 +566,7 @@ pub fn crew_pointer_picking_system(
         selected_crew.order_mode = !selected_crew.order_mode;
     }
 
-    let pointer_blocked_by_hud = hud_blockers.iter().any(|(h, node)| {
-        let visible = node.is_none_or(|n| n.display != Display::None);
-        visible && h.get()
-    }) || !pressed_buttons.is_empty();
-    if pointer_blocked_by_hud {
+    if hud_blockers.is_blocked() {
         selected_crew.hovered = None;
         return;
     }
@@ -593,13 +621,7 @@ pub fn crew_pointer_picking_system(
         if selected_crew.order_mode
             && let Some(crew_entity) = selected_crew.selected
         {
-            if let Some(target) = hovered_tile
-                && let Ok((_, _, grid, _)) = ships.get(target.ship_entity)
-                && let Some(tile) = grid.get(target.pos.x(), target.pos.y())
-                && let Some(order) = order_for_tile(target.pos, tile)
-            {
-                order_writer.write(AssignCrewOrder { crew_entity, order });
-            }
+            try_emit_tile_order(crew_entity, hovered_tile, &ships, &crew, &mut order_writer);
             selected_crew.order_mode = false;
             selected_crew.consumed_left_click = true;
             return;
@@ -616,16 +638,8 @@ pub fn crew_pointer_picking_system(
 
     if rig.right_click_released
         && let Some(crew_entity) = selected_crew.selected
-        && let Some(target) = hovered_tile
-        && let Ok((_, ship_pid, grid, _)) = ships.get(target.ship_entity)
-        && let Ok((_, member, loc)) = crew.get(crew_entity)
-        && member.health.is_finite()
-        && member.health > 0.0
-        && loc.ship_id == *ship_pid
-        && let Some(tile) = grid.get(target.pos.x(), target.pos.y())
-        && let Some(order) = order_for_tile(target.pos, tile)
+        && try_emit_tile_order(crew_entity, hovered_tile, &ships, &crew, &mut order_writer)
     {
-        order_writer.write(AssignCrewOrder { crew_entity, order });
         selected_crew.order_mode = false;
     }
 }
@@ -784,7 +798,6 @@ pub fn sync_crew_visuals_system(
                 &root,
                 &mut part_transforms,
                 &mut visibility_query,
-                &mut material_query,
             );
             root.last_rendered_tile = loc.tile;
             root.last_rendered_path = loc.path.clone();
@@ -1101,7 +1114,6 @@ fn sync_crew_order_visuals(
         (Without<CrewVisualRoot>, Without<ShipInteriorGrid>),
     >,
     visibility_query: &mut Query<&mut Visibility>,
-    material_query: &mut Query<&mut MeshMaterial2d<ColorMaterial>>,
 ) {
     // Clear existing path segment children before rebuilding for the updated path.
     commands.entity(root.path_container).despawn_children();
@@ -1142,7 +1154,6 @@ fn sync_crew_order_visuals(
         OrderGlyphKind::Repair => crew_assets.order_repair_mat.clone(),
         OrderGlyphKind::FightFire => crew_assets.order_fire_mat.clone(),
     };
-    let _ = material_query;
 
     // Build path chain from current tile through every waypoint, plus final target connector if adjacent.
     let mut points: Vec<Vec2> = Vec::with_capacity(loc.path.len() + 2);

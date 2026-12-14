@@ -160,6 +160,15 @@ impl TileKind {
             _ => None,
         }
     }
+
+    /// Returns `true` if this tile kind carries a physical power conduit slot.
+    #[inline]
+    pub const fn supports_conduit(self) -> bool {
+        matches!(
+            self,
+            Self::Floor | Self::Corridor | Self::BulkheadDoor | Self::Hardpoint
+        )
+    }
 }
 
 /// Per-tile physical, atmospheric, power, and persistent scar state.
