@@ -50,7 +50,7 @@ fn make_sample_tile(kind: TileKind, door_open: bool) -> ShipTile {
     ShipTile {
         kind,
         door_open,
-        oxygen_pct: 100.0,
+        gases: std::collections::HashMap::from([("oxygen".to_string(), 100.0)]),
         fire_intensity: 0.0,
         power_connected: true,
         conduit_intact: !matches!(kind, TileKind::HullWall | TileKind::Airlock),

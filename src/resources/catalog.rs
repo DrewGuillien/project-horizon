@@ -51,6 +51,14 @@ pub enum DataLoadError {
         submodule_id: String,
         reason: String,
     },
+    /// Gas definition has an invalid identifier or parameters.
+    InvalidGasDefinition { gas_id: String, reason: String },
+    /// Submodule or other item referenced an unknown gas ID.
+    UnknownGas {
+        item_kind: &'static str,
+        item_id: String,
+        gas_id: String,
+    },
 }
 
 impl fmt::Display for DataLoadError {
@@ -106,6 +114,17 @@ impl fmt::Display for DataLoadError {
                 submodule_id,
                 reason,
             } => write!(f, "invalid submodule definition `{submodule_id}`: {reason}"),
+            Self::InvalidGasDefinition { gas_id, reason } => {
+                write!(f, "invalid gas definition `{gas_id}`: {reason}")
+            }
+            Self::UnknownGas {
+                item_kind,
+                item_id,
+                gas_id,
+            } => write!(
+                f,
+                "{item_kind} `{item_id}` references unknown gas `{gas_id}`"
+            ),
         }
     }
 }
@@ -190,6 +209,15 @@ impl Default for NonMatchingPenalty {
     }
 }
 
+/// Atmospheric gas specification loaded from `gases.ron`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct GasDef {
+    pub id: String,
+    pub display_name: String,
+    pub supports_combustion: bool,
+    pub diffusion_rate_mult: f32,
+}
+
 /// Submodule specification loaded from `submodules.ron`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct SubmoduleDef {
@@ -205,7 +233,9 @@ pub struct SubmoduleDef {
     #[serde(default)]
     pub heat_generation: f32,
     #[serde(default)]
-    pub oxygen_generation_per_sec: f32,
+    pub gas_generation: HashMap<String, f32>,
+    #[serde(default)]
+    pub gas_scrubbing: HashMap<String, f32>,
     #[serde(default)]
     pub brand_synergy: Option<BrandSynergy>,
     #[serde(default)]
@@ -214,12 +244,13 @@ pub struct SubmoduleDef {
     pub sprite_path: Option<String>,
 }
 
-/// Validated in-memory catalog of manufacturers, hulls, and submodules.
+/// Validated in-memory catalog of manufacturers, hulls, submodules, and gases.
 #[derive(Resource, Debug, Clone, Default)]
 pub struct DataRegistry {
     pub manufacturers: HashMap<String, ManufacturerDef>,
     pub hulls: HashMap<String, HullDef>,
     pub submodules: HashMap<String, SubmoduleDef>,
+    pub gases: HashMap<String, GasDef>,
 }
 
 impl DataRegistry {
@@ -239,21 +270,23 @@ impl DataRegistry {
         Self::load_from_dir_unvalidated_root(Path::new(dir))
     }
 
-    /// Loads and validates `manufacturers.ron`, `hulls.ron`, and `submodules.ron` from `dir`,
-    /// verifying exact on-disk filename casing for each catalog file.
+    /// Loads and validates `manufacturers.ron`, `hulls.ron`, `submodules.ron`, and `gases.ron`
+    /// from `dir`, verifying exact on-disk filename casing for each catalog file.
     pub fn load_from_dir_unvalidated_root(dir: &Path) -> Result<Self, DataLoadError> {
         let mfg_ron = read_exact_filename(dir, "manufacturers.ron")?;
         let hulls_ron = read_exact_filename(dir, "hulls.ron")?;
         let subs_ron = read_exact_filename(dir, "submodules.ron")?;
-        Self::from_ron_strs(&mfg_ron, &hulls_ron, &subs_ron)
+        let gases_ron = read_exact_filename(dir, "gases.ron")?;
+        Self::from_ron_strs(&mfg_ron, &hulls_ron, &subs_ron, &gases_ron)
     }
 
     /// Parses and validates all catalog tables from RON strings, enforcing ADR-003
-    /// manufacturer specialization and Cross-Platform Invariant 1 asset paths.
+    /// manufacturer specialization, ADR-004 gas references, and Cross-Platform Invariant 1 asset paths.
     pub fn from_ron_strs(
         manufacturers_ron: &str,
         hulls_ron: &str,
         submodules_ron: &str,
+        gases_ron: &str,
     ) -> Result<Self, DataLoadError> {
         let mfg_list: Vec<ManufacturerDef> =
             ron::from_str(manufacturers_ron).map_err(|err| DataLoadError::ParseError {
@@ -270,15 +303,22 @@ impl DataRegistry {
                 file: "submodules.ron".to_string(),
                 message: err.to_string(),
             })?;
+        let gas_list: Vec<GasDef> =
+            ron::from_str(gases_ron).map_err(|err| DataLoadError::ParseError {
+                file: "gases.ron".to_string(),
+                message: err.to_string(),
+            })?;
 
         let manufacturers = build_manufacturer_map(mfg_list)?;
-        let submodules = build_and_validate_submodules(submodule_list, &manufacturers)?;
+        let gases = build_gas_map(gas_list)?;
+        let submodules = build_and_validate_submodules(submodule_list, &manufacturers, &gases)?;
         let hulls = build_and_validate_hulls(hull_list, &manufacturers, &submodules)?;
 
         Ok(Self {
             manufacturers,
             hulls,
             submodules,
+            gases,
         })
     }
 
@@ -295,6 +335,11 @@ impl DataRegistry {
     /// Looks up a submodule definition by ID.
     pub fn submodule(&self, id: &str) -> Option<&SubmoduleDef> {
         self.submodules.get(id)
+    }
+
+    /// Looks up a gas definition by ID.
+    pub fn gas(&self, id: &str) -> Option<&GasDef> {
+        self.gases.get(id)
     }
 }
 
@@ -320,9 +365,60 @@ fn build_manufacturer_map(
     Ok(map)
 }
 
+fn build_gas_map(list: Vec<GasDef>) -> Result<HashMap<String, GasDef>, DataLoadError> {
+    let mut map = HashMap::with_capacity(list.len());
+    for gas in list {
+        if gas.id.is_empty() {
+            return Err(DataLoadError::InvalidGasDefinition {
+                gas_id: String::new(),
+                reason: "gas id must not be empty".to_string(),
+            });
+        }
+        if map.contains_key(&gas.id) {
+            return Err(DataLoadError::DuplicateId {
+                kind: "gas",
+                id: gas.id,
+            });
+        }
+        if !gas.diffusion_rate_mult.is_finite() || gas.diffusion_rate_mult < 0.0 {
+            return Err(DataLoadError::InvalidGasDefinition {
+                gas_id: gas.id,
+                reason: "diffusion_rate_mult must be finite and >= 0.0".to_string(),
+            });
+        }
+        map.insert(gas.id.clone(), gas);
+    }
+    Ok(map)
+}
+
+fn validate_gas_rate_map(
+    submodule_id: &str,
+    field_name: &str,
+    rates: &HashMap<String, f32>,
+    gases: &HashMap<String, GasDef>,
+) -> Result<(), DataLoadError> {
+    for (gas_id, &rate) in rates {
+        if !gases.contains_key(gas_id) {
+            return Err(DataLoadError::UnknownGas {
+                item_kind: "submodule",
+                item_id: submodule_id.to_string(),
+                gas_id: gas_id.clone(),
+            });
+        }
+        if !rate.is_finite() || rate < 0.0 {
+            return Err(DataLoadError::InvalidSubmoduleDefinition {
+                submodule_id: submodule_id.to_string(),
+                reason: format!("{field_name} rate for gas `{gas_id}` must be finite and >= 0.0"),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn build_and_validate_submodules(
     list: Vec<SubmoduleDef>,
     manufacturers: &HashMap<String, ManufacturerDef>,
+    gases: &HashMap<String, GasDef>,
 ) -> Result<HashMap<String, SubmoduleDef>, DataLoadError> {
     let mut map = HashMap::with_capacity(list.len());
     for sub in list {
@@ -352,6 +448,8 @@ fn build_and_validate_submodules(
                 reason: "footprint dimensions must be >= 1".to_string(),
             });
         }
+        validate_gas_rate_map(&sub.id, "gas_generation", &sub.gas_generation, gases)?;
+        validate_gas_rate_map(&sub.id, "gas_scrubbing", &sub.gas_scrubbing, gases)?;
         if let Some(path) = &sub.sprite_path {
             validate_asset_path(path)?;
         }

@@ -130,7 +130,10 @@ pub struct Submodule {
     pub footprint: GridSize,
     pub power_output_mw: f32,
     pub power_draw_mw: f32,
-    pub oxygen_generation_per_sec: f32,
+    #[serde(default)]
+    pub gas_generation: HashMap<String, f32>,
+    #[serde(default)]
+    pub gas_scrubbing: HashMap<String, f32>,
     pub active: bool,
     #[serde(default = "default_submodule_health")]
     pub health: f32,
@@ -177,13 +180,41 @@ pub struct ShipTile {
     pub kind: TileKind,
     #[serde(default)]
     pub door_open: bool,
-    pub oxygen_pct: f32,
+    #[serde(default)]
+    pub gases: HashMap<String, f32>,
     pub fire_intensity: f32,
     pub power_connected: bool,
     pub conduit_intact: bool,
     pub breach_severity: f32,
     pub deep_scar_level: u8,
     pub submodule_id: Option<PersistentId>,
+}
+
+impl ShipTile {
+    /// Returns the concentration `[0.0, 100.0]` of `gas_id` on this tile (`0.0` if absent or non-finite).
+    pub fn gas_pct(&self, gas_id: &str) -> f32 {
+        self.gases
+            .get(gas_id)
+            .copied()
+            .filter(|v| v.is_finite())
+            .map_or(0.0, |v| v.clamp(0.0, 100.0))
+    }
+
+    /// Sets the concentration `[0.0, 100.0]` of `gas_id` on this tile (removing `<= 0.0` entries).
+    pub fn set_gas_pct(&mut self, gas_id: &str, pct: f32) {
+        let clamped = if pct.is_finite() {
+            pct.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        if clamped <= 0.0 {
+            self.gases.remove(gas_id);
+        } else if let Some(entry) = self.gases.get_mut(gas_id) {
+            *entry = clamped;
+        } else {
+            self.gases.insert(gas_id.to_string(), clamped);
+        }
+    }
 }
 
 /// Functional ship department for command hierarchy and stances.

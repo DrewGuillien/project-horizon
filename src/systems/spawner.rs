@@ -139,7 +139,8 @@ pub fn spawn_ship(
                 footprint: sub_def.footprint,
                 power_output_mw: sub_def.power_output_mw,
                 power_draw_mw: sub_def.power_draw_mw,
-                oxygen_generation_per_sec: sub_def.oxygen_generation_per_sec,
+                gas_generation: sub_def.gas_generation.clone(),
+                gas_scrubbing: sub_def.gas_scrubbing.clone(),
                 active: true,
                 health: 100.0,
             },
@@ -187,11 +188,15 @@ fn default_tile_for_kind(kind: TileKind) -> ShipTile {
     );
     let has_conduit = kind.supports_conduit();
     let door_open = matches!(kind, TileKind::BulkheadDoor);
+    let mut gases = HashMap::new();
+    if is_pressurized {
+        gases.insert("oxygen".to_string(), 100.0);
+    }
 
     ShipTile {
         kind,
         door_open,
-        oxygen_pct: if is_pressurized { 100.0 } else { 0.0 },
+        gases,
         fire_intensity: 0.0,
         power_connected: false,
         conduit_intact: has_conduit,

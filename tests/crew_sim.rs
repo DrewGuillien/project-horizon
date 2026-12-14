@@ -9,10 +9,14 @@ use project_horizon::systems::{CrewSimConfig, SimPlugin, find_crew_path, step_cr
 use std::collections::{HashMap, HashSet};
 
 fn make_sim_tile(kind: TileKind, door_open: bool, oxygen_pct: f32) -> ShipTile {
+    let mut gases = HashMap::new();
+    if oxygen_pct > 0.0 {
+        gases.insert("oxygen".to_string(), oxygen_pct);
+    }
     ShipTile {
         kind,
         door_open,
-        oxygen_pct,
+        gases,
         fire_intensity: 0.0,
         power_connected: false,
         conduit_intact: matches!(
@@ -183,7 +187,9 @@ fn astar_routes_around_walls_closed_doors_and_hazards_unless_ordered_directly() 
 
     // Open Airlock (3, 3) -> path must route around HullWall & closed BulkheadDoor via (3, 3).
     grid.get_mut(3, 3).expect("airlock").door_open = true;
-    grid.get_mut(3, 3).expect("airlock").oxygen_pct = 100.0;
+    grid.get_mut(3, 3)
+        .expect("airlock")
+        .set_gas_pct("oxygen", 100.0);
 
     let path_via_airlock = find_crew_path(&grid, GridPos(1, 1), GridPos(5, 1), false, &config)
         .expect("path through open airlock");
@@ -193,7 +199,9 @@ fn astar_routes_around_walls_closed_doors_and_hazards_unless_ordered_directly() 
 
     // Open BulkheadDoor (3, 1) too -> shorter upper route is now chosen, and fire on (2, 1) forces detour via (3, 3).
     grid.get_mut(3, 1).expect("door").door_open = true;
-    grid.get_mut(3, 1).expect("door").oxygen_pct = 100.0;
+    grid.get_mut(3, 1)
+        .expect("door")
+        .set_gas_pct("oxygen", 100.0);
     let short_path = find_crew_path(&grid, GridPos(1, 1), GridPos(5, 1), false, &config)
         .expect("short upper path");
     assert_eq!(
@@ -213,7 +221,9 @@ fn astar_routes_around_walls_closed_doors_and_hazards_unless_ordered_directly() 
 
     // Now block the lower airlock again and put vacuum at (4, 1) -> only route goes through fire (2, 1) and vacuum (4, 1).
     grid.get_mut(3, 3).expect("airlock").door_open = false;
-    grid.get_mut(4, 1).expect("vacuum tile").oxygen_pct = 0.0;
+    grid.get_mut(4, 1)
+        .expect("vacuum tile")
+        .set_gas_pct("oxygen", 0.0);
     assert_eq!(
         find_crew_path(&grid, GridPos(1, 1), GridPos(5, 1), false, &config),
         None,
@@ -321,7 +331,7 @@ fn crew_o2_drain_scales_with_exertion_and_sim_clock_deterministically() {
             work_progress: 0.0,
         };
         step_crew_o2_and_health(&mut grid, &mut member, &loc, exertion, 2.0, &config);
-        remaining_o2.push(grid.get(1, 1).expect("tile").oxygen_pct);
+        remaining_o2.push(grid.get(1, 1).expect("tile").gas_pct("oxygen"));
     }
     assert!(remaining_o2[0] < 100.0, "idle crew must consume O2");
     assert!(
@@ -364,8 +374,8 @@ fn crew_o2_drain_scales_with_exertion_and_sim_clock_deterministically() {
     step_ticks(&mut app_16x, 8); // 2.0s
 
     let g0 = app_0x.world().get::<ShipInteriorGrid>(ship_0x).expect("0x");
-    assert_eq!(g0.get(1, 1).expect("tile").oxygen_pct, 100.0);
-    assert_eq!(g0.get(2, 1).expect("tile").oxygen_pct, 100.0);
+    assert_eq!(g0.get(1, 1).expect("tile").gas_pct("oxygen"), 100.0);
+    assert_eq!(g0.get(2, 1).expect("tile").gas_pct("oxygen"), 100.0);
 
     let g1 = app_1x.world().get::<ShipInteriorGrid>(ship_1x).expect("1x");
     let g4 = app_4x.world().get::<ShipInteriorGrid>(ship_4x).expect("4x");
@@ -374,7 +384,7 @@ fn crew_o2_drain_scales_with_exertion_and_sim_clock_deterministically() {
         .get::<ShipInteriorGrid>(ship_16x)
         .expect("16x");
 
-    let total_1x: f32 = g1.tiles.iter().map(|t| t.oxygen_pct).sum();
+    let total_1x: f32 = g1.tiles.iter().map(|t| t.gas_pct("oxygen")).sum();
     assert!(
         total_1x < 200.0,
         "crew must consume room O2 over 2.0s, got total {total_1x}"
@@ -387,11 +397,13 @@ fn crew_o2_drain_scales_with_exertion_and_sim_clock_deterministically() {
         .enumerate()
     {
         assert_eq!(
-            t1.oxygen_pct, t4.oxygen_pct,
+            t1.gas_pct("oxygen"),
+            t4.gas_pct("oxygen"),
             "1x vs 4x crew O2 mismatch at tile {idx}"
         );
         assert_eq!(
-            t1.oxygen_pct, t16.oxygen_pct,
+            t1.gas_pct("oxygen"),
+            t16.gas_pct("oxygen"),
             "1x vs 16x crew O2 mismatch at tile {idx}"
         );
     }
@@ -404,7 +416,10 @@ fn prolonged_low_o2_and_fire_reduce_crew_health_and_incapacitated_crew_stop_drai
     // Ship A: vacuum room (0% O2)
     let vac_pid = PersistentId(7101);
     let mut vac_grid = build_test_grid(3, 3, &["###", "#.#", "###"]);
-    vac_grid.get_mut(1, 1).expect("tile").oxygen_pct = 0.0;
+    vac_grid
+        .get_mut(1, 1)
+        .expect("tile")
+        .set_gas_pct("oxygen", 0.0);
     app.world_mut().spawn((vac_pid, vac_grid));
     let vac_crew = spawn_test_crew(
         &mut app,
@@ -519,7 +534,7 @@ fn prolonged_low_o2_and_fire_reduce_crew_health_and_incapacitated_crew_stop_drai
             .expect("grid")
             .get(1, 1)
             .expect("tile")
-            .oxygen_pct,
+            .gas_pct("oxygen"),
         100.0
     );
 }
@@ -536,9 +551,13 @@ fn move_to_tile_executes_astar_reroutes_on_door_toggle_and_drains_moving_o2() {
         &["#######", "#..+..#", "#.###.#", "#..A..#", "#######"],
     );
     grid.get_mut(3, 1).expect("door").door_open = true;
-    grid.get_mut(3, 1).expect("door").oxygen_pct = 100.0;
+    grid.get_mut(3, 1)
+        .expect("door")
+        .set_gas_pct("oxygen", 100.0);
     grid.get_mut(3, 3).expect("airlock").door_open = true;
-    grid.get_mut(3, 3).expect("airlock").oxygen_pct = 100.0;
+    grid.get_mut(3, 3)
+        .expect("airlock")
+        .set_gas_pct("oxygen", 100.0);
     let ship = app.world_mut().spawn((ship_pid, grid)).id();
     let crew = spawn_test_crew(
         &mut app,
@@ -606,7 +625,7 @@ fn move_to_tile_executes_astar_reroutes_on_door_toggle_and_drains_moving_o2() {
         .expect("idle")
         .tiles
         .iter()
-        .map(|t| t.oxygen_pct)
+        .map(|t| t.gas_pct("oxygen"))
         .sum();
     let move_o2: f32 = app
         .world()
@@ -614,7 +633,7 @@ fn move_to_tile_executes_astar_reroutes_on_door_toggle_and_drains_moving_o2() {
         .expect("move")
         .tiles
         .iter()
-        .map(|t| t.oxygen_pct)
+        .map(|t| t.gas_pct("oxygen"))
         .sum();
     assert!(
         move_o2 < idle_o2 - 1.0,
@@ -631,7 +650,9 @@ fn repair_tile_patches_floor_and_wall_breaches_and_restores_severed_conduit_powe
     let mut grid = build_test_grid(5, 3, &["#####", "#.=+#", "#####"]);
     grid.get_mut(2, 1).expect("corridor").conduit_intact = false;
     grid.get_mut(3, 1).expect("door").door_open = true;
-    grid.get_mut(3, 1).expect("door").oxygen_pct = 100.0;
+    grid.get_mut(3, 1)
+        .expect("door")
+        .set_gas_pct("oxygen", 100.0);
     grid.get_mut(3, 1).expect("door").breach_severity = 1.0;
     grid.get_mut(3, 0).expect("wall").breach_severity = 0.8;
 
@@ -651,7 +672,8 @@ fn repair_tile_patches_floor_and_wall_breaches_and_restores_severed_conduit_powe
             },
             power_output_mw: 18.0,
             power_draw_mw: 0.0,
-            oxygen_generation_per_sec: 0.0,
+            gas_generation: HashMap::new(),
+            gas_scrubbing: HashMap::new(),
             active: true,
             health: 100.0,
         },

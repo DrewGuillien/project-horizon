@@ -66,11 +66,7 @@ pub fn format_tile_telemetry(pos: GridPos, tile: &ShipTile) -> String {
         "N/A"
     };
 
-    let o2 = if tile.oxygen_pct.is_finite() {
-        tile.oxygen_pct.clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
+    let o2 = tile.gas_pct("oxygen");
     let o2_badge = if matches!(tile.kind, TileKind::HullWall | TileKind::Hardpoint) {
         "[SEAL]"
     } else if o2 <= 1.0 {

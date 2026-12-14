@@ -27,14 +27,14 @@ fn read_all_messages<M: Message + Clone>(world: &World) -> Vec<M> {
 }
 
 fn make_tile(kind: TileKind, door_open: bool) -> ShipTile {
+    let mut gases = std::collections::HashMap::new();
+    if !matches!(kind, TileKind::HullWall | TileKind::Hardpoint) {
+        gases.insert("oxygen".to_string(), 100.0);
+    }
     ShipTile {
         kind,
         door_open,
-        oxygen_pct: if matches!(kind, TileKind::HullWall | TileKind::Hardpoint) {
-            0.0
-        } else {
-            100.0
-        },
+        gases,
         fire_intensity: 0.0,
         power_connected: true,
         conduit_intact: !matches!(kind, TileKind::HullWall | TileKind::Airlock),

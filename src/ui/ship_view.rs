@@ -285,8 +285,9 @@ pub fn tile_visual_spec(tile: &ShipTile, hardpoint: Option<&HardpointMount>) -> 
         ConduitState::Unpowered
     };
 
-    let oxygen_tier = classify_oxygen_tier(tile.kind, tile.oxygen_pct);
-    let oxygen_pct_norm = normalized_o2_fill(tile.kind, tile.oxygen_pct);
+    let oxygen_pct = tile.gas_pct("oxygen");
+    let oxygen_tier = classify_oxygen_tier(tile.kind, oxygen_pct);
+    let oxygen_pct_norm = normalized_o2_fill(tile.kind, oxygen_pct);
     let fire_tier = if matches!(tile.kind, TileKind::HullWall | TileKind::Hardpoint) {
         FireIntensityTier::None
     } else {

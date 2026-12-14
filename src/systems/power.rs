@@ -1,7 +1,7 @@
 //! Deterministic `FixedUpdate` physical conduit power flood-fill and Life Support coupling.
 
 use crate::components::{PersistentId, ShipInteriorGrid, Submodule, SubmoduleCategory};
-use crate::resources::SimClock;
+use crate::resources::{DataRegistry, SimClock};
 use crate::systems::atmosphere::{
     AtmosphereFireConfig, compute_sim_substeps, for_each_cardinal_neighbor, is_tile_permeable,
     sanitize_pct, step_atmosphere_and_fire, valid_grid_dimensions,
@@ -43,12 +43,13 @@ pub fn power_flood_fill_system(
     }
 }
 
-/// `FixedUpdate` system advancing Life Support O2 generation alongside atmosphere diffusion,
-/// vacuum venting, and fire cellular automata in lockstep deterministic substeps.
+/// `FixedUpdate` system advancing Life Support gas generation/scrubbing alongside atmosphere
+/// diffusion, vacuum venting, and fire cellular automata in lockstep deterministic substeps.
 pub fn interior_atmosphere_and_life_support_system(
     time: Res<Time<Fixed>>,
     clock: Res<SimClock>,
     config: Res<AtmosphereFireConfig>,
+    registry: Option<Res<DataRegistry>>,
     mut ships: Query<(Option<&PersistentId>, &mut ShipInteriorGrid)>,
     submodules: Query<&Submodule>,
 ) {
@@ -56,6 +57,7 @@ pub fn interior_atmosphere_and_life_support_system(
         return;
     };
 
+    let gas_defs = registry.as_deref().map(|r| &r.gases);
     let subs_by_ship = group_submodules_by_ship(&submodules);
 
     for (ship_pid, mut grid) in &mut ships {
@@ -63,7 +65,7 @@ pub fn interior_atmosphere_and_life_support_system(
 
         for _ in 0..total_steps {
             step_life_support(&mut grid, ship_pid.copied(), ship_subs, step_dt);
-            step_atmosphere_and_fire(&mut grid, step_dt, &config);
+            step_atmosphere_and_fire(&mut grid, step_dt, &config, gas_defs);
         }
     }
 }
@@ -128,10 +130,29 @@ pub fn recompute_ship_power(
     }
 }
 
-/// Applies one deterministic substep of Life Support O2 generation on `grid`.
+fn sorted_positive_gas_deltas(
+    rates: &HashMap<String, f32>,
+    area: u32,
+    dt_secs: f32,
+) -> Vec<(&str, f32)> {
+    let mut entries: Vec<(&str, f32)> = rates
+        .iter()
+        .filter_map(|(gas_id, &rate)| {
+            if !rate.is_finite() || rate <= 0.0 {
+                return None;
+            }
+            let delta = (rate / (area as f32)) * dt_secs;
+            (delta.is_finite() && delta > 0.0).then_some((gas_id.as_str(), delta))
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    entries
+}
+
+/// Applies one deterministic substep of Life Support gas generation and scrubbing on `grid`.
 ///
 /// Only active, healthy (`health > 0.0`) Life Support submodules on tiles with
-/// `power_connected == true` and `breach_severity == 0.0` contribute oxygen.
+/// `power_connected == true` and `breach_severity == 0.0` generate or scrub gases.
 pub fn step_life_support(
     grid: &mut ShipInteriorGrid,
     ship_pid: Option<PersistentId>,
@@ -155,8 +176,6 @@ pub fn step_life_support(
             || !sub.active
             || !sub.health.is_finite()
             || sub.health <= 0.0
-            || !sub.oxygen_generation_per_sec.is_finite()
-            || sub.oxygen_generation_per_sec <= 0.0
         {
             continue;
         }
@@ -165,8 +184,9 @@ pub fn step_life_support(
         if area == 0 {
             continue;
         }
-        let per_tile_delta = (sub.oxygen_generation_per_sec / (area as f32)) * dt_secs;
-        if !per_tile_delta.is_finite() || per_tile_delta <= 0.0 {
+        let gen_deltas = sorted_positive_gas_deltas(&sub.gas_generation, area, dt_secs);
+        let scrub_deltas = sorted_positive_gas_deltas(&sub.gas_scrubbing, area, dt_secs);
+        if gen_deltas.is_empty() && scrub_deltas.is_empty() {
             continue;
         }
 
@@ -185,7 +205,16 @@ pub fn step_life_support(
                         && tile.breach_severity == 0.0
                         && is_tile_permeable(tile)
                     {
-                        tile.oxygen_pct = sanitize_pct(tile.oxygen_pct + per_tile_delta);
+                        for (gas_id, delta) in &gen_deltas {
+                            let cur = tile.gas_pct(gas_id);
+                            tile.set_gas_pct(gas_id, sanitize_pct(cur + delta));
+                        }
+                        for (gas_id, scrub) in &scrub_deltas {
+                            let cur = tile.gas_pct(gas_id);
+                            if cur > 0.0 {
+                                tile.set_gas_pct(gas_id, sanitize_pct(cur - scrub));
+                            }
+                        }
                     }
                 }
             }

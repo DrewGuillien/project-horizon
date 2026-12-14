@@ -4,7 +4,7 @@ pub mod catalog;
 
 pub use crate::components::{HullClass, SubmoduleCategory};
 pub use catalog::{
-    BrandSynergy, CrewRecommendation, DataLoadError, DataRegistry, FactoryLoadoutEntry,
+    BrandSynergy, CrewRecommendation, DataLoadError, DataRegistry, FactoryLoadoutEntry, GasDef,
     HardpointDef, HullDef, ManufacturerDef, NonMatchingPenalty, SubmoduleDef, validate_asset_path,
 };
 
