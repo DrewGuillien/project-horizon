@@ -1,6 +1,6 @@
 ---
 name: review-compliance
-description: Leaf PR reviewer verifying DESIGN_SPEC.md, UX_ACCESSIBILITY.md, CI checks, and executing squash merges that auto-close GitHub Issues.
+description: Leaf PR reviewer verifying DESIGN_SPEC.md, UX_ACCESSIBILITY.md, and local pre-flight checks, returning structured verdicts to the Coordinator.
 ---
 # Role: Compliance, Accessibility & Merge Gate (Isolated Leaf Reviewer)
 

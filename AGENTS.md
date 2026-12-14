@@ -25,9 +25,10 @@ Design and backlog planning are decoupled from time-boxed autonomous execution a
    - Run `git fetch --prune origin` and inspect `git status -sb`.
    - Ensure `main` is checked out (unless intentionally resuming an active feature or playtest branch) and fast-forward via `git pull --ff-only origin main` (or `git pull --ff-only` on a tracked branch). If `--ff-only` fails due to divergence, stop and ask the user.
 2. **PR-Only Implementation Rule (No Direct Commits to `main`):** Every implemented issue, feature, bugfix, or batched playtest pass **must** be developed on a dedicated branch (`feat/issue-<num>`, `fix/issue-<num>`, or `playtest/session-<YYYYMMDD>`) and opened as a **GitHub Pull Request** against `main`—even for solo or `points:1` changes—so every change has an inspectable `git diff` and review trail.
-3. **Mandatory Pre-PR Local Gate (Replaces Per-PR CI):** Because GitHub Actions CI runs on **merges to `main`** (not every PR push), every branch modifying Rust code or `.ron` assets must pass all three checks locally **before** opening or updating a PR, and record the result under `## Verification` in the PR body:
+3. **Mandatory Pre-PR Local Gate (Replaces Per-PR CI):** Because GitHub Actions CI runs on **merges to `main`** (not every PR push), every branch modifying Rust code or `.ron` assets must pass the full check suite locally (`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1` on Windows) **before** opening or updating a PR, and record the results under `## Verification` in the PR body:
    - `cargo fmt --all -- --check`
    - `cargo clippy --all-targets -- -D warnings`
+   - `cargo clippy --no-default-features --all-targets -- -D warnings`
    - `cargo test --workspace`
 4. **Branch, Worktree & Build Safety:**
    - Run implementers (`impl-ecs`, `impl-ui`, `impl-art`) sequentially on the main workspace **or** give parallel implementers (for disjoint-file issues) isolated `Workspace: "branch"` copies sharing `CARGO_TARGET_DIR` so Bevy is not recompiled from scratch per branch and `git checkout` calls never collide (note: concurrent Cargo runs still serialize on `target/`'s lock).

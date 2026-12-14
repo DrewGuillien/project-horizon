@@ -33,7 +33,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y g++ pkg-config libasound2-dev libudev-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libwayland-dev libxkbcommon-dev
       - name: Format check
         run: cargo fmt --all -- --check
-      - name: Clippy lint check
+      - name: Clippy lint check (default features)
         run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy lint check (no-default-features)
+        run: cargo clippy --no-default-features --all-targets -- -D warnings
+      - name: Compile check (no-default-features)
+        run: cargo check --no-default-features --all-targets
       - name: Run full test suite
         run: cargo test --workspace
