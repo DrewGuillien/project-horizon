@@ -38,3 +38,4 @@ Shared ubiquitous language for *Project Horizon*. Maintained by `exec-producer` 
 - **Jump Gate:** Fixed interstellar transit choke point linking star systems, enforcing corporate tolls and contraband scans.
 - **CourierPacket:** Delayed cross-system market, bounty, and reputation update carried physically between systems by NPC courier traffic.
 - **PersistentId:** Stable `u64` identifier used across `serde` save/load snapshots instead of ephemeral Bevy `Entity` IDs.
+- **Placeholder Sprite:** Lightweight box/geometric `.png` asset under `assets/sprites/` used during Phase 2+ runnable milestones to exercise `AssetServer` loading and case-sensitive path validation before final `impl-art` sprite sheets replace them in Phase 5.
