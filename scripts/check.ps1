@@ -82,5 +82,6 @@ Invoke-GateStep -CargoExe $cargoExe -CargoArgs @("fmt", "--all", "--", "--check"
 Invoke-GateStep -CargoExe $cargoExe -CargoArgs @("clippy", "--all-targets", "--", "-D", "warnings")
 Invoke-GateStep -CargoExe $cargoExe -CargoArgs @("clippy", "--no-default-features", "--all-targets", "--", "-D", "warnings")
 Invoke-GateStep -CargoExe $cargoExe -CargoArgs @("test", "--workspace")
+Invoke-GateStep -CargoExe $cargoExe -CargoArgs @("test", "--no-default-features", "--workspace")
 
 Write-Host "All local pre-flight checks passed."

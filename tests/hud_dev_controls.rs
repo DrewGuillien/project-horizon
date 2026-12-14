@@ -8,10 +8,11 @@ use project_horizon::resources::SimClock;
 use project_horizon::systems::{DevHazardAction, DevHazardCommand};
 use project_horizon::systems::{SetSimClock, SimPlugin, ToggleDoor};
 use project_horizon::ui::{
-    ClockButtonKind, HudInputBlocker, MainCamera, SelectedTileState, SimClockButton,
-    SimClockElapsedText, SimClockStatusText, TILE_SIZE, TileSelectionReticle, TileTarget, UiPlugin,
-    format_sim_elapsed, grid_to_local_center, logical_cursor_to_world_2d, pick_tile_at_world_pos,
-    sim_clock_badge_spec, world_to_ship_grid_pos,
+    ClockButtonKind, CrewStatusHudRoot, HudInputBlocker, MainCamera, SelectedTileState,
+    SimClockButton, SimClockElapsedText, SimClockHudRoot, SimClockStatusText, TILE_SIZE,
+    TileSelectionReticle, TileTarget, UiPlugin, format_sim_elapsed, grid_to_local_center,
+    logical_cursor_to_world_2d, pick_tile_at_world_pos, sim_clock_badge_spec,
+    world_to_ship_grid_pos,
 };
 #[cfg(feature = "dev-tools")]
 use project_horizon::ui::{
@@ -351,18 +352,22 @@ fn clicking_selected_door_emits_toggle_door_and_hud_hover_blocks_picking() {
         !door_initial_open
     );
 
-    // When a HudInputBlocker is hovered, clicking should NOT clear or change SelectedTileState.
-    let blocker_entity = {
+    // Hovering a hidden HudInputBlocker (CrewStatusHudRoot with Display::None) must NOT block
+    // picking, so clicking the selected door toggles it back to its initial state.
+    let hidden_blocker_entity = {
         let mut q = app
             .world_mut()
-            .query_filtered::<Entity, With<HudInputBlocker>>();
-        q.iter(app.world()).next().expect("HudInputBlocker exists")
+            .query_filtered::<(Entity, &Node), (With<HudInputBlocker>, With<CrewStatusHudRoot>)>();
+        let (entity, node) = q
+            .single(app.world())
+            .expect("CrewStatusHudRoot HudInputBlocker exists");
+        assert_eq!(node.display, Display::None);
+        entity
     };
     app.world_mut()
-        .entity_mut(blocker_entity)
+        .entity_mut(hidden_blocker_entity)
         .insert(Hovered(true));
     left_click_frame(&mut app);
-
     assert_eq!(
         app.world()
             .get::<ShipInteriorGrid>(ship_entity)
@@ -370,7 +375,44 @@ fn clicking_selected_door_emits_toggle_door_and_hud_hover_blocks_picking() {
             .get(door_pos.x(), door_pos.y())
             .unwrap()
             .door_open,
-        !door_initial_open
+        door_initial_open
+    );
+    app.world_mut()
+        .entity_mut(hidden_blocker_entity)
+        .insert(Hovered(false));
+
+    // When a visible HudInputBlocker (SimClockHudRoot) is hovered, clicking MUST block picking
+    // and leave SelectedTileState and door state unchanged.
+    let visible_blocker_entity = {
+        let mut q = app
+            .world_mut()
+            .query_filtered::<(Entity, &Node), (With<HudInputBlocker>, With<SimClockHudRoot>)>();
+        let (entity, node) = q
+            .single(app.world())
+            .expect("SimClockHudRoot HudInputBlocker exists");
+        assert_ne!(node.display, Display::None);
+        entity
+    };
+    app.world_mut()
+        .entity_mut(visible_blocker_entity)
+        .insert(Hovered(true));
+    left_click_frame(&mut app);
+
+    assert_eq!(
+        app.world().resource::<SelectedTileState>().selected,
+        Some(TileTarget {
+            ship_entity,
+            pos: door_pos,
+        })
+    );
+    assert_eq!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship_entity)
+            .unwrap()
+            .get(door_pos.x(), door_pos.y())
+            .unwrap()
+            .door_open,
+        door_initial_open
     );
 }
 
