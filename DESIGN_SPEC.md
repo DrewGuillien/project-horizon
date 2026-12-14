@@ -39,10 +39,10 @@ A long-form ("marathon, not a sprint") spacefaring ship and crew management RPG 
 ### 2.2 Ship Interior Simulation (Tile-Level Physics)
 
 - **Unified 2D Space & Seamless Zoom:** Combat and flight take place on a single continuous 2D tactical plane. Zooming in smoothly fades the exterior roof layer via shader to expose the interior tile grid and crew movement in real time.
-- **Per-Tile Atmosphere & Fire:**
-  - Every interior tile tracks `oxygen_level` (0.0–100.0%), `temperature`, and `fire_intensity`.
-  - Hull breaches vent oxygen rapidly into vacuum; blast doors can be sealed to isolate compromised sections.
-  - **Dynamic O2 Consumption:** Active crew members continuously consume oxygen based on exertion (idle, working, sprinting, fighting fires). Scaling from 5 crew to 20 crew quadruples baseline O2 demand, forcing players to upgrade or add Life Support submodules before expanding their roster.
+- **Per-Tile Multi-Gas Atmosphere & Fire:**
+  - Every interior tile tracks a data-driven **Gas Mixture** (`gases: HashMap<String, f32>` keyed by `assets/data/gases.ron` IDs, `0.0–100.0%`), `temperature`, and `fire_intensity`.
+  - Fire combustion checks gases flagged `supports_combustion` (e.g., `"oxygen"`). Hull breaches vent all gases proportionally into vacuum; closed `BulkheadDoor` and `Airlock` tiles isolate compromised sections across all gas types.
+  - **Dynamic Species-Scaled Gas Consumption & Byproducts:** Active crew members continuously consume their species' required breathable gas based on exertion (`Idle`, `Moving`, `Working`, `FightingFire`) and species/trait modifiers, suffer hazard damage from hypoxia or species-defined toxic gases, and can emit optional respiratory byproducts onto their occupied tile (supporting future plant-based O2 producers or CO2 exhalers). Scaling from 5 crew to 20 crew quadruples baseline life-support demand, forcing players to upgrade or add Life Support submodules before expanding their roster.
 - **Physical Power & Conduit Routing:**
   - Reactors generate power routed through physical floor/wall conduits to submodules. If a stray railgun slug severs a corridor tile, downstream rooms lose power unless redundant routing exists or an engineer patches the conduit.
 
@@ -53,6 +53,10 @@ A long-form ("marathon, not a sprint") spacefaring ship and crew management RPG 
   - Crew organize into functional departments (**Helm/Navigation**, **Engineering**, **Gunnery/Tactical**, **Medbay**, **Logistics/Cargo**).
   - Each department is led by a **Senior Officer (Department Head)** who can be assigned **Junior Mentees**.
   - **Control Model (RTwP):** Players can pause at any time and issue direct micro-orders to any individual crew member during emergencies. During routine operations and standard combat, players issue high-level **Department Stances** (e.g., *Engineering: Prioritize Conduit Repair over Hull Patching*), and Juniors automatically shadow and assist their Senior.
+- **Multi-Species Crew Infrastructure & Modifier Pipeline:**
+  - While the Vertical Slice ships with **Human** crew (`"human"` in `assets/data/species.ron`), the simulation builds multi-species and trait infrastructure early.
+  - **Hybrid Species + Trait Model:** Each `SpeciesDef` defines baseline Phase 1 biological multipliers (movement speed, respiratory gas consumption, repair/work rate, firefighting rate, hazard damage resistance, max health), optional innate `default_traits`, respiratory/toxic/byproduct gas rules, and base crew silhouette/sprite metadata. Individual and inherited behavioral traits live in `CrewMember.traits` (`traits.ron` loading deferred until behavioral traits land in Phase 2+).
+  - **Multiplicative Stacking:** Effective Phase 1 crew stats combine `species baseline × active trait multipliers` (clamped to safe bounds). Phase 2+ hooks (combat effectiveness, mentorship XP gain, fatigue/morale) extend this modifier struct when Phase 2 begins.
 - **Mentorship & Loss:**
   - Juniors earn accelerated skill XP and inherit behavioral traits when working alongside a Senior during voyages and crises.
   - If a beloved Senior Medbay Officer dies in a boarding action, the player faces a genuine operational and emotional crisis—promoting a half-trained Junior who worked under them for 10 hours carries weight that hiring a random stranger at a port never could.
@@ -79,7 +83,7 @@ A long-form ("marathon, not a sprint") spacefaring ship and crew management RPG 
 
 1. **Strict Simulation / Presentation Separation:** All authoritative game state lives in pure, `serde`-serializable ECS components and resources (`SimState`). Rendering sprites, shaders, particle emitters, and UI widgets (`RenderState`) observe simulation entities and can be completely torn down and rebuilt on save-game load.
 2. **Deterministic Fixed-Timestep Simulation:** Core physics, interior cellular automata (O2/fire), and AI ticks run inside Bevy's `FixedUpdate` schedule, scaled cleanly by the active time-compression multiplier (`0x` Paused, `1x`, `4x`, `16x`).
-3. **100% Data-Driven Content via RON:** All hulls, submodules, manufacturer modifiers, commodities, crew traits, and narrative events are loaded from external `.ron` files at startup and validated against Rust structs.
+3. **100% Data-Driven Content via RON:** All hulls, submodules, manufacturer modifiers, gases, species, commodities, crew traits, and narrative events are loaded from external `.ron` files at startup and validated against Rust structs.
 
 ### 3.2 Workspace & Crate Structure
 
@@ -91,8 +95,10 @@ horizon_game/
 │   │   ├── manufacturers.ron
 │   │   ├── hulls.ron
 │   │   ├── submodules.ron
+│   │   ├── gases.ron
+│   │   ├── species.ron
 │   │   ├── commodities.ron
-│   │   ├── traits.ron
+│   │   ├── traits.ron          # Deferred until behavioral traits phase
 │   │   └── events.ron
 │   ├── sprites/
 │   └── shaders/
@@ -147,8 +153,8 @@ pub struct ShipInteriorGrid {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ShipTile {
     pub kind: TileKind,           // HullWall, Floor, Corridor, BulkheadDoor, Airlock, Hardpoint
-    pub door_open: bool,          // Relevant for BulkheadDoor and Airlock; closed blocks O2 & fire
-    pub oxygen_pct: f32,          // 0.0..=100.0
+    pub door_open: bool,          // Relevant for BulkheadDoor and Airlock; closed blocks gases & fire
+    pub gases: HashMap<String, f32>, // Gas ID -> concentration (0.0..=100.0)
     pub fire_intensity: f32,      // 0.0..=100.0
     pub power_connected: bool,
     pub conduit_intact: bool,
@@ -161,6 +167,7 @@ pub struct ShipTile {
 #[derive(Component, Serialize, Deserialize, Debug, Clone)]
 pub struct CrewMember {
     pub name: String,
+    pub species_id: String, // Validated against species.ron; defaults to "human"
     pub department: Department,
     pub rank: CrewRank, // Junior, Specialist, SeniorOfficer
     pub mentor_id: Option<PersistentId>,
@@ -288,12 +295,66 @@ pub struct CourierPacket {
 ]
 ```
 
+### 4.4 Gas & Species Definitions (`assets/data/gases.ron` & `assets/data/species.ron`)
+
+```ron
+// assets/data/gases.ron
+[
+    (
+        id: "oxygen",
+        display_name: "Oxygen (O2)",
+        supports_combustion: true,
+        diffusion_rate_mult: 1.0,
+    ),
+    (
+        id: "nitrogen",
+        display_name: "Nitrogen (N2)",
+        supports_combustion: false,
+        diffusion_rate_mult: 1.0,
+    ),
+    (
+        id: "carbon_dioxide",
+        display_name: "Carbon Dioxide (CO2)",
+        supports_combustion: false,
+        diffusion_rate_mult: 0.9,
+    ),
+]
+
+// assets/data/species.ron
+[
+    (
+        id: "human",
+        display_name: "Human",
+        silhouette_id: "humanoid_standard",
+        breathable_gas: Some((
+            gas_id: "oxygen",
+            min_safe_pct: 20.0,
+            consumption_mult: 1.0,
+        )),
+        toxic_gases: [
+            (gas_id: "carbon_dioxide", max_safe_pct: 8.0, damage_per_sec: 4.0),
+        ],
+        respiratory_byproduct: None,
+        modifiers: (
+            move_speed_mult: 1.0,
+            gas_consumption_mult: 1.0,
+            work_rate_mult: 1.0,
+            firefighting_rate_mult: 1.0,
+            hazard_damage_mult: 1.0,
+            max_health_mult: 1.0,
+        ),
+        default_traits: [],
+    ),
+]
+```
+
 ## 5. Vertical Slice Scope & Phased Roadmap
 
 ### Vertical Slice Target Content
 
 - **Star Systems (2):** *Valen Reach* (Aegis-Vanguard Industrial Core, 4 stations) & *Cinder Expanse* (Helios/Freeport Frontier, 4 stations), connected by 1 bidirectional Jump Gate corridor.
 - **Factions (3):** *Aegis-Vanguard Industrial* (Corp), *Helios Dynamics* (Corp), and *The Freeport Syndicate* (Pirate/Independent).
+- **Crew Species (1 Active, Multi-Species Infrastructure):** *Human* (`"human"` in `species.ron`) for the Vertical Slice, built atop full `gases.ron` multi-gas atmosphere and `species.ron` modifier/silhouette infrastructure.
 - **Playable Ships (3 Hull Classes):**
   1. *Light Courier* (4–6 crew) — Starter vessel.
   2. *Medium Armed Freighter / Gunship* (8–12 crew) — First major expansion requiring dedicated Department Heads.
@@ -305,9 +366,9 @@ pub struct CourierPacket {
 #### Phase 1: Deterministic Ship Grid & Crew Sandbox
 
 - Initialize Bevy workspace with `FixedUpdate` clock (`Pause`, `1x`, `4x`, `16x`) and RTwP time-control HUD.
-- Load `manufacturers.ron`, `hulls.ron`, and `submodules.ron` (enforcing manufacturer category specialization) to spawn a playable interior tile grid.
-- Implement tile-level O2 diffusion, vacuum venting, closed `BulkheadDoor`/`Airlock` isolation, crew-scaled O2 consumption, fire propagation, and orthogonal conduit power flood-fill.
-- Implement A* pathfinding for crew members, pause-friendly direct micro-orders, procedural colorblind-safe tile/overlay visuals, `hull_cutaway.wgsl` zoom transition, and `dev-tools` playtest hazard triggers.
+- Load `manufacturers.ron`, `hulls.ron`, `submodules.ron`, `gases.ron`, and `species.ron` (enforcing manufacturer category specialization and gas/species cross-references) to spawn a playable interior tile grid and multi-species-ready crew.
+- Implement deterministic multi-gas tile diffusion, proportional vacuum venting, closed `BulkheadDoor`/`Airlock` isolation, species-scaled gas consumption/byproducts/toxicity, fire propagation (via `supports_combustion` gases), and orthogonal conduit power flood-fill.
+- Implement A* pathfinding for crew members (scaled by species/trait modifiers), pause-friendly direct micro-orders, procedural colorblind-safe tile/overlay visuals (including species silhouettes + Dept colors + Rank badges), `hull_cutaway.wgsl` zoom transition, and `dev-tools` playtest hazard triggers.
 
 #### Phase 2: Unified 2D Space Flight & RTwP Combat
 

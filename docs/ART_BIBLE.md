@@ -19,3 +19,10 @@ Every ship tile and submodule should support recognizable visual state progressi
 
 ## 4. Phase 1 Procedural Representation
 - Until `impl-art` sprite sheets are produced post-playtest, Phase 1 renders hulls, interior tiles, submodules, crew, doors, and hazards using crisp procedural 2D shapes, silhouette outlines, and distinct iconography paired with `hull_cutaway.wgsl` opacity blending—preserving clear distinction between `Floor`, `Corridor`, `HullWall`, `BulkheadDoor` (open/closed), `Airlock`, and `Hardpoint` tiles across all zoom levels.
+
+## 5. Multi-Species Crew & Multi-Gas Visual Separation
+- **Three-Channel Crew Legibility:** Crew tokens on the interior grid and inspector portraits separate visual channels so none collide:
+  1. **Species (`SpeciesDef.silhouette_id`):** Governs the base body/head silhouette (starting with `"humanoid_standard"` procedural shapes in Phase 1; sprite-sheet variants added by `impl-art` post-Vertical-Slice).
+  2. **Department:** Governs the primary uniform/accent color (colorblind-safe palette).
+  3. **Rank (`Junior`, `Specialist`, `SeniorOfficer`):** Governs the outer frame/border weight and chevron/pip badge rather than overriding the species body silhouette.
+- **Multi-Gas Tile Readability:** Tiles keep a single clean primary breathable-gas level bar by default, pairing any toxic or non-breathable gas contamination with a distinct stippled/hatched pattern and gas code badge so color alone never carries atmospheric hazard state.
