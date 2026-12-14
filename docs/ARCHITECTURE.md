@@ -18,7 +18,7 @@ Owned by `lead-dev` (`.agents/agents/02-lead-dev.md`). Governs ECS module bounda
 - `src/components/` — Pure ECS components (`PersistentId`, `ShipInteriorGrid` with multi-gas `ShipTile`, `CrewMember` with `species_id`, `SpaceTransform`, `SpaceVelocity`, `BezierFlightPlan`, `ShieldArcs`, `WeaponHardpoint`, `Projectile`, `TargetDrone`, `MarketNode`, etc.)
 - `src/resources/` — Authoritative simulation resources (`SimClock`, `CourierPacket` queues, loaded RON registries including `gases.ron`, `species.ron`, and `drones.ron`)
 - `src/systems/` — Fixed-timestep simulation systems (grid physics, crew AI/station manning, space flight/Bezier autopilot/combat, economy, galaxy/courier propagation)
-- `src/ui/` — RTwP HUD, Bezier route editor, weapon/shield tactical strip, diegetic overlays, and market ledgers
+- `src/ui/` — RTwP HUD, Bezier route editor, weapon/shield tactical strip, diegetic overlays, and market ledgers *(Note: `src/ui/ship_view.rs` and `src/ui/crew_ui.rs` match `SubmoduleCategory`, `TileKind`, and `CrewOrder` exhaustively—update them whenever adding enum variants in `src/components/`.)*
 
 ## 3. Cross-Platform Invariants (Windows, Linux, macOS)
 1. **Case-Sensitive Asset Paths:** Enforce lowercase `snake_case` filenames under `assets/` and forward slashes (`/`) in all `.ron` definitions and `Path` lookups. Startup asset validation tests must verify exact filename casing so Windows NTFS never masks Linux/macOS failures.

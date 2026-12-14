@@ -1,0 +1,13 @@
+#!/usr/bin/env sh
+# Optional git pre-push hook (enable via: git config core.hooksPath .githooks)
+set -e
+
+if command -v powershell.exe >/dev/null 2>&1; then
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1
+else
+    cargo fmt --all -- --check
+    cargo clippy --all-targets -- -D warnings
+    cargo clippy --no-default-features --all-targets -- -D warnings
+    cargo test --workspace
+    cargo test --no-default-features --workspace
+fi

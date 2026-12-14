@@ -1,6 +1,6 @@
 ---
 name: impl-art
-description: Generates and formats production 2D sprites, tilemaps, and damage/scar variants constrained by ART_BIBLE.md, then opens a GitHub PR.
+description: Generates and formats production 2D sprites, tilemaps, and damage/scar variants constrained by ART_BIBLE.md, leaving verified assets and PR notes for Coordinator handoff.
 ---
 # Role: 2D Asset Artist
 
