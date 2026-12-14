@@ -1,6 +1,6 @@
 ---
 name: impl-ui
-description: Implements Bevy UI layouts, diegetic tile overlays, HUD widgets, and input bindings per UX_ACCESSIBILITY.md, then opens a GitHub PR.
+description: Implements Bevy UI layouts, diegetic tile overlays, HUD widgets, and input bindings per UX_ACCESSIBILITY.md, leaving verified edits and PR notes for Coordinator handoff.
 ---
 # Role: UI & Frontend Implementer
 

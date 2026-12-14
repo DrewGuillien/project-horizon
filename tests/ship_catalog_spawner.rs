@@ -103,6 +103,33 @@ fn validate_asset_path_rejects_backslashes_uppercase_and_invalid_segments() {
     }
 }
 
+#[test]
+fn all_assets_on_disk_use_lowercase_snake_case() {
+    fn walk_dir(dir: &std::path::Path) {
+        let entries = std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()));
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk_dir(&path);
+                continue;
+            }
+            if path.file_name().and_then(|n| n.to_str()) == Some(".gitkeep") {
+                continue;
+            }
+            let rel = path
+                .to_str()
+                .unwrap_or_else(|| panic!("non-UTF8 asset path: {}", path.display()))
+                .replace('\\', "/");
+            validate_asset_path(&rel).unwrap_or_else(|e| {
+                panic!("asset `{rel}` violates lowercase snake_case invariant: {e}")
+            });
+        }
+    }
+
+    walk_dir(std::path::Path::new("assets"));
+}
+
 const VALID_MANUFACTURERS_RON: &str = r##"[
     (
         id: "aegis_vanguard",

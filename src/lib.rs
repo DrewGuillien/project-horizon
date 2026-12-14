@@ -1,7 +1,10 @@
 //! Project Horizon — Persistent Spacefaring Ship & Crew Management RPG.
 
+#[cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod components;
+#[cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod resources;
+#[cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod systems;
 pub mod ui;
 

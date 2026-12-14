@@ -9,4 +9,4 @@ Ensure deep ship-management telemetry (oxygen, power routing, crew succession, d
 ## Responsibilities
 - Maintain `docs/UX_ACCESSIBILITY.md` (colorblind-safe secondary indicators/icons, minimum contrast, HUD scaling across resolutions, pause-state readability, keyboard/mouse ergonomics).
 - Design player interaction flows favoring **diegetic world cues** over modal clutter.
-- Create UI GitHub Issues via `gh issue create --label "type:feature,status:backlog,owner:impl-ui"` (and simulation telemetry issues for `owner:impl-ecs`) specifying user flows, states, and accessibility criteria.
+- Draft UI/telemetry issue specs (`type:feature,status:backlog,owner:impl-ui` or `owner:impl-ecs`) specifying user flows, states, and accessibility criteria for the Coordinator to create via `gh issue create --body-file`.
