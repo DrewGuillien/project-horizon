@@ -8,7 +8,9 @@ Shared ubiquitous language for *Project Horizon*. Maintained by `exec-producer` 
 - **Submodule:** Modular equipment installed onto interior grid tiles (e.g., Reactors, Life Support, Medbay, Thrusters, Shields, Weapons, Cargo Bays, Bus Adapters, Experimental Jump Drives).
 - **Bulkhead Door:** Sealable interior `ShipTile` (`TileKind::BulkheadDoor`) that blocks O2 diffusion, vacuum venting, and fire spread when `door_open` is `false`.
 - **Bus Adapter Module:** Bulky bridge submodule required when mixing proprietary manufacturer hardware (e.g., *Helios Dynamics* plasma buses) with third-party parts without accepting heat penalties.
-- **Deep Scar:** Persistent structural/atmospheric damage left on a specific `ShipTile` after severe breaches, meltdowns, or prolonged fires; caps integrity or leaks O2 until repaired at an equipped drydock.
+- **Deep Scar:** Persistent structural/atmospheric damage (`deep_scar_level` `1–3`) left on a specific `ShipTile` after severe weapon impacts, meltdowns, prolonged fires, or sustained breaches; caps local tile max structural integrity and imposes persistent slow atmospheric leaks or halved conduit reliability until repaired at an equipped drydock.
+- **Station Manning:** Operational requirement in Phase 2+ where `Helm` and active `Weapon` stations require at least one crew member stationed on the control tile to operate (automation modules are excluded from Phase 2); crew `Piloting` and `Gunnery` skills scale maneuver responsiveness, reload rate, and accuracy.
+- **Per-Submodule Thermal Load:** Local heat accumulated by active/firing submodules (`heat_generation`), amplified `1.20x` by cross-manufacturer mismatch penalties unless a `BusAdapter` is installed, and offset by Helios `+15%` efficiency synergy; overheating throttles output/fire-rate and risks igniting a fire on the submodule's tile.
 
 ## Interior Simulation & Crew
 - **ShipInteriorGrid:** Per-ship 2D tile grid tracking tile kind, `gases` (multi-gas mixture map), `fire_intensity`, `power_connected`, `conduit_intact`, `breach_severity`, and `deep_scar_level`.
@@ -23,6 +25,13 @@ Shared ubiquitous language for *Project Horizon*. Maintained by `exec-producer` 
 - **Senior Officer:** Department Head leading a functional department and mentoring assigned Junior Mentees.
 - **Junior Mentee:** Understudy assigned to a Senior Officer who gains accelerated skill XP and inherits behavioral traits during voyages and crises.
 - **Department Stance:** High-level priority rule issued to a department (e.g., prioritizing conduit repair over hull patching) during RTwP operations.
+
+## Space Flight & RTwP Combat
+- **Bezier Flight Plan (`BezierFlightPlan`):** Chained cubic Bezier route (`C1` entry tangent from ship velocity, draggable tangent handles, per-waypoint target speed, and Facing Mode: *Follow Tangent* vs *Lock Target Bearing*), editable while paused or in real time so players can manage interior crises during flight.
+- **Flight-Assist Semi-Newtonian Physics:** 2D rigid-body flight simulation combining ship mass, linear/angular inertia, and physical directional thruster vectors with idle damping; thruster power loss, damage, or an unmanned Helm causes realistic drift off the plotted Bezier curve.
+- **4-Arc Directional Shields (`ShieldArcs`):** Fore, Aft, Port, and Starboard shield pools powered by interior `Shield` submodules that absorb hits by impact angle before exterior armor and interior tiles take damage.
+- **Kinetic vs. Thermal Weapons:** Exterior hardpoint weapon archetypes—Kinetic projectiles pierce shields better, shatter armor, sever conduits, and inflict structural damage; Thermal weapons spike shield drain, raise target heat, and ignite interior fires.
+- **Target / Combat Drone (`DroneDef`):** Simplified hull-HP and optional directional-shield opponent defined in `assets/data/drones.ron` for Phase 2 skirmish/range testing without full AI interior crew simulation.
 
 ## Travel, Economy & Persistence
 - **SimClock:** Authoritative fixed-timestep clock supporting tactical pause (`0x`) and continuous time compression (`1x`, `4x`, `16x`).
