@@ -2,10 +2,11 @@
 //! hazard health damage, and repair/firefighting order execution.
 
 use crate::components::{
-    CrewExertion, CrewLocation, CrewMember, CrewOrder, GridPos, PersistentId, ShipInteriorGrid,
-    ShipTile, Submodule, TileKind,
+    BASE_CREW_MAX_HEALTH, CrewExertion, CrewLocation, CrewMember, CrewOrder, CrewStatModifiers,
+    GridPos, MAX_CREW_STAT_MULT, MIN_CREW_NONNEG_MULT, MIN_CREW_POSITIVE_MULT, PersistentId,
+    ShipInteriorGrid, ShipTile, Submodule, TileKind,
 };
-use crate::resources::{DataRegistry, SimClock};
+use crate::resources::{DataRegistry, SimClock, SpeciesDef};
 use crate::systems::atmosphere::{
     AtmosphereFireConfig, compute_sim_substeps, sanitize_nonneg, sanitize_pct,
     step_atmosphere_and_fire, valid_grid_dimensions,
@@ -43,6 +44,9 @@ pub struct CrewSimConfig {
     pub fire_fight_rate_per_sec: f32,
     /// Extra A* traversal cost added to hazardous (vacuum/fire) tiles when `allow_hazards == true`.
     pub hazard_path_penalty: u32,
+    /// Optional trait ID -> Phase 1 stat modifier table (empty until `traits.ron` lands).
+    #[serde(default)]
+    pub trait_modifiers: HashMap<String, CrewStatModifiers>,
 }
 
 impl Default for CrewSimConfig {
@@ -60,8 +64,99 @@ impl Default for CrewSimConfig {
             conduit_repair_rate_per_sec: 0.5,
             fire_fight_rate_per_sec: 75.0,
             hazard_path_penalty: 50,
+            trait_modifiers: HashMap::new(),
         }
     }
+}
+
+/// Computes effective Phase 1 `CrewStatModifiers` multiplicatively
+/// (`species baseline × active trait multipliers`) and clamps every field to safe bounds.
+pub fn compute_effective_crew_modifiers(
+    species_modifiers: CrewStatModifiers,
+    trait_modifiers: &[CrewStatModifiers],
+) -> CrewStatModifiers {
+    let sanitize_factor = |val: f32| {
+        if val.is_finite() { val.max(0.0) } else { 1.0 }
+    };
+    let combine_field = |base: f32, extract: fn(&CrewStatModifiers) -> f32, min: f32| -> f32 {
+        let mut product = sanitize_factor(base);
+        for tr in trait_modifiers {
+            product *= sanitize_factor(extract(tr));
+        }
+        if product.is_finite() {
+            product.clamp(min, MAX_CREW_STAT_MULT)
+        } else {
+            MAX_CREW_STAT_MULT
+        }
+    };
+
+    CrewStatModifiers {
+        move_speed_mult: combine_field(
+            species_modifiers.move_speed_mult,
+            |m| m.move_speed_mult,
+            MIN_CREW_POSITIVE_MULT,
+        ),
+        gas_consumption_mult: combine_field(
+            species_modifiers.gas_consumption_mult,
+            |m| m.gas_consumption_mult,
+            MIN_CREW_NONNEG_MULT,
+        ),
+        work_rate_mult: combine_field(
+            species_modifiers.work_rate_mult,
+            |m| m.work_rate_mult,
+            MIN_CREW_POSITIVE_MULT,
+        ),
+        firefighting_rate_mult: combine_field(
+            species_modifiers.firefighting_rate_mult,
+            |m| m.firefighting_rate_mult,
+            MIN_CREW_POSITIVE_MULT,
+        ),
+        hazard_damage_mult: combine_field(
+            species_modifiers.hazard_damage_mult,
+            |m| m.hazard_damage_mult,
+            MIN_CREW_NONNEG_MULT,
+        ),
+        max_health_mult: combine_field(
+            species_modifiers.max_health_mult,
+            |m| m.max_health_mult,
+            MIN_CREW_POSITIVE_MULT,
+        ),
+    }
+}
+
+/// Resolves effective `CrewStatModifiers` for a species and active trait list.
+pub fn resolve_crew_modifiers(
+    species: Option<&SpeciesDef>,
+    traits: &[String],
+    trait_catalog: &HashMap<String, CrewStatModifiers>,
+) -> CrewStatModifiers {
+    let base = species.map_or_else(CrewStatModifiers::default, |s| s.modifiers);
+    if traits.is_empty() || trait_catalog.is_empty() {
+        return base.clamped();
+    }
+    let active_traits: Vec<CrewStatModifiers> = traits
+        .iter()
+        .filter_map(|id| trait_catalog.get(id).copied())
+        .collect();
+    compute_effective_crew_modifiers(base, &active_traits)
+}
+
+/// Computes the effective maximum health for a `CrewMember` given optional `SpeciesDef` and `CrewStatModifiers`.
+pub fn effective_crew_max_health(
+    member: &CrewMember,
+    species: Option<&SpeciesDef>,
+    modifiers: CrewStatModifiers,
+) -> f32 {
+    let mods = modifiers.clamped();
+    let preserve_existing_max =
+        species.is_none() && (mods.max_health_mult - 1.0).abs() <= f32::EPSILON;
+    let base = if preserve_existing_max && member.max_health.is_finite() && member.max_health > 0.0
+    {
+        member.max_health
+    } else {
+        BASE_CREW_MAX_HEALTH
+    };
+    (base * mods.max_health_mult).max(1.0)
 }
 
 /// Returns `true` if a crew member can walk onto `tile`.
@@ -76,13 +171,45 @@ pub fn is_tile_walkable(tile: &ShipTile) -> bool {
     }
 }
 
+/// Returns `true` if `tile` poses fire, hypoxia, or toxic gas hazards for `species`
+/// (falling back to `config.low_o2_threshold_pct` on `"oxygen"` when `species` is `None`).
+#[inline]
+pub fn is_tile_hazardous_for_species(
+    tile: &ShipTile,
+    config: &CrewSimConfig,
+    species: Option<&SpeciesDef>,
+) -> bool {
+    let fire_unsafe = !tile.fire_intensity.is_finite() || tile.fire_intensity > 0.0;
+    if fire_unsafe {
+        return true;
+    }
+
+    let has_nonfinite_gas = |gas_id: &str| tile.gases.get(gas_id).is_some_and(|v| !v.is_finite());
+
+    if let Some(spec) = species {
+        if let Some(breathable) = &spec.breathable_gas
+            && (has_nonfinite_gas(&breathable.gas_id)
+                || tile.gas_pct(&breathable.gas_id) < sanitize_pct(breathable.min_safe_pct))
+        {
+            return true;
+        }
+        for toxic in &spec.toxic_gases {
+            if has_nonfinite_gas(&toxic.gas_id)
+                || tile.gas_pct(&toxic.gas_id) > sanitize_pct(toxic.max_safe_pct)
+            {
+                return true;
+            }
+        }
+        false
+    } else {
+        has_nonfinite_gas("oxygen") || tile.gas_pct("oxygen") < config.low_o2_threshold_pct
+    }
+}
+
 /// Returns `true` if `tile` has active fire or oxygen below `config.low_o2_threshold_pct`.
 #[inline]
 pub fn is_tile_hazardous(tile: &ShipTile, config: &CrewSimConfig) -> bool {
-    let fire_unsafe = !tile.fire_intensity.is_finite() || tile.fire_intensity > 0.0;
-    let o2_raw_nonfinite = tile.gases.get("oxygen").is_some_and(|v| !v.is_finite());
-    let o2_unsafe = o2_raw_nonfinite || tile.gas_pct("oxygen") < config.low_o2_threshold_pct;
-    fire_unsafe || o2_unsafe
+    is_tile_hazardous_for_species(tile, config, None)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -122,6 +249,7 @@ fn find_crew_path_with_cost(
     goal: GridPos,
     allow_hazards: bool,
     config: &CrewSimConfig,
+    species: Option<&SpeciesDef>,
 ) -> Option<(Vec<GridPos>, u32)> {
     let (width, height) = valid_grid_dimensions(grid)?;
     let start_idx = grid.index(start.x(), start.y())?;
@@ -131,7 +259,7 @@ fn find_crew_path_with_cost(
     if !is_tile_walkable(goal_tile) {
         return None;
     }
-    if !allow_hazards && is_tile_hazardous(goal_tile, config) {
+    if !allow_hazards && is_tile_hazardous_for_species(goal_tile, config, species) {
         return None;
     }
 
@@ -199,7 +327,7 @@ fn find_crew_path_with_cost(
             if !is_tile_walkable(n_tile) {
                 continue;
             }
-            let hazardous = is_tile_hazardous(n_tile, config);
+            let hazardous = is_tile_hazardous_for_species(n_tile, config, species);
             if !allow_hazards && hazardous {
                 continue;
             }
@@ -228,6 +356,19 @@ fn find_crew_path_with_cost(
     None
 }
 
+/// Deterministic A* pathfinder on `ShipInteriorGrid` aware of `SpeciesDef` hazards.
+pub fn find_crew_path_for_species(
+    grid: &ShipInteriorGrid,
+    start: GridPos,
+    goal: GridPos,
+    allow_hazards: bool,
+    config: &CrewSimConfig,
+    species: Option<&SpeciesDef>,
+) -> Option<Vec<GridPos>> {
+    find_crew_path_with_cost(grid, start, goal, allow_hazards, config, species)
+        .map(|(path, _)| path)
+}
+
 /// Deterministic A* pathfinder on `ShipInteriorGrid`.
 ///
 /// Routes orthogonally around `HullWall`, `Hardpoint`, and closed `BulkheadDoor`/`Airlock` tiles.
@@ -241,7 +382,7 @@ pub fn find_crew_path(
     allow_hazards: bool,
     config: &CrewSimConfig,
 ) -> Option<Vec<GridPos>> {
-    find_crew_path_with_cost(grid, start, goal, allow_hazards, config).map(|(path, _)| path)
+    find_crew_path_for_species(grid, start, goal, allow_hazards, config, None)
 }
 
 fn reset_to_idle(member: &mut CrewMember, loc: &mut CrewLocation, exertion: &mut CrewExertion) {
@@ -252,17 +393,17 @@ fn reset_to_idle(member: &mut CrewMember, loc: &mut CrewLocation, exertion: &mut
     *exertion = CrewExertion::Idle;
 }
 
-/// Finds a deterministic A* path to `target` if walkable, or to the best adjacent walkable tile
-/// (ordered by `(cost, goal.y, goal.x)`) when `target` is unwalkable (e.g., breached `HullWall`).
-pub fn find_path_to_work_target(
+/// Species-aware variant of `find_path_to_work_target`.
+pub fn find_path_to_work_target_for_species(
     grid: &ShipInteriorGrid,
     start: GridPos,
     target: GridPos,
     config: &CrewSimConfig,
+    species: Option<&SpeciesDef>,
 ) -> Option<Vec<GridPos>> {
     let target_tile = grid.get(target.x(), target.y())?;
     if is_tile_walkable(target_tile) {
-        return find_crew_path(grid, start, target, true, config);
+        return find_crew_path_for_species(grid, start, target, true, config, species);
     }
 
     let (width, height) = valid_grid_dimensions(grid)?;
@@ -281,7 +422,8 @@ pub fn find_path_to_work_target(
             continue;
         };
         let goal = GridPos(nx as u16, ny as u16);
-        let Some((path, cost)) = find_crew_path_with_cost(grid, start, goal, true, config) else {
+        let Some((path, cost)) = find_crew_path_with_cost(grid, start, goal, true, config, species)
+        else {
             continue;
         };
         let replace = match &best {
@@ -297,15 +439,24 @@ pub fn find_path_to_work_target(
     best.map(|(_, _, path)| path)
 }
 
-/// Computes the deterministic A* path for a `CrewOrder` from `start` on `grid`.
-///
-/// Returns `Some(Vec::new())` when already in position or for non-movement orders,
-/// or `None` if the target tile is invalid or unreachable.
-pub fn compute_crew_order_path(
+/// Finds a deterministic A* path to `target` if walkable, or to the best adjacent walkable tile
+/// (ordered by `(cost, goal.y, goal.x)`) when `target` is unwalkable (e.g., breached `HullWall`).
+pub fn find_path_to_work_target(
+    grid: &ShipInteriorGrid,
+    start: GridPos,
+    target: GridPos,
+    config: &CrewSimConfig,
+) -> Option<Vec<GridPos>> {
+    find_path_to_work_target_for_species(grid, start, target, config, None)
+}
+
+/// Species-aware variant of `compute_crew_order_path`.
+pub fn compute_crew_order_path_for_species(
     grid: &ShipInteriorGrid,
     start: GridPos,
     order: &CrewOrder,
     config: &CrewSimConfig,
+    species: Option<&SpeciesDef>,
 ) -> Option<Vec<GridPos>> {
     match *order {
         CrewOrder::FollowDepartmentStance | CrewOrder::TreatPatient(_) => Some(Vec::new()),
@@ -315,7 +466,7 @@ pub fn compute_crew_order_path(
             if start == target {
                 Some(Vec::new())
             } else {
-                find_crew_path(grid, start, target, true, config)
+                find_crew_path_for_species(grid, start, target, true, config, species)
             }
         }
         CrewOrder::RepairTile { x, y } | CrewOrder::FightFire { x, y } => {
@@ -326,10 +477,23 @@ pub fn compute_crew_order_path(
             {
                 Some(Vec::new())
             } else {
-                find_path_to_work_target(grid, start, target, config)
+                find_path_to_work_target_for_species(grid, start, target, config, species)
             }
         }
     }
+}
+
+/// Computes the deterministic A* path for a `CrewOrder` from `start` on `grid`.
+///
+/// Returns `Some(Vec::new())` when already in position or for non-movement orders,
+/// or `None` if the target tile is invalid or unreachable.
+pub fn compute_crew_order_path(
+    grid: &ShipInteriorGrid,
+    start: GridPos,
+    order: &CrewOrder,
+    config: &CrewSimConfig,
+) -> Option<Vec<GridPos>> {
+    compute_crew_order_path_for_species(grid, start, order, config, None)
 }
 
 fn path_is_still_walkable(grid: &ShipInteriorGrid, path: &[GridPos]) -> bool {
@@ -339,6 +503,7 @@ fn path_is_still_walkable(grid: &ShipInteriorGrid, path: &[GridPos]) -> bool {
             .all(|pos| grid.get(pos.x(), pos.y()).is_some_and(is_tile_walkable))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn advance_movement_toward(
     grid: &ShipInteriorGrid,
     loc: &mut CrewLocation,
@@ -347,6 +512,8 @@ fn advance_movement_toward(
     allow_adjacent_if_blocked: bool,
     dt_secs: f32,
     config: &CrewSimConfig,
+    species: Option<&SpeciesDef>,
+    modifiers: CrewStatModifiers,
 ) {
     let target_walkable = grid
         .get(target.x(), target.y())
@@ -361,9 +528,9 @@ fn advance_movement_toward(
 
     if !path_endpoint_matches || !path_is_still_walkable(grid, &loc.path) {
         let new_path = if allow_adjacent_if_blocked {
-            find_path_to_work_target(grid, loc.tile, target, config)
+            find_path_to_work_target_for_species(grid, loc.tile, target, config, species)
         } else {
-            find_crew_path(grid, loc.tile, target, true, config)
+            find_crew_path_for_species(grid, loc.tile, target, true, config, species)
         };
         let Some(new_path) = new_path else {
             loc.path.clear();
@@ -382,7 +549,7 @@ fn advance_movement_toward(
     }
 
     *exertion = CrewExertion::Moving;
-    let speed = sanitize_nonneg(config.move_tiles_per_sec);
+    let speed = sanitize_nonneg(config.move_tiles_per_sec) * modifiers.move_speed_mult;
     if speed <= 0.0 {
         return;
     }
@@ -405,6 +572,7 @@ fn advance_movement_toward(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_crew_order(
     grid: &mut ShipInteriorGrid,
     member: &mut CrewMember,
@@ -412,6 +580,8 @@ fn step_crew_order(
     exertion: &mut CrewExertion,
     dt_secs: f32,
     config: &CrewSimConfig,
+    species: Option<&SpeciesDef>,
+    modifiers: CrewStatModifiers,
 ) {
     match member.current_order {
         CrewOrder::FollowDepartmentStance | CrewOrder::TreatPatient(_) => {
@@ -431,7 +601,9 @@ fn step_crew_order(
                 reset_to_idle(member, loc, exertion);
                 return;
             }
-            advance_movement_toward(grid, loc, exertion, target, false, dt_secs, config);
+            advance_movement_toward(
+                grid, loc, exertion, target, false, dt_secs, config, species, modifiers,
+            );
             if loc.tile == target {
                 reset_to_idle(member, loc, exertion);
             }
@@ -461,7 +633,9 @@ fn step_crew_order(
                 || (!target_walkable && manhattan_distance(loc.tile, target) == 1);
             if !in_position {
                 loc.work_progress = 0.0;
-                advance_movement_toward(grid, loc, exertion, target, true, dt_secs, config);
+                advance_movement_toward(
+                    grid, loc, exertion, target, true, dt_secs, config, species, modifiers,
+                );
                 return;
             }
 
@@ -472,13 +646,14 @@ fn step_crew_order(
             if let Some(tile) = grid.get_mut(x, y) {
                 tile.breach_severity = sanitize_nonneg(tile.breach_severity);
                 if tile.breach_severity > 0.0 {
-                    let next = (tile.breach_severity
-                        - sanitize_nonneg(config.breach_repair_rate_per_sec) * dt_secs)
-                        .max(0.0);
+                    let rate = sanitize_nonneg(config.breach_repair_rate_per_sec)
+                        * modifiers.work_rate_mult;
+                    let next = (tile.breach_severity - rate * dt_secs).max(0.0);
                     tile.breach_severity = if next < 1e-4 { 0.0 } else { next };
                 } else if tile.kind.supports_conduit() && !tile.conduit_intact {
-                    loc.work_progress = sanitize_nonneg(loc.work_progress)
-                        + sanitize_nonneg(config.conduit_repair_rate_per_sec) * dt_secs;
+                    let rate = sanitize_nonneg(config.conduit_repair_rate_per_sec)
+                        * modifiers.work_rate_mult;
+                    loc.work_progress = sanitize_nonneg(loc.work_progress) + rate * dt_secs;
                     if loc.work_progress >= 1.0 {
                         tile.conduit_intact = true;
                         loc.work_progress = 0.0;
@@ -513,7 +688,9 @@ fn step_crew_order(
             let in_position = loc.tile == target
                 || (!target_walkable && manhattan_distance(loc.tile, target) == 1);
             if !in_position {
-                advance_movement_toward(grid, loc, exertion, target, true, dt_secs, config);
+                advance_movement_toward(
+                    grid, loc, exertion, target, true, dt_secs, config, species, modifiers,
+                );
                 return;
             }
 
@@ -523,9 +700,9 @@ fn step_crew_order(
 
             if let Some(tile) = grid.get_mut(x, y) {
                 let current_fire = sanitize_pct(tile.fire_intensity);
-                let next = (current_fire
-                    - sanitize_nonneg(config.fire_fight_rate_per_sec) * dt_secs)
-                    .max(0.0);
+                let rate = sanitize_nonneg(config.fire_fight_rate_per_sec)
+                    * modifiers.firefighting_rate_mult;
+                let next = (current_fire - rate * dt_secs).max(0.0);
                 tile.fire_intensity = if next < 1e-4 { 0.0 } else { next };
                 if tile.fire_intensity == 0.0 {
                     reset_to_idle(member, loc, exertion);
@@ -535,15 +712,18 @@ fn step_crew_order(
     }
 }
 
-/// Applies one deterministic substep of local O2 consumption and low-O2 / fire health damage
-/// for a single active (`health > 0.0`) crew member.
-pub fn step_crew_o2_and_health(
+/// Applies one deterministic substep of species-aware respiration, byproduct emission,
+/// hypoxia/toxic/fire health damage, and `max_health` clamping for an active (`health > 0.0`) crew member.
+#[allow(clippy::too_many_arguments)]
+pub fn step_crew_respiration_and_health(
     grid: &mut ShipInteriorGrid,
     member: &mut CrewMember,
     loc: &CrewLocation,
     exertion: CrewExertion,
     dt_secs: f32,
     config: &CrewSimConfig,
+    species: Option<&SpeciesDef>,
+    modifiers: CrewStatModifiers,
 ) {
     if !dt_secs.is_finite() || dt_secs <= 0.0 {
         return;
@@ -552,31 +732,58 @@ pub fn step_crew_o2_and_health(
         return;
     }
 
+    let mods = modifiers.clamped();
+    let max_hp = effective_crew_max_health(member, species, mods);
+    member.max_health = max_hp;
+
     if !member.health.is_finite() || member.health <= 0.0 {
         member.health = 0.0;
         return;
     }
+    member.health = member.health.clamp(0.0, max_hp);
 
     let Some(tile) = grid.get_mut(loc.tile.x(), loc.tile.y()) else {
         return;
     };
 
-    let drain_rate = match exertion {
+    let base_drain_rate = match exertion {
         CrewExertion::Idle => config.idle_o2_drain_per_sec,
         CrewExertion::Moving => config.moving_o2_drain_per_sec,
         CrewExertion::Working => config.working_o2_drain_per_sec,
         CrewExertion::FightingFire => config.fighting_fire_o2_drain_per_sec,
     };
-    let current_o2 = sanitize_pct(tile.gas_pct("oxygen"));
-    let drain = sanitize_nonneg(drain_rate) * dt_secs;
-    let next_o2 = sanitize_pct(current_o2 - drain);
-    tile.set_gas_pct("oxygen", next_o2);
+
+    let breathable: Option<(&str, f32)> = match species {
+        Some(spec) => spec
+            .breathable_gas
+            .as_ref()
+            .map(|b| (b.gas_id.as_str(), b.min_safe_pct)),
+        None => Some(("oxygen", config.low_o2_threshold_pct)),
+    };
 
     let mut health_loss = 0.0_f32;
-    let low_o2_threshold = sanitize_pct(config.low_o2_threshold_pct);
-    if low_o2_threshold > 0.0 && next_o2 < low_o2_threshold {
-        let deficit_ratio = ((low_o2_threshold - next_o2) / low_o2_threshold).clamp(0.0, 1.0);
-        health_loss += sanitize_nonneg(config.hypoxia_damage_per_sec) * deficit_ratio * dt_secs;
+    if let Some((gas_id, min_safe_pct)) = breathable {
+        let current_pct = sanitize_pct(tile.gas_pct(gas_id));
+        let drain = sanitize_nonneg(base_drain_rate) * mods.gas_consumption_mult * dt_secs;
+        let next_pct = sanitize_pct(current_pct - drain);
+        tile.set_gas_pct(gas_id, next_pct);
+
+        let threshold = sanitize_pct(min_safe_pct);
+        if threshold > 0.0 && next_pct < threshold {
+            let deficit_ratio = ((threshold - next_pct) / threshold).clamp(0.0, 1.0);
+            health_loss += sanitize_nonneg(config.hypoxia_damage_per_sec) * deficit_ratio * dt_secs;
+        }
+    }
+
+    if let Some(spec) = species {
+        for toxic in &spec.toxic_gases {
+            let max_safe = sanitize_pct(toxic.max_safe_pct);
+            let current_pct = sanitize_pct(tile.gas_pct(&toxic.gas_id));
+            if current_pct > max_safe && max_safe < 100.0 {
+                let excess_ratio = ((current_pct - max_safe) / (100.0 - max_safe)).clamp(0.0, 1.0);
+                health_loss += sanitize_nonneg(toxic.damage_per_sec) * excess_ratio * dt_secs;
+            }
+        }
     }
 
     let fire = sanitize_pct(tile.fire_intensity);
@@ -585,19 +792,54 @@ pub fn step_crew_o2_and_health(
             sanitize_nonneg(config.fire_damage_at_max_per_sec) * (fire / 100.0) * dt_secs;
     }
 
-    if health_loss > 0.0 {
-        member.health = (member.health - health_loss).clamp(0.0, 100.0);
+    let scaled_loss = health_loss * mods.hazard_damage_mult;
+    if scaled_loss > 0.0 {
+        member.health = (member.health - scaled_loss).clamp(0.0, max_hp);
+    }
+
+    if member.health > 0.0
+        && let Some(spec) = species
+        && let Some(byproduct) = &spec.respiratory_byproduct
+    {
+        let emit = sanitize_nonneg(byproduct.emission_rate_per_sec) * dt_secs;
+        if emit > 0.0 {
+            let current = sanitize_pct(tile.gas_pct(&byproduct.gas_id));
+            tile.set_gas_pct(&byproduct.gas_id, sanitize_pct(current + emit));
+        }
     }
 }
 
-/// Advances all crew simulation (O2 drain, hazard health damage, and order execution)
-/// for one deterministic substep on a single ship.
+/// Applies one deterministic substep of local O2 consumption and low-O2 / fire health damage
+/// for a single active (`health > 0.0`) crew member using default Human/config parameters.
+pub fn step_crew_o2_and_health(
+    grid: &mut ShipInteriorGrid,
+    member: &mut CrewMember,
+    loc: &CrewLocation,
+    exertion: CrewExertion,
+    dt_secs: f32,
+    config: &CrewSimConfig,
+) {
+    step_crew_respiration_and_health(
+        grid,
+        member,
+        loc,
+        exertion,
+        dt_secs,
+        config,
+        None,
+        CrewStatModifiers::default(),
+    );
+}
+
+/// Advances all crew simulation (respiration, byproduct emission, hazard health damage,
+/// and species/trait-scaled order execution) for one deterministic substep on a single ship.
 pub fn step_crew_on_ship(
     grid: &mut ShipInteriorGrid,
     ship_pid: Option<PersistentId>,
     crew: &mut [(&mut CrewMember, &mut CrewLocation, &mut CrewExertion)],
     dt_secs: f32,
     config: &CrewSimConfig,
+    species_defs: Option<&HashMap<String, SpeciesDef>>,
 ) {
     if !dt_secs.is_finite() || dt_secs <= 0.0 {
         return;
@@ -613,6 +855,11 @@ pub fn step_crew_on_ship(
         if loc.ship_id != ship_pid {
             continue;
         }
+        let species = species_defs.and_then(|map| map.get(&member.species_id));
+        let modifiers = resolve_crew_modifiers(species, &member.traits, &config.trait_modifiers);
+        let max_hp = effective_crew_max_health(member, species, modifiers);
+        member.max_health = max_hp;
+
         if !member.health.is_finite() || member.health <= 0.0 {
             member.health = 0.0;
             loc.path.clear();
@@ -621,12 +868,18 @@ pub fn step_crew_on_ship(
             **exertion = CrewExertion::Idle;
             continue;
         }
-        step_crew_order(grid, member, loc, exertion, dt_secs, config);
-        step_crew_o2_and_health(grid, member, loc, **exertion, dt_secs, config);
+        member.health = member.health.clamp(0.0, max_hp);
+
+        step_crew_order(
+            grid, member, loc, exertion, dt_secs, config, species, modifiers,
+        );
+        step_crew_respiration_and_health(
+            grid, member, loc, **exertion, dt_secs, config, species, modifiers,
+        );
     }
 }
 
-/// Unified `FixedUpdate` interior simulation system running Life Support, crew actions/O2/health,
+/// Unified `FixedUpdate` interior simulation system running Life Support, crew actions/respiration/health,
 /// and atmosphere/fire cellular automata in lockstep deterministic substeps scaled by `SimClock`.
 #[allow(clippy::too_many_arguments)]
 pub fn interior_simulation_system(
@@ -648,6 +901,7 @@ pub fn interior_simulation_system(
         return;
     };
     let gas_defs = registry.as_deref().map(|r| &r.gases);
+    let species_defs = registry.as_deref().map(|r| &r.species);
 
     let mut subs_by_ship: HashMap<PersistentId, Vec<&Submodule>> = HashMap::new();
     for sub in &submodules {
@@ -681,6 +935,7 @@ pub fn interior_simulation_system(
                     &mut ship_crew_refs,
                     step_dt,
                     &crew_config,
+                    species_defs,
                 );
                 step_atmosphere_and_fire(&mut grid, step_dt, &atmo_config, gas_defs);
             }

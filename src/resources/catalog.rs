@@ -1,7 +1,8 @@
 //! RON catalog definitions, cross-reference validation, and asset path enforcement.
 
 use crate::components::{
-    GridPos, GridSize, HardpointSlotType, HullClass, SubmoduleCategory, TileKind,
+    CrewStatModifiers, GridPos, GridSize, HardpointSlotType, HullClass, MAX_CREW_STAT_MULT,
+    MIN_CREW_NONNEG_MULT, MIN_CREW_POSITIVE_MULT, SubmoduleCategory, TileKind,
 };
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,8 @@ pub enum DataLoadError {
     },
     /// Gas definition has an invalid identifier or parameters.
     InvalidGasDefinition { gas_id: String, reason: String },
+    /// Species definition has an invalid identifier, silhouette, gas threshold, or modifier.
+    InvalidSpeciesDefinition { species_id: String, reason: String },
     /// Submodule or other item referenced an unknown gas ID.
     UnknownGas {
         item_kind: &'static str,
@@ -116,6 +119,9 @@ impl fmt::Display for DataLoadError {
             } => write!(f, "invalid submodule definition `{submodule_id}`: {reason}"),
             Self::InvalidGasDefinition { gas_id, reason } => {
                 write!(f, "invalid gas definition `{gas_id}`: {reason}")
+            }
+            Self::InvalidSpeciesDefinition { species_id, reason } => {
+                write!(f, "invalid species definition `{species_id}`: {reason}")
             }
             Self::UnknownGas {
                 item_kind,
@@ -218,6 +224,51 @@ pub struct GasDef {
     pub diffusion_rate_mult: f32,
 }
 
+/// Breathable gas requirements for a crew species in `species.ron`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct BreathableGasSpec {
+    pub gas_id: String,
+    pub min_safe_pct: f32,
+}
+
+fn default_toxic_damage_per_sec() -> f32 {
+    8.0
+}
+
+/// Toxic gas hazard threshold and damage rate for a crew species in `species.ron`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ToxicGasSpec {
+    pub gas_id: String,
+    pub max_safe_pct: f32,
+    #[serde(default = "default_toxic_damage_per_sec")]
+    pub damage_per_sec: f32,
+}
+
+/// Optional atmospheric gas emitted by a living crew member onto their occupied `ShipTile`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct GasByproductSpec {
+    pub gas_id: String,
+    pub emission_rate_per_sec: f32,
+}
+
+/// Crew species specification loaded from `species.ron` (ADR-005).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SpeciesDef {
+    pub id: String,
+    pub display_name: String,
+    pub silhouette_id: String,
+    #[serde(default)]
+    pub breathable_gas: Option<BreathableGasSpec>,
+    #[serde(default)]
+    pub toxic_gases: Vec<ToxicGasSpec>,
+    #[serde(default)]
+    pub respiratory_byproduct: Option<GasByproductSpec>,
+    #[serde(default)]
+    pub modifiers: CrewStatModifiers,
+    #[serde(default)]
+    pub default_traits: Vec<String>,
+}
+
 /// Submodule specification loaded from `submodules.ron`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct SubmoduleDef {
@@ -244,13 +295,14 @@ pub struct SubmoduleDef {
     pub sprite_path: Option<String>,
 }
 
-/// Validated in-memory catalog of manufacturers, hulls, submodules, and gases.
+/// Validated in-memory catalog of manufacturers, hulls, submodules, gases, and species.
 #[derive(Resource, Debug, Clone, Default)]
 pub struct DataRegistry {
     pub manufacturers: HashMap<String, ManufacturerDef>,
     pub hulls: HashMap<String, HullDef>,
     pub submodules: HashMap<String, SubmoduleDef>,
     pub gases: HashMap<String, GasDef>,
+    pub species: HashMap<String, SpeciesDef>,
 }
 
 impl DataRegistry {
@@ -270,23 +322,26 @@ impl DataRegistry {
         Self::load_from_dir_unvalidated_root(Path::new(dir))
     }
 
-    /// Loads and validates `manufacturers.ron`, `hulls.ron`, `submodules.ron`, and `gases.ron`
-    /// from `dir`, verifying exact on-disk filename casing for each catalog file.
+    /// Loads and validates `manufacturers.ron`, `hulls.ron`, `submodules.ron`, `gases.ron`,
+    /// and `species.ron` from `dir`, verifying exact on-disk filename casing for each catalog file.
     pub fn load_from_dir_unvalidated_root(dir: &Path) -> Result<Self, DataLoadError> {
         let mfg_ron = read_exact_filename(dir, "manufacturers.ron")?;
         let hulls_ron = read_exact_filename(dir, "hulls.ron")?;
         let subs_ron = read_exact_filename(dir, "submodules.ron")?;
         let gases_ron = read_exact_filename(dir, "gases.ron")?;
-        Self::from_ron_strs(&mfg_ron, &hulls_ron, &subs_ron, &gases_ron)
+        let species_ron = read_exact_filename(dir, "species.ron")?;
+        Self::from_ron_strs(&mfg_ron, &hulls_ron, &subs_ron, &gases_ron, &species_ron)
     }
 
     /// Parses and validates all catalog tables from RON strings, enforcing ADR-003
-    /// manufacturer specialization, ADR-004 gas references, and Cross-Platform Invariant 1 asset paths.
+    /// manufacturer specialization, ADR-004 gas references, ADR-005 species definitions,
+    /// and Cross-Platform Invariant 1 asset paths.
     pub fn from_ron_strs(
         manufacturers_ron: &str,
         hulls_ron: &str,
         submodules_ron: &str,
         gases_ron: &str,
+        species_ron: &str,
     ) -> Result<Self, DataLoadError> {
         let mfg_list: Vec<ManufacturerDef> =
             ron::from_str(manufacturers_ron).map_err(|err| DataLoadError::ParseError {
@@ -308,17 +363,24 @@ impl DataRegistry {
                 file: "gases.ron".to_string(),
                 message: err.to_string(),
             })?;
+        let species_list: Vec<SpeciesDef> =
+            ron::from_str(species_ron).map_err(|err| DataLoadError::ParseError {
+                file: "species.ron".to_string(),
+                message: err.to_string(),
+            })?;
 
         let manufacturers = build_manufacturer_map(mfg_list)?;
         let gases = build_gas_map(gas_list)?;
         let submodules = build_and_validate_submodules(submodule_list, &manufacturers, &gases)?;
         let hulls = build_and_validate_hulls(hull_list, &manufacturers, &submodules)?;
+        let species = build_and_validate_species(species_list, &gases)?;
 
         Ok(Self {
             manufacturers,
             hulls,
             submodules,
             gases,
+            species,
         })
     }
 
@@ -341,6 +403,11 @@ impl DataRegistry {
     pub fn gas(&self, id: &str) -> Option<&GasDef> {
         self.gases.get(id)
     }
+
+    /// Looks up a species definition by ID.
+    pub fn species(&self, id: &str) -> Option<&SpeciesDef> {
+        self.species.get(id)
+    }
 }
 
 fn build_manufacturer_map(
@@ -361,6 +428,157 @@ fn build_manufacturer_map(
             });
         }
         map.insert(mfg.id.clone(), mfg);
+    }
+    Ok(map)
+}
+
+fn validate_species_gas_ref(
+    species_id: &str,
+    gas_id: &str,
+    gases: &HashMap<String, GasDef>,
+) -> Result<(), DataLoadError> {
+    if !gases.contains_key(gas_id) {
+        return Err(DataLoadError::UnknownGas {
+            item_kind: "species",
+            item_id: species_id.to_string(),
+            gas_id: gas_id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_species_pct(
+    species_id: &str,
+    field_name: &str,
+    gas_id: &str,
+    pct: f32,
+) -> Result<(), DataLoadError> {
+    if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+        return Err(DataLoadError::InvalidSpeciesDefinition {
+            species_id: species_id.to_string(),
+            reason: format!("{field_name} for gas `{gas_id}` must be finite and in [0.0, 100.0]"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_species_modifiers(
+    species_id: &str,
+    modifiers: &CrewStatModifiers,
+) -> Result<(), DataLoadError> {
+    let checks = [
+        ("move_speed_mult", modifiers.move_speed_mult, false),
+        ("gas_consumption_mult", modifiers.gas_consumption_mult, true),
+        ("work_rate_mult", modifiers.work_rate_mult, false),
+        (
+            "firefighting_rate_mult",
+            modifiers.firefighting_rate_mult,
+            false,
+        ),
+        ("hazard_damage_mult", modifiers.hazard_damage_mult, true),
+        ("max_health_mult", modifiers.max_health_mult, false),
+    ];
+    for (field, value, allow_zero) in checks {
+        let min_bound = if allow_zero {
+            MIN_CREW_NONNEG_MULT
+        } else {
+            MIN_CREW_POSITIVE_MULT
+        };
+        if !value.is_finite() || value < min_bound || value > MAX_CREW_STAT_MULT {
+            return Err(DataLoadError::InvalidSpeciesDefinition {
+                species_id: species_id.to_string(),
+                reason: format!(
+                    "modifier `{field}` must be finite and in [{min_bound}, {MAX_CREW_STAT_MULT}]"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn build_and_validate_species(
+    list: Vec<SpeciesDef>,
+    gases: &HashMap<String, GasDef>,
+) -> Result<HashMap<String, SpeciesDef>, DataLoadError> {
+    let mut map = HashMap::with_capacity(list.len());
+    for species in list {
+        if species.id.is_empty() {
+            return Err(DataLoadError::InvalidSpeciesDefinition {
+                species_id: String::new(),
+                reason: "species id must not be empty".to_string(),
+            });
+        }
+        if map.contains_key(&species.id) {
+            return Err(DataLoadError::DuplicateId {
+                kind: "species",
+                id: species.id,
+            });
+        }
+        if species.display_name.trim().is_empty() {
+            return Err(DataLoadError::InvalidSpeciesDefinition {
+                species_id: species.id.clone(),
+                reason: "display_name must not be empty".to_string(),
+            });
+        }
+        if species.silhouette_id.trim().is_empty() {
+            return Err(DataLoadError::InvalidSpeciesDefinition {
+                species_id: species.id.clone(),
+                reason: "silhouette_id must not be empty".to_string(),
+            });
+        }
+
+        if let Some(breathable) = &species.breathable_gas {
+            validate_species_gas_ref(&species.id, &breathable.gas_id, gases)?;
+            validate_species_pct(
+                &species.id,
+                "breathable_gas.min_safe_pct",
+                &breathable.gas_id,
+                breathable.min_safe_pct,
+            )?;
+        }
+
+        let mut seen_toxic = HashSet::new();
+        for toxic in &species.toxic_gases {
+            validate_species_gas_ref(&species.id, &toxic.gas_id, gases)?;
+            if !seen_toxic.insert(toxic.gas_id.as_str()) {
+                return Err(DataLoadError::InvalidSpeciesDefinition {
+                    species_id: species.id.clone(),
+                    reason: format!("duplicate toxic_gases entry for gas `{}`", toxic.gas_id),
+                });
+            }
+            validate_species_pct(
+                &species.id,
+                "toxic_gases.max_safe_pct",
+                &toxic.gas_id,
+                toxic.max_safe_pct,
+            )?;
+            if !toxic.damage_per_sec.is_finite() || toxic.damage_per_sec < 0.0 {
+                return Err(DataLoadError::InvalidSpeciesDefinition {
+                    species_id: species.id.clone(),
+                    reason: format!(
+                        "toxic_gases.damage_per_sec for gas `{}` must be finite and >= 0.0",
+                        toxic.gas_id
+                    ),
+                });
+            }
+        }
+
+        if let Some(byproduct) = &species.respiratory_byproduct {
+            validate_species_gas_ref(&species.id, &byproduct.gas_id, gases)?;
+            if !byproduct.emission_rate_per_sec.is_finite() || byproduct.emission_rate_per_sec < 0.0
+            {
+                return Err(DataLoadError::InvalidSpeciesDefinition {
+                    species_id: species.id.clone(),
+                    reason: format!(
+                        "respiratory_byproduct.emission_rate_per_sec for gas `{}` must be finite and >= 0.0",
+                        byproduct.gas_id
+                    ),
+                });
+            }
+        }
+
+        validate_species_modifiers(&species.id, &species.modifiers)?;
+        map.insert(species.id.clone(), species);
     }
     Ok(map)
 }

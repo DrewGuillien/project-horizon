@@ -7,8 +7,8 @@ use crate::components::{
     CrewExertion, CrewLocation, CrewMember, CrewOrder, GridPos, PersistentId, ShipInteriorGrid,
     TileKind,
 };
-use crate::resources::SimClock;
-use crate::systems::crew::{CrewSimConfig, compute_crew_order_path};
+use crate::resources::{DataRegistry, SimClock, SpeciesDef};
+use crate::systems::crew::{CrewSimConfig, compute_crew_order_path_for_species};
 use bevy::prelude::*;
 
 /// System set in `Update` where `SimPlugin` applies queued player/playtester commands.
@@ -196,16 +196,17 @@ pub fn apply_dev_hazard_commands_system(
     }
 }
 
-/// Applies an `AssignCrewOrder` command to a living `CrewMember` on `grid`,
-/// immediately updating `current_order` and precomputing `loc.path` so paths
+/// Applies an `AssignCrewOrder` command to a living `CrewMember` on `grid` using `species`
+/// hazard rules, immediately updating `current_order` and precomputing `loc.path` so paths
 /// render cleanly even while `SimClock.paused == true`.
-pub fn apply_assign_crew_order(
+pub fn apply_assign_crew_order_for_species(
     grid: &ShipInteriorGrid,
     member: &mut CrewMember,
     loc: &mut CrewLocation,
     exertion: &mut CrewExertion,
     order: &CrewOrder,
     config: &CrewSimConfig,
+    species: Option<&SpeciesDef>,
 ) -> bool {
     if !member.health.is_finite() || member.health <= 0.0 {
         return false;
@@ -229,7 +230,8 @@ pub fn apply_assign_crew_order(
             member.current_order = order.clone();
             loc.move_progress = 0.0;
             loc.work_progress = 0.0;
-            loc.path = compute_crew_order_path(grid, loc.tile, order, config).unwrap_or_default();
+            loc.path = compute_crew_order_path_for_species(grid, loc.tile, order, config, species)
+                .unwrap_or_default();
             true
         }
         CrewOrder::TreatPatient(patient_id) => {
@@ -242,10 +244,25 @@ pub fn apply_assign_crew_order(
     }
 }
 
+/// Applies an `AssignCrewOrder` command to a living `CrewMember` on `grid`,
+/// immediately updating `current_order` and precomputing `loc.path` so paths
+/// render cleanly even while `SimClock.paused == true`.
+pub fn apply_assign_crew_order(
+    grid: &ShipInteriorGrid,
+    member: &mut CrewMember,
+    loc: &mut CrewLocation,
+    exertion: &mut CrewExertion,
+    order: &CrewOrder,
+    config: &CrewSimConfig,
+) -> bool {
+    apply_assign_crew_order_for_species(grid, member, loc, exertion, order, config, None)
+}
+
 /// Consumes `AssignCrewOrder` messages and updates matching `CrewMember` and `CrewLocation` state.
 pub fn apply_assign_crew_order_system(
     mut commands: MessageReader<AssignCrewOrder>,
     config: Res<CrewSimConfig>,
+    registry: Option<Res<DataRegistry>>,
     ships: Query<(&PersistentId, &ShipInteriorGrid)>,
     mut crew: Query<(&mut CrewMember, &mut CrewLocation, &mut CrewExertion)>,
 ) {
@@ -256,13 +273,17 @@ pub fn apply_assign_crew_order_system(
         let Some((_, grid)) = ships.iter().find(|(pid, _)| **pid == loc.ship_id) else {
             continue;
         };
-        apply_assign_crew_order(
+        let species = registry
+            .as_deref()
+            .and_then(|r| r.species(&member.species_id));
+        apply_assign_crew_order_for_species(
             grid,
             &mut member,
             &mut loc,
             &mut exertion,
             &cmd.order,
             &config,
+            species,
         );
     }
 }

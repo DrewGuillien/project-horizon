@@ -2,10 +2,11 @@
 
 pub mod catalog;
 
-pub use crate::components::{HullClass, SubmoduleCategory};
+pub use crate::components::{CrewStatModifiers, HullClass, SubmoduleCategory};
 pub use catalog::{
-    BrandSynergy, CrewRecommendation, DataLoadError, DataRegistry, FactoryLoadoutEntry, GasDef,
-    HardpointDef, HullDef, ManufacturerDef, NonMatchingPenalty, SubmoduleDef, validate_asset_path,
+    BrandSynergy, BreathableGasSpec, CrewRecommendation, DataLoadError, DataRegistry,
+    FactoryLoadoutEntry, GasByproductSpec, GasDef, HardpointDef, HullDef, ManufacturerDef,
+    NonMatchingPenalty, SpeciesDef, SubmoduleDef, ToxicGasSpec, validate_asset_path,
 };
 
 use crate::components::PersistentId;
