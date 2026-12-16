@@ -1,8 +1,8 @@
 use bevy::prelude::*;
 use project_horizon::components::{
     AllowedMountKind, CrewMember, CrewOrder, CrewRank, CrewStatModifiers, DamageProfile,
-    Department, DroneBehavior, HardpointSlotType, MountKind, PersistentId, ShipHull,
-    ShipInteriorGrid, ShipTile, Submodule, TileKind, WeaponRole,
+    Department, DroneBehavior, GridPos, GridSize, HardpointMount, HardpointSlotType, MountKind,
+    PersistentId, ShipHull, ShipInteriorGrid, ShipTile, Submodule, TileKind, WeaponRole,
 };
 use project_horizon::resources::{
     BreathableGasSpec, DataLoadError, DataRegistry, GasByproductSpec, HullClass,
@@ -292,6 +292,133 @@ fn crew_member_ron_and_bincode_round_trip_and_legacy_defaults() {
     assert_eq!(migrated.species_id, "human");
     assert_eq!(migrated.max_health, 100.0);
     assert_eq!(migrated.health, 80.0);
+}
+
+#[test]
+fn hardpoint_mount_and_submodule_ron_and_bincode_round_trip_and_legacy_defaults() {
+    let mount = HardpointMount {
+        id: "hp_dorsal_turret".to_string(),
+        slot_type: HardpointSlotType::MediumWeapon,
+        grid_pos: GridPos(4, 3),
+        mount_facing_deg: 90.0,
+        max_swivel_arc_deg: 270.0,
+        allowed_mounts: AllowedMountKind::Turret,
+    };
+
+    let encoded_mount_ron = ron::to_string(&mount).expect("serialize HardpointMount to RON");
+    let decoded_mount_ron: HardpointMount =
+        ron::from_str(&encoded_mount_ron).expect("deserialize HardpointMount from RON");
+    assert_eq!(decoded_mount_ron, mount);
+
+    let mount_bin = bincode::serde::encode_to_vec(&mount, bincode::config::standard())
+        .expect("serialize HardpointMount to bincode");
+    let (decoded_mount_bin, _): (HardpointMount, usize) =
+        bincode::serde::decode_from_slice(&mount_bin, bincode::config::standard())
+            .expect("deserialize HardpointMount from bincode");
+    assert_eq!(decoded_mount_bin, mount);
+
+    let legacy_mount_ron = r#"(
+        id: "hp_legacy",
+        slot_type: SmallWeapon,
+        grid_pos: (2, 1),
+    )"#;
+    let legacy_mount: HardpointMount =
+        ron::from_str(legacy_mount_ron).expect("legacy HardpointMount RON uses defaults");
+    assert_eq!(legacy_mount.id, "hp_legacy");
+    assert_eq!(legacy_mount.slot_type, HardpointSlotType::SmallWeapon);
+    assert_eq!(legacy_mount.grid_pos, GridPos(2, 1));
+    assert_eq!(legacy_mount.mount_facing_deg, 0.0);
+    assert_eq!(legacy_mount.max_swivel_arc_deg, 0.0);
+    assert_eq!(legacy_mount.allowed_mounts, AllowedMountKind::Any);
+
+    let mut gas_generation = HashMap::new();
+    gas_generation.insert("oxygen".to_string(), 0.5);
+    let mut gas_scrubbing = HashMap::new();
+    gas_scrubbing.insert("carbon_dioxide".to_string(), 0.25);
+    let submodule = Submodule {
+        def_id: "helios_autocannon_m".to_string(),
+        display_name: "Helios Medium Autocannon".to_string(),
+        manufacturer_id: "helios_dynamics".to_string(),
+        category: SubmoduleCategory::Weapon,
+        ship_id: PersistentId(101),
+        grid_pos: GridPos(3, 2),
+        footprint: GridSize {
+            width: 1,
+            height: 1,
+        },
+        power_output_mw: 0.0,
+        power_draw_mw: 4.5,
+        gas_generation,
+        gas_scrubbing,
+        supports_automation: true,
+        hardpoint_id: Some("hp_dorsal_turret".to_string()),
+        active: true,
+        health: 95.0,
+    };
+
+    let encoded_sub_ron = ron::to_string(&submodule).expect("serialize Submodule to RON");
+    let decoded_sub_ron: Submodule =
+        ron::from_str(&encoded_sub_ron).expect("deserialize Submodule from RON");
+    assert_eq!(decoded_sub_ron.def_id, "helios_autocannon_m");
+    assert_eq!(decoded_sub_ron.category, SubmoduleCategory::Weapon);
+    assert_eq!(decoded_sub_ron.ship_id, PersistentId(101));
+    assert_eq!(decoded_sub_ron.grid_pos, GridPos(3, 2));
+    assert_eq!(
+        decoded_sub_ron.footprint,
+        GridSize {
+            width: 1,
+            height: 1
+        }
+    );
+    assert_eq!(decoded_sub_ron.power_draw_mw, 4.5);
+    assert_eq!(decoded_sub_ron.gas_generation.get("oxygen"), Some(&0.5));
+    assert_eq!(
+        decoded_sub_ron.gas_scrubbing.get("carbon_dioxide"),
+        Some(&0.25)
+    );
+    assert!(decoded_sub_ron.supports_automation);
+    assert_eq!(
+        decoded_sub_ron.hardpoint_id,
+        Some("hp_dorsal_turret".to_string())
+    );
+    assert!(decoded_sub_ron.active);
+    assert_eq!(decoded_sub_ron.health, 95.0);
+
+    let sub_bin = bincode::serde::encode_to_vec(&submodule, bincode::config::standard())
+        .expect("serialize Submodule to bincode");
+    let (decoded_sub_bin, _): (Submodule, usize) =
+        bincode::serde::decode_from_slice(&sub_bin, bincode::config::standard())
+            .expect("deserialize Submodule from bincode");
+    assert_eq!(decoded_sub_bin.def_id, "helios_autocannon_m");
+    assert_eq!(decoded_sub_bin.ship_id, PersistentId(101));
+    assert!(decoded_sub_bin.supports_automation);
+    assert_eq!(
+        decoded_sub_bin.hardpoint_id,
+        Some("hp_dorsal_turret".to_string())
+    );
+    assert_eq!(decoded_sub_bin.health, 95.0);
+
+    let legacy_sub_ron = r#"(
+        def_id: "aegis_reactor_s1",
+        display_name: "Aegis S1 Reactor",
+        manufacturer_id: "aegis_shipworks",
+        category: Reactor,
+        ship_id: (1),
+        grid_pos: (1, 1),
+        footprint: (width: 2, height: 2),
+        power_output_mw: 20.0,
+        power_draw_mw: 0.0,
+        gas_generation: {},
+        gas_scrubbing: {},
+        active: true,
+        health: 100.0,
+    )"#;
+    let legacy_sub: Submodule =
+        ron::from_str(legacy_sub_ron).expect("legacy Submodule RON without Phase 2 fields");
+    assert_eq!(legacy_sub.def_id, "aegis_reactor_s1");
+    assert_eq!(legacy_sub.category, SubmoduleCategory::Reactor);
+    assert!(!legacy_sub.supports_automation);
+    assert!(legacy_sub.hardpoint_id.is_none());
 }
 
 #[test]
@@ -1264,7 +1391,7 @@ fn catalog_rejects_hardpoint_mount_and_slot_mismatches_and_phase2_automation() {
     .expect_err("Fixed weapon in Turret-only hardpoint must fail");
     assert!(matches!(err, DataLoadError::InvalidHullDefinition { .. }));
 
-    // 5. Weapon without hardpoint_id or with unknown hardpoint_id must fail.
+    // 5a. Weapon without hardpoint_id must fail.
     let missing_hp_hull = fixed_only_hull.replace(
         r#"(submodule_id: "test_turret", grid_pos: (2, 1), hardpoint_id: Some("hp_nose")),"#,
         r#"(submodule_id: "test_fixed_s", grid_pos: (2, 1)),"#,
@@ -1278,6 +1405,96 @@ fn catalog_rejects_hardpoint_mount_and_slot_mismatches_and_phase2_automation() {
     )
     .expect_err("Weapon factory_loadout without hardpoint_id must fail");
     assert!(matches!(err, DataLoadError::InvalidHullDefinition { .. }));
+
+    // 5b. Weapon referencing an unknown hardpoint_id must fail.
+    let unknown_hp_hull = fixed_only_hull.replace(
+        r#"(submodule_id: "test_turret", grid_pos: (2, 1), hardpoint_id: Some("hp_nose")),"#,
+        r#"(submodule_id: "test_fixed_s", grid_pos: (2, 1), hardpoint_id: Some("hp_missing")),"#,
+    );
+    let err = DataRegistry::from_ron_strs(
+        mfgs,
+        &unknown_hp_hull,
+        &small_fixed_sub,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+    )
+    .expect_err("Weapon referencing unknown hardpoint_id must fail");
+    assert!(matches!(
+        err,
+        DataLoadError::InvalidHullDefinition { ref reason, .. }
+            if reason.contains("unknown hardpoint")
+    ));
+
+    // 5c. Duplicate hardpoint_id linking (two Weapons bound to the same hardpoint_id) must fail.
+    let duplicate_hp_hull = fixed_only_hull.replace(
+        r#"(submodule_id: "test_turret", grid_pos: (2, 1), hardpoint_id: Some("hp_nose")),"#,
+        r#"(submodule_id: "test_fixed_s", grid_pos: (1, 1), hardpoint_id: Some("hp_nose")),
+                (submodule_id: "test_fixed_s", grid_pos: (2, 1), hardpoint_id: Some("hp_nose")),"#,
+    );
+    let err = DataRegistry::from_ron_strs(
+        mfgs,
+        &duplicate_hp_hull,
+        &small_fixed_sub,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+    )
+    .expect_err("duplicate hardpoint_id linking must fail");
+    assert!(matches!(
+        err,
+        DataLoadError::InvalidHullDefinition { ref reason, .. }
+            if reason.contains("linked by multiple submodules")
+    ));
+
+    // 5d. Non-Weapon submodule specifying a hardpoint_id must fail.
+    let helm_sub = r#"[
+        (
+            id: "test_helm",
+            display_name: "Test Helm",
+            manufacturer_id: "helios_dynamics",
+            category: Helm,
+            footprint: (width: 1, height: 1),
+            power_draw_mw: 1.0,
+        ),
+    ]"#;
+    let non_weapon_hp_hull = fixed_only_hull.replace(
+        r#"(submodule_id: "test_turret", grid_pos: (2, 1), hardpoint_id: Some("hp_nose")),"#,
+        r#"(submodule_id: "test_helm", grid_pos: (2, 1), hardpoint_id: Some("hp_nose")),"#,
+    );
+    let err = DataRegistry::from_ron_strs(
+        mfgs,
+        &non_weapon_hp_hull,
+        helm_sub,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+    )
+    .expect_err("non-Weapon submodule specifying hardpoint_id must fail");
+    assert!(matches!(
+        err,
+        DataLoadError::InvalidHullDefinition { ref reason, .. }
+            if reason.contains("non-Weapon factory_loadout")
+    ));
+
+    // 5e. Weapon linked to a non-weapon hardpoint (MainThruster) must fail.
+    let thruster_hp_hull = fixed_only_hull
+        .replace("slot_type: SmallWeapon", "slot_type: MainThruster")
+        .replace("allowed_mounts: Fixed", "allowed_mounts: Any")
+        .replace(
+            r#"submodule_id: "test_turret""#,
+            r#"submodule_id: "test_fixed_s""#,
+        );
+    let err = DataRegistry::from_ron_strs(
+        mfgs,
+        &thruster_hp_hull,
+        &small_fixed_sub,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+    )
+    .expect_err("Weapon linked to MainThruster hardpoint must fail");
+    assert!(matches!(
+        err,
+        DataLoadError::InvalidHullDefinition { ref reason, .. }
+            if reason.contains("non-weapon hardpoint")
+    ));
 
     // 6. Negative or > 360 swivel_arc_deg must fail.
     let bad_swivel_sub =
