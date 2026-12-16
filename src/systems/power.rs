@@ -2,7 +2,7 @@
 
 use crate::components::{
     DEFAULT_SUBMODULE_MAX_HEAT, PersistentId, ShipHull, ShipInteriorGrid, Submodule,
-    SubmoduleCategory,
+    SubmoduleCategory, ThermalState,
 };
 use crate::resources::{DataRegistry, SimClock, SubmoduleDef};
 use crate::systems::atmosphere::{
@@ -346,20 +346,26 @@ pub fn submodule_thermal_multipliers(
     }
 }
 
+/// Sanitizes `thermal.max_heat` and `thermal.heat`, returning the validated `max_heat`.
+pub fn sanitize_thermal_state(thermal: &mut ThermalState) -> f32 {
+    let max_heat = if thermal.max_heat.is_finite() && thermal.max_heat > 0.0 {
+        thermal.max_heat
+    } else {
+        DEFAULT_SUBMODULE_MAX_HEAT
+    };
+    thermal.max_heat = max_heat;
+    if !thermal.heat.is_finite() || thermal.heat < 0.0 {
+        thermal.heat = 0.0;
+    }
+    max_heat
+}
+
 /// Adds an instantaneous thermal impulse to `sub.thermal` and triggers overheat if at capacity.
 pub fn apply_submodule_heat_impulse(sub: &mut Submodule, impulse: f32) {
     if !impulse.is_finite() || impulse <= 0.0 {
         return;
     }
-    let max_heat = if sub.thermal.max_heat.is_finite() && sub.thermal.max_heat > 0.0 {
-        sub.thermal.max_heat
-    } else {
-        DEFAULT_SUBMODULE_MAX_HEAT
-    };
-    sub.thermal.max_heat = max_heat;
-    if !sub.thermal.heat.is_finite() || sub.thermal.heat < 0.0 {
-        sub.thermal.heat = 0.0;
-    }
+    let max_heat = sanitize_thermal_state(&mut sub.thermal);
     sub.thermal.heat += impulse;
     if sub.thermal.heat >= max_heat {
         sub.thermal.overheated = true;
@@ -379,15 +385,7 @@ pub fn step_submodule_thermal(
     if !dt_secs.is_finite() || dt_secs <= 0.0 {
         return;
     }
-    let max_heat = if sub.thermal.max_heat.is_finite() && sub.thermal.max_heat > 0.0 {
-        sub.thermal.max_heat
-    } else {
-        DEFAULT_SUBMODULE_MAX_HEAT
-    };
-    sub.thermal.max_heat = max_heat;
-    if !sub.thermal.heat.is_finite() || sub.thermal.heat < 0.0 {
-        sub.thermal.heat = 0.0;
-    }
+    let max_heat = sanitize_thermal_state(&mut sub.thermal);
 
     if sub.thermal.heat >= max_heat {
         sub.thermal.overheated = true;

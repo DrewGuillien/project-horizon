@@ -40,8 +40,8 @@ pub use power::{
     PASSIVE_COOLING_BASE_PER_SEC, PASSIVE_COOLING_PROPORTIONAL_PER_SEC,
     apply_submodule_heat_impulse, has_powered_bus_adapter,
     interior_atmosphere_and_life_support_system, power_flood_fill_system, recompute_ship_power,
-    step_life_support, step_submodule_thermal, submodule_brand_synergy_multiplier,
-    submodule_thermal_multipliers,
+    sanitize_thermal_state, step_life_support, step_submodule_thermal,
+    submodule_brand_synergy_multiplier, submodule_thermal_multipliers,
 };
 pub use space_physics::{
     ShipStationManning, ShipThrustAuthority, SpaceFlightConfig, TILE_WORLD_SIZE,

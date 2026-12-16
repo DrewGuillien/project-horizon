@@ -10,6 +10,7 @@ use crate::components::{
 use crate::resources::{DataRegistry, PersistentIdGenerator};
 use crate::systems::atmosphere::valid_grid_dimensions;
 use crate::systems::crew::{CrewSimConfig, resolve_crew_modifiers};
+use crate::systems::power::submodule_brand_synergy_multiplier;
 use bevy::prelude::*;
 use std::collections::HashMap;
 use std::fmt;
@@ -183,15 +184,30 @@ pub(crate) fn spawn_ship_with_details(
         }
 
         if let Some(shield_spec) = &sub_def.shield_spec {
-            let syn_mult = sub_def
-                .brand_synergy
-                .as_ref()
-                .filter(|syn| {
-                    syn.efficiency_multiplier.is_finite()
-                        && syn.efficiency_multiplier > 0.0
-                        && hull_def.manufacturer_id == syn.matching_manufacturer
-                })
-                .map_or(1.0, |syn| syn.efficiency_multiplier);
+            let temp_sub = Submodule {
+                def_id: sub_def.id.clone(),
+                display_name: sub_def.display_name.clone(),
+                manufacturer_id: sub_def.manufacturer_id.clone(),
+                category: sub_def.category,
+                ship_id: ship_pid,
+                grid_pos: entry.grid_pos,
+                footprint: sub_def.footprint,
+                power_output_mw: sub_def.power_output_mw,
+                power_draw_mw: sub_def.power_draw_mw,
+                gas_generation: HashMap::new(),
+                gas_scrubbing: HashMap::new(),
+                supports_automation: sub_def.supports_automation,
+                hardpoint_id: entry.hardpoint_id.clone(),
+                active: true,
+                health: 100.0,
+                thermal: ThermalState::default(),
+            };
+            let syn_mult = submodule_brand_synergy_multiplier(
+                &hull_def.manufacturer_id,
+                &temp_sub,
+                sub_def,
+                &[],
+            );
             shield_max += shield_spec.max_arc_capacity.max(0.0);
             shield_recharge += shield_spec.recharge_per_sec.max(0.0) * syn_mult;
             shield_delay = if shield_count == 0 {
@@ -372,10 +388,7 @@ pub fn spawn_drone(
 }
 
 fn default_tile_for_kind(kind: TileKind) -> ShipTile {
-    let is_pressurized = matches!(
-        kind,
-        TileKind::Floor | TileKind::Corridor | TileKind::BulkheadDoor | TileKind::Airlock
-    );
+    let is_pressurized = kind.is_pressurized();
     let has_conduit = kind.supports_conduit();
     let door_open = matches!(kind, TileKind::BulkheadDoor);
     let mut gases = HashMap::new();

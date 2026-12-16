@@ -764,17 +764,11 @@ impl ShieldArcs {
     /// Resolves a ship-local impact angle (radians, `0` = `+X` Fore, `+PI/2` = `+Y` Port)
     /// into the struck `ShieldArcKind`.
     pub fn resolve_impact_arc(local_angle_rad: f32) -> ShieldArcKind {
-        let mut a = if local_angle_rad.is_finite() {
-            local_angle_rad
+        let a = if local_angle_rad.is_finite() {
+            (local_angle_rad + PI).rem_euclid(2.0 * PI) - PI
         } else {
             0.0
         };
-        while a > PI {
-            a -= 2.0 * PI;
-        }
-        while a < -PI {
-            a += 2.0 * PI;
-        }
         let q = PI * 0.25;
         let q3 = PI * 0.75;
         if (-q..=q).contains(&a) {
