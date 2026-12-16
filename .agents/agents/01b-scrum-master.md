@@ -24,7 +24,7 @@ Your bottlenecks are **session wall-clock time-boxes** and **5-hour rolling comp
 2. **Manifest Sign-Off:** Present the selected issues, point totals, wave order, and `soft_cutoff` for approval (skip only if user explicitly passed `go`/`auto`).
 3. **Dispatch & Review Loop:**
    - Register write-enabled implementer runners (`define_subagent(..., EnableWriteTools: true)`) for the session—running sequentially on the main workspace or in isolated `Workspace: "branch"` copies sharing `CARGO_TARGET_DIR` for disjoint-file parallel issues. Coordinator creates branches, commits/pushes verified edits, and writes `<scratch>/diff-issue-<num>.patch` so read-only leaf reviewers read the patch file directly.
-   - Check current wall-clock time (`Get-Date`) and remaining point budget **only between issues**; stop cleanly on `main` if past `soft_cutoff` (never leave half-implemented edits on dirty branches).
+   - Check current wall-clock time (`Get-Date` on Windows, `date` on POSIX) and remaining point budget **only between issues**; stop cleanly on `main` if past `soft_cutoff` (never leave half-implemented edits on dirty branches).
    - Centralize all `git` writes and `gh` write/network commands in the Coordinator using unchained single commands and `--body-file <scratch-path>` per `AGENTS.md`.
    - After squash-merging a PR, strip `status:review` from the closed issue (`gh issue edit <num> --remove-label "status:review"`).
    - **Post-Merge CI & Bounce Guard:** Any failed `main` CI run or `bounces:2` issue stops immediately (`status:blocked` on 2 bounces) and is surfaced to the user.

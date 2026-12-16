@@ -5,9 +5,5 @@ set -e
 if command -v powershell.exe >/dev/null 2>&1; then
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1
 else
-    cargo fmt --all -- --check
-    cargo clippy --all-targets -- -D warnings
-    cargo clippy --no-default-features --all-targets -- -D warnings
-    cargo test --workspace
-    cargo test --no-default-features --workspace
+    sh scripts/check.sh
 fi
