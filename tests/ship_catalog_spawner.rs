@@ -974,3 +974,115 @@ fn sim_plugin_loads_catalog_and_spawns_starter_ship_headlessly() {
     let mut sub_query = app.world_mut().query::<&Submodule>();
     assert_eq!(sub_query.iter(app.world()).count(), 4);
 }
+
+#[test]
+fn phase2_placeholder_sprites_exist_with_rgba_alpha_and_snake_case_paths() {
+    use bevy::asset::RenderAssetUsages;
+    use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
+
+    const EXPECTED_SPRITES: &[&str] = &[
+        "assets/sprites/ships/aegis_mule_mk1.png",
+        "assets/sprites/ships/helios_gladius_mk1.png",
+        "assets/sprites/drones/drone_stationary_target.png",
+        "assets/sprites/drones/drone_patrol_turret.png",
+        "assets/sprites/drones/drone_hostile_gunship.png",
+    ];
+
+    for rel_path in EXPECTED_SPRITES {
+        validate_asset_path(rel_path).unwrap_or_else(|e| {
+            panic!("sprite path `{rel_path}` must be valid lowercase snake_case: {e}")
+        });
+
+        let path = std::path::Path::new(rel_path);
+        assert!(
+            path.is_file(),
+            "expected placeholder sprite `{rel_path}` on disk"
+        );
+
+        // Verify exact case-sensitive directory entry matching on Windows/macOS/Linux.
+        let parent = path.parent().expect("sprite parent dir");
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("UTF-8 sprite filename");
+        let exact_entry_present = std::fs::read_dir(parent)
+            .unwrap_or_else(|e| panic!("read_dir `{}`: {e}", parent.display()))
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_str() == Some(file_name));
+        assert!(
+            exact_entry_present,
+            "directory `{}` must contain exact case-sensitive filename `{file_name}`",
+            parent.display()
+        );
+
+        let bytes =
+            std::fs::read(path).unwrap_or_else(|e| panic!("failed to read `{rel_path}`: {e}"));
+        assert!(
+            bytes.len() >= 33 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n",
+            "`{rel_path}` must have a valid 8-byte PNG signature"
+        );
+        assert_eq!(
+            &bytes[12..16],
+            b"IHDR",
+            "`{rel_path}` must start with an IHDR chunk"
+        );
+        let ihdr_width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let ihdr_height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        let bit_depth = bytes[24];
+        let color_type = bytes[25];
+        assert!(
+            ihdr_width > 0 && ihdr_height > 0,
+            "`{rel_path}` dimensions must be positive"
+        );
+        assert_eq!(bit_depth, 8, "`{rel_path}` must be 8-bit PNG");
+        assert_eq!(
+            color_type, 6,
+            "`{rel_path}` must use RGBA color type 6 for transparent background"
+        );
+
+        let decoded = Image::from_buffer(
+            &bytes,
+            ImageType::Extension("png"),
+            CompressedImageFormats::NONE,
+            true,
+            ImageSampler::Default,
+            RenderAssetUsages::default(),
+        )
+        .unwrap_or_else(|e| panic!("Bevy Image::from_buffer failed for `{rel_path}`: {e}"));
+        assert_eq!(decoded.width(), ihdr_width);
+        assert_eq!(decoded.height(), ihdr_height);
+
+        let rgba = decoded
+            .data
+            .as_ref()
+            .unwrap_or_else(|| panic!("decoded `{rel_path}` has no pixel buffer"));
+        let expected_len = (ihdr_width as usize) * (ihdr_height as usize) * 4;
+        assert_eq!(rgba.len(), expected_len);
+
+        let alpha_at = |x: u32, y: u32| -> u8 {
+            let idx = ((y as usize) * (ihdr_width as usize) + (x as usize)) * 4 + 3;
+            rgba[idx]
+        };
+        for (label, x, y) in [
+            ("top-left", 0, 0),
+            ("top-right", ihdr_width - 1, 0),
+            ("bottom-left", 0, ihdr_height - 1),
+            ("bottom-right", ihdr_width - 1, ihdr_height - 1),
+        ] {
+            assert_eq!(
+                alpha_at(x, y),
+                0,
+                "`{rel_path}` {label} corner must be transparent"
+            );
+        }
+
+        let (pixels, remainder) = rgba.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        let has_transparent = pixels.iter().any(|px| px[3] == 0);
+        let has_opaque = pixels.iter().any(|px| px[3] == 255);
+        assert!(
+            has_transparent && has_opaque,
+            "`{rel_path}` must contain both transparent background and opaque sprite pixels"
+        );
+    }
+}
