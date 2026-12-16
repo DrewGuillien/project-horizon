@@ -4,14 +4,18 @@
 //! `ToggleDoor` commands without mutating simulation state directly.
 
 use crate::components::{GridPos, ShipInteriorGrid};
+use crate::resources::DataRegistry;
 use crate::systems::{ToggleDoor, tile_has_door};
 use crate::ui::camera::{CameraRig, MainCamera};
 use crate::ui::crew_ui::SelectedCrewState;
+use crate::ui::hud::hud_palette;
+use crate::ui::overlays::format_tile_telemetry_with_context;
 use crate::ui::ship_view::{ShipRenderAssets, TILE_SIZE, grid_to_local_center};
 use bevy::ecs::system::SystemParam;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
-use bevy::ui::Pressed;
+use bevy::text::{FontSize, FontWeight};
+use bevy::ui::{FocusPolicy, Pressed};
 use bevy::ui_widgets::Button;
 use bevy::window::PrimaryWindow;
 
@@ -376,5 +380,132 @@ fn update_reticle_transform<M: Component, Other: Component>(
         transform.translation = Vec3::new(world_center.x, world_center.y, z);
         transform.rotation = ship_transform.rotation;
         *vis = Visibility::Visible;
+    }
+}
+
+/// Marker component for the bottom-right hovered/selected tile multi-gas inspector HUD card.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct TileInspectorHudRoot;
+
+/// Marker component for the tile inspector header (`[HOVER]` / `[SELECTED]`).
+#[derive(Component, Debug, Clone, Copy)]
+pub struct TileInspectorHeaderText;
+
+/// Marker component for the tile inspector live multi-gas & hazard telemetry readout.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct TileInspectorTelemetryText;
+
+/// Spawns the bottom-right hovered/selected tile atmosphere & hazard inspector HUD on `Startup`.
+pub fn spawn_tile_inspector_hud_system(
+    mut commands: Commands,
+    existing: Query<(), With<TileInspectorHudRoot>>,
+) {
+    if !existing.is_empty() {
+        return;
+    }
+
+    commands
+        .spawn((
+            TileInspectorHudRoot,
+            HudInputBlocker,
+            Hovered::default(),
+            FocusPolicy::Block,
+            Node {
+                position_type: PositionType::Absolute,
+                bottom: Val::Px(12.0),
+                right: Val::Px(12.0),
+                width: Val::Px(296.0),
+                display: Display::None,
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(4.0),
+                padding: UiRect::all(Val::Px(10.0)),
+                border: UiRect::all(Val::Px(2.0)),
+                border_radius: BorderRadius::all(Val::Px(6.0)),
+                ..default()
+            },
+            BackgroundColor(hud_palette::PANEL_BG),
+            BorderColor::all(hud_palette::PANEL_BORDER),
+        ))
+        .with_children(|root| {
+            root.spawn((
+                TileInspectorHeaderText,
+                Text::new("[TILE] INSPECTOR"),
+                TextFont {
+                    font_size: FontSize::Px(13.0),
+                    weight: FontWeight::BOLD,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.34, 0.71, 0.91)),
+            ));
+            root.spawn((
+                TileInspectorTelemetryText,
+                Text::new("Hover or click any ShipTile to inspect gases."),
+                TextFont {
+                    font_size: FontSize::Px(12.0),
+                    ..default()
+                },
+                TextColor(hud_palette::TEXT_PRIMARY),
+            ));
+        });
+}
+
+/// Synchronizes the bottom-right tile inspector HUD from `SelectedTileState` (hovered takes
+/// precedence over selected so players can sweep across rooms without extra clicks).
+#[allow(clippy::type_complexity)]
+pub fn sync_tile_inspector_hud_system(
+    selected_state: Res<SelectedTileState>,
+    catalog: Option<Res<DataRegistry>>,
+    ships: Query<&ShipInteriorGrid>,
+    mut root_query: Query<&mut Node, With<TileInspectorHudRoot>>,
+    mut header_query: Query<
+        &mut Text,
+        (
+            With<TileInspectorHeaderText>,
+            Without<TileInspectorTelemetryText>,
+        ),
+    >,
+    mut telemetry_query: Query<
+        &mut Text,
+        (
+            With<TileInspectorTelemetryText>,
+            Without<TileInspectorHeaderText>,
+        ),
+    >,
+) {
+    let active = selected_state
+        .hovered
+        .map(|t| ("[HOVER] TILE TELEMETRY", t))
+        .or_else(|| {
+            selected_state
+                .selected
+                .map(|t| ("[SELECTED] TILE TELEMETRY", t))
+        });
+
+    let resolved = active.and_then(|(tag, target)| {
+        ships.get(target.ship_entity).ok().and_then(|grid| {
+            grid.get(target.pos.x(), target.pos.y())
+                .map(|tile| (tag, target.pos, tile))
+        })
+    });
+
+    let Some((header_tag, pos, tile)) = resolved else {
+        for mut node in &mut root_query {
+            node.display = Display::None;
+        }
+        return;
+    };
+
+    let gas_defs = catalog.as_deref().map(|r| &r.gases);
+    let default_species = catalog.as_deref().and_then(|r| r.species("human"));
+    let telemetry = format_tile_telemetry_with_context(pos, tile, default_species, gas_defs);
+
+    for mut node in &mut root_query {
+        node.display = Display::Flex;
+    }
+    for mut text in &mut header_query {
+        text.0 = header_tag.to_string();
+    }
+    for mut text in &mut telemetry_query {
+        text.0 = telemetry.clone();
     }
 }

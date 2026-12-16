@@ -44,7 +44,7 @@ pub struct AssignCrewOrder {
 
 /// Playtester hazard manipulation actions gated behind the `dev-tools` feature.
 #[cfg(feature = "dev-tools")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DevHazardAction {
     /// Injects a hull breach (`breach_severity = 1.0`) or clears an existing breach (`0.0`).
     ToggleBreach,
@@ -52,13 +52,17 @@ pub enum DevHazardAction {
     ToggleFire,
     /// Severs or restores a power conduit on conduit-capable tiles.
     ToggleConduit,
+    /// Adjusts concentration of `gas_id` by `delta_pct` (`[-100, 100]`) on pressurized tiles.
+    AdjustGas { gas_id: String, delta_pct: i16 },
+    /// Vents all gases on a pressurized tile down to vacuum (`0%`).
+    VentTileGases,
     /// Clears breaches and fires, restores conduits, and restores breathable O2 on the tile.
     ClearTileHazards,
 }
 
 /// Playtester command message targeting a specific `ShipTile` (`dev-tools` feature).
 #[cfg(feature = "dev-tools")]
-#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Message, Debug, Clone, PartialEq, Eq)]
 pub struct DevHazardCommand {
     pub ship_entity: Entity,
     pub tile: GridPos,
@@ -119,11 +123,13 @@ pub fn apply_toggle_door(grid: &mut ShipInteriorGrid, pos: GridPos) -> bool {
 pub fn apply_dev_hazard_action(
     grid: &mut ShipInteriorGrid,
     pos: GridPos,
-    action: DevHazardAction,
+    action: &DevHazardAction,
 ) -> bool {
     let Some(tile) = grid.get_mut(pos.x(), pos.y()) else {
         return false;
     };
+
+    let is_pressurized = tile.kind.is_pressurized();
 
     match action {
         DevHazardAction::ToggleBreach => {
@@ -131,7 +137,7 @@ pub fn apply_dev_hazard_action(
             true
         }
         DevHazardAction::ToggleFire => {
-            if matches!(tile.kind, TileKind::HullWall | TileKind::Hardpoint) {
+            if !is_pressurized {
                 return false;
             }
             tile.fire_intensity = if tile.fire_intensity > 0.0 { 0.0 } else { 65.0 };
@@ -144,16 +150,29 @@ pub fn apply_dev_hazard_action(
             tile.conduit_intact = !tile.conduit_intact;
             true
         }
+        DevHazardAction::AdjustGas { gas_id, delta_pct } => {
+            if !is_pressurized || gas_id.trim().is_empty() {
+                return false;
+            }
+            let current = tile.gas_pct(gas_id);
+            tile.set_gas_pct(gas_id, current + f32::from(*delta_pct));
+            true
+        }
+        DevHazardAction::VentTileGases => {
+            if !is_pressurized {
+                return false;
+            }
+            tile.gases.clear();
+            true
+        }
         DevHazardAction::ClearTileHazards => {
             tile.breach_severity = 0.0;
             tile.fire_intensity = 0.0;
             if tile_has_conduit(tile.kind) {
                 tile.conduit_intact = true;
             }
-            if matches!(
-                tile.kind,
-                TileKind::Floor | TileKind::Corridor | TileKind::BulkheadDoor | TileKind::Airlock
-            ) {
+            if is_pressurized {
+                tile.gases.clear();
                 tile.set_gas_pct("oxygen", 100.0);
             }
             true
@@ -191,7 +210,7 @@ pub fn apply_dev_hazard_commands_system(
 ) {
     for cmd in commands.read() {
         if let Ok(mut grid) = grids.get_mut(cmd.ship_entity) {
-            apply_dev_hazard_action(&mut grid, cmd.tile, cmd.action);
+            apply_dev_hazard_action(&mut grid, cmd.tile, &cmd.action);
         }
     }
 }

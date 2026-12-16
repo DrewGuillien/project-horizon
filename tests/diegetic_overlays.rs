@@ -2,13 +2,15 @@ use bevy::prelude::*;
 use project_horizon::components::{
     HullClass, PersistentId, ShipHull, ShipInteriorGrid, ShipTile, TileKind,
 };
-use project_horizon::resources::SimClock;
+use project_horizon::resources::{DataRegistry, GasDef, SimClock, SpeciesDef, ToxicGasSpec};
 use project_horizon::systems::SimPlugin;
 use project_horizon::ui::{
-    ConduitState, DiegeticOverlayState, FireIntensityTier, OxygenVisualTier, RenderedShipRegistry,
-    ShipRenderAssets, ShipVisualRoot, TileVisualSlot, UiPlugin, classify_fire_tier,
-    classify_oxygen_tier, fire_glyph_scales, tile_visual_spec, venting_chevron_pose,
+    ConduitState, DiegeticOverlayState, FireIntensityTier, GasHazardTier, OxygenVisualTier,
+    RenderedShipRegistry, ShipRenderAssets, ShipVisualRoot, TileVisualSlot, UiPlugin,
+    classify_fire_tier, classify_gas_hazard, classify_oxygen_tier, fire_glyph_scales,
+    tile_visual_spec, tile_visual_spec_for_context, venting_chevron_pose,
 };
+use std::collections::HashMap;
 
 fn sample_tile(kind: TileKind) -> ShipTile {
     let is_pressurized = matches!(
@@ -652,4 +654,179 @@ fn inferno_flame_glyph_never_overlaps_top_fire_intensity_pip() {
         top_pip_tf.translation.z,
         fire_tf.translation.z
     );
+}
+
+#[test]
+fn multi_gas_tile_overlays_render_hatched_stippled_patterns_and_gas_code_badges() {
+    let mut custom_gases = HashMap::new();
+    custom_gases.insert(
+        "oxygen".to_string(),
+        GasDef {
+            id: "oxygen".to_string(),
+            display_name: "Oxygen (O2)".to_string(),
+            supports_combustion: true,
+            diffusion_rate_mult: 1.0,
+        },
+    );
+    custom_gases.insert(
+        "nitrogen".to_string(),
+        GasDef {
+            id: "nitrogen".to_string(),
+            display_name: "Nitrogen (N2)".to_string(),
+            supports_combustion: false,
+            diffusion_rate_mult: 1.0,
+        },
+    );
+    custom_gases.insert(
+        "carbon_dioxide".to_string(),
+        GasDef {
+            id: "carbon_dioxide".to_string(),
+            display_name: "Carbon Dioxide (CO2)".to_string(),
+            supports_combustion: false,
+            diffusion_rate_mult: 0.9,
+        },
+    );
+    custom_gases.insert(
+        "argon".to_string(),
+        GasDef {
+            id: "argon".to_string(),
+            display_name: "Argon (Ar)".to_string(),
+            supports_combustion: false,
+            diffusion_rate_mult: 0.8,
+        },
+    );
+
+    // 1. Pure classification across clean O2, toxic CO2, non-breathable N2, and sealed walls.
+    let clean = sample_tile(TileKind::Floor);
+    let clean_hazard = classify_gas_hazard(&clean, None, Some(&custom_gases));
+    assert_eq!(clean_hazard.tier, GasHazardTier::None);
+    assert_eq!(clean_hazard.dominant_gas_code, None);
+
+    let mut toxic = sample_tile(TileKind::Floor);
+    toxic.set_gas_pct("oxygen", 70.0);
+    toxic.set_gas_pct("carbon_dioxide", 25.0);
+    let toxic_spec = tile_visual_spec_for_context(&toxic, None, None, Some(&custom_gases));
+    assert_eq!(toxic_spec.gas_hazard_tier, GasHazardTier::Toxic);
+    assert_eq!(toxic_spec.gas_hazard_code.as_deref(), Some("CO2"));
+
+    let mut non_breathable = sample_tile(TileKind::Corridor);
+    non_breathable.set_gas_pct("oxygen", 40.0);
+    non_breathable.set_gas_pct("nitrogen", 60.0);
+    let nb_spec = tile_visual_spec_for_context(&non_breathable, None, None, Some(&custom_gases));
+    assert_eq!(nb_spec.gas_hazard_tier, GasHazardTier::NonBreathable);
+    assert_eq!(nb_spec.gas_hazard_code.as_deref(), Some("N2"));
+
+    let mut wall = sample_tile(TileKind::HullWall);
+    wall.set_gas_pct("carbon_dioxide", 90.0);
+    assert_eq!(
+        classify_gas_hazard(&wall, None, Some(&custom_gases)).tier,
+        GasHazardTier::None
+    );
+
+    // Custom SpeciesDef toxic gas threshold uses GasDef parenthesized code.
+    let custom_species = SpeciesDef {
+        id: "test".to_string(),
+        display_name: "Test".to_string(),
+        silhouette_id: "humanoid_standard".to_string(),
+        breathable_gas: None,
+        toxic_gases: vec![ToxicGasSpec {
+            gas_id: "argon".to_string(),
+            max_safe_pct: 5.0,
+            damage_per_sec: 4.0,
+        }],
+        respiratory_byproduct: None,
+        modifiers: Default::default(),
+        default_traits: Vec::new(),
+    };
+    let mut argon_tile = sample_tile(TileKind::Floor);
+    argon_tile.set_gas_pct("argon", 15.0);
+    let argon_hazard = classify_gas_hazard(&argon_tile, Some(&custom_species), Some(&custom_gases));
+    assert_eq!(argon_hazard.tier, GasHazardTier::Toxic);
+    assert_eq!(argon_hazard.dominant_gas_code.as_deref(), Some("Ar"));
+
+    // 2. End-to-end world-space pattern & Text2d badge reactivity in UiPlugin.
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, UiPlugin));
+    let catalog = DataRegistry::load_default().expect("starter catalog loads");
+    app.insert_resource(catalog);
+    app.init_resource::<SimClock>();
+
+    let ship_entity = spawn_test_ship(&mut app, vec![sample_tile(TileKind::Floor)], 1, 1);
+    app.update();
+
+    // Initially clean O2: hatch, stipple, and gas code badge are hidden.
+    {
+        let slot = tile_slot(&mut app, 0);
+        assert!(
+            slot.gas_hazard_hatch_parts
+                .iter()
+                .all(|&e| vis_of(&app, e) == Visibility::Hidden)
+        );
+        assert!(
+            slot.gas_hazard_stipple_parts
+                .iter()
+                .all(|&e| vis_of(&app, e) == Visibility::Hidden)
+        );
+        assert_eq!(
+            vis_of(&app, slot.gas_hazard_badge_text.unwrap()),
+            Visibility::Hidden
+        );
+    }
+
+    // Inject toxic CO2 (30%): hatched stripes & '!CO2' badge become visible; stipple stays hidden.
+    {
+        let mut grid = app
+            .world_mut()
+            .get_mut::<ShipInteriorGrid>(ship_entity)
+            .unwrap();
+        grid.tiles[0].set_gas_pct("carbon_dioxide", 30.0);
+    }
+    app.update();
+
+    {
+        let slot = tile_slot(&mut app, 0);
+        assert!(!slot.gas_hazard_hatch_parts.is_empty());
+        assert!(
+            slot.gas_hazard_hatch_parts
+                .iter()
+                .all(|&e| vis_of(&app, e) == Visibility::Inherited)
+        );
+        assert!(
+            slot.gas_hazard_stipple_parts
+                .iter()
+                .all(|&e| vis_of(&app, e) == Visibility::Hidden)
+        );
+        let badge_e = slot.gas_hazard_badge_text.unwrap();
+        assert_eq!(vis_of(&app, badge_e), Visibility::Inherited);
+        assert_eq!(app.world().get::<Text2d>(badge_e).unwrap().0, "!CO2");
+    }
+
+    // Replace CO2 with 50% N2: stipple pattern & 'N2' badge become visible; hatch hides.
+    {
+        let mut grid = app
+            .world_mut()
+            .get_mut::<ShipInteriorGrid>(ship_entity)
+            .unwrap();
+        grid.tiles[0].set_gas_pct("carbon_dioxide", 0.0);
+        grid.tiles[0].set_gas_pct("nitrogen", 50.0);
+    }
+    app.update();
+
+    {
+        let slot = tile_slot(&mut app, 0);
+        assert!(
+            slot.gas_hazard_hatch_parts
+                .iter()
+                .all(|&e| vis_of(&app, e) == Visibility::Hidden)
+        );
+        assert!(!slot.gas_hazard_stipple_parts.is_empty());
+        assert!(
+            slot.gas_hazard_stipple_parts
+                .iter()
+                .all(|&e| vis_of(&app, e) == Visibility::Inherited)
+        );
+        let badge_e = slot.gas_hazard_badge_text.unwrap();
+        assert_eq!(vis_of(&app, badge_e), Visibility::Inherited);
+        assert_eq!(app.world().get::<Text2d>(badge_e).unwrap().0, "N2");
+    }
 }

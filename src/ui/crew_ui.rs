@@ -9,6 +9,7 @@ use crate::components::{
     BASE_CREW_MAX_HEALTH, CrewExertion, CrewLocation, CrewMember, CrewOrder, CrewRank, Department,
     GridPos, PersistentId, ShipInteriorGrid, ShipTile, TileKind,
 };
+use crate::resources::{DataRegistry, SpeciesDef};
 use crate::systems::{AssignCrewOrder, tile_has_conduit};
 use crate::ui::camera::{CameraRig, MainCamera};
 use crate::ui::hud::hud_palette;
@@ -49,6 +50,7 @@ pub mod crew_palette {
 
     pub const CHASSIS_DARK: Color = Color::srgb(0.09, 0.12, 0.17);
     pub const CHASSIS_DOWNED: Color = Color::srgb(0.28, 0.31, 0.37);
+    pub const VISOR_LIGHT: Color = Color::srgb(0.84, 0.90, 0.96);
 
     pub const RANK_SENIOR: Color = Color::srgb(0.94, 0.89, 0.26);
     pub const RANK_SPECIALIST: Color = Color::srgb(0.78, 0.85, 0.94);
@@ -79,6 +81,65 @@ pub struct SelectedCrewState {
     pub consumed_left_click: bool,
 }
 
+/// Distinct procedural base body/head silhouette categories derived from `SpeciesDef.silhouette_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeciesSilhouette {
+    HumanoidStandard,
+}
+
+/// Maps `SpeciesDef.silhouette_id` to a `SpeciesSilhouette` deterministically with safe fallback.
+pub fn species_silhouette_for_id(silhouette_id: &str) -> SpeciesSilhouette {
+    match silhouette_id.trim().to_ascii_lowercase().as_str() {
+        "humanoid_standard" => SpeciesSilhouette::HumanoidStandard,
+        _ => SpeciesSilhouette::HumanoidStandard,
+    }
+}
+
+/// Resolves a human-readable species display name from an optional `SpeciesDef` with safe fallback.
+pub fn resolve_species_display_name(species_id: &str, species: Option<&SpeciesDef>) -> String {
+    if let Some(def) = species {
+        let name = def.display_name.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    let trimmed = species_id.trim();
+    if trimmed.is_empty() {
+        return "Unknown".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("human") {
+        return "Human".to_string();
+    }
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) => {
+            let rest: String = chars.map(|c| if c == '_' { ' ' } else { c }).collect();
+            format!("{}{}", first.to_uppercase(), rest)
+        }
+        None => "Unknown".to_string(),
+    }
+}
+
+/// Returns a compact uppercase species badge tag (e.g. `"HUM"`).
+pub fn species_badge_tag(species_id: &str, species: Option<&SpeciesDef>) -> String {
+    let source = species
+        .map(|s| s.id.as_str())
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or(species_id);
+    let tag: String = source
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(3)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if tag.is_empty() {
+        "UNK".to_string()
+    } else {
+        tag
+    }
+}
+
 /// Distinct procedural department badge shapes so crew roles never rely on color alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DepartmentBadgeShape {
@@ -89,12 +150,18 @@ pub enum DepartmentBadgeShape {
     LogisticsCrate,
 }
 
-/// Pure, testable visual specification for a `CrewMember` token in world space.
+/// Pure, testable three-channel visual specification for a `CrewMember` token in world space:
+/// 1. `species_silhouette`: base body/head silhouette (`SpeciesDef.silhouette_id`).
+/// 2. `department_color` + `badge_shape`: uniform/accent color & distinct department icon.
+/// 3. `rank_color` + `rank_border_weight` + `rank_badge_count`: outer frame weight & pip/chevron count.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrewVisualSpec {
+    pub species_silhouette: SpeciesSilhouette,
     pub department_color: Color,
     pub badge_shape: DepartmentBadgeShape,
     pub rank_color: Color,
+    pub rank_border_weight: f32,
+    pub rank_badge_count: u8,
     pub health_norm: f32,
     pub health_color: Color,
     pub downed: bool,
@@ -183,7 +250,15 @@ pub fn format_crew_order_label(order: &CrewOrder) -> String {
     }
 }
 
-fn crew_health_pct_and_badge(member: &CrewMember) -> (f32, f32, &'static str) {
+struct CrewHealthDisplay {
+    hp: f32,
+    max_hp: f32,
+    pct: f32,
+    norm: f32,
+    badge: &'static str,
+}
+
+fn crew_health_display(member: &CrewMember) -> CrewHealthDisplay {
     let max_hp = if member.max_health.is_finite() && member.max_health > 0.0 {
         member.max_health
     } else {
@@ -204,14 +279,27 @@ fn crew_health_pct_and_badge(member: &CrewMember) -> (f32, f32, &'static str) {
     } else {
         "[OK]"
     };
-    (pct, (pct / 100.0).clamp(0.0, 1.0), badge)
+    CrewHealthDisplay {
+        hp,
+        max_hp,
+        pct,
+        norm: (pct / 100.0).clamp(0.0, 1.0),
+        badge,
+    }
 }
 
-/// Formats a compact, legible crew status summary containing name, department, health, and order.
-pub fn format_crew_status_summary(member: &CrewMember, exertion: Option<CrewExertion>) -> String {
+/// Formats a compact, legible crew status summary containing species, name, department,
+/// `health / max_health`, exertion, and order.
+pub fn format_crew_status_summary_for_species(
+    member: &CrewMember,
+    exertion: Option<CrewExertion>,
+    species: Option<&SpeciesDef>,
+) -> String {
     let (dept_tag, dept_glyph, dept_name) = department_badge(member.department);
     let rank = rank_tag(member.rank);
-    let (hp, _, hp_badge) = crew_health_pct_and_badge(member);
+    let species_name = resolve_species_display_name(&member.species_id, species);
+    let species_tag = species_badge_tag(&member.species_id, species);
+    let health = crew_health_display(member);
     let exertion_str = match exertion.unwrap_or(CrewExertion::Idle) {
         CrewExertion::Idle => "Idle",
         CrewExertion::Moving => "Moving",
@@ -221,15 +309,29 @@ pub fn format_crew_status_summary(member: &CrewMember, exertion: Option<CrewExer
     let order_str = format_crew_order_label(&member.current_order);
     format!(
         "[{dept_tag} | {rank}] {}\n\
-         Dept:  {dept_glyph} {dept_name} | {exertion_str}\n\
-         HP:    {hp:.0}% {hp_badge}\n\
-         Order: {order_str}",
-        member.name
+         Species: [{species_tag}] {species_name}\n\
+         Dept:    {dept_glyph} {dept_name} | {exertion_str}\n\
+         HP:      {:.0} / {:.0} | {:.0}% {}\n\
+         Order:   {order_str}",
+        member.name, health.hp, health.max_hp, health.pct, health.badge
     )
 }
 
-/// Derives the pure, colorblind-safe visual specification for a `CrewMember`.
-pub fn crew_visual_spec(member: &CrewMember) -> CrewVisualSpec {
+/// Formats a compact, legible crew status summary with fallback species display formatting.
+pub fn format_crew_status_summary(member: &CrewMember, exertion: Option<CrewExertion>) -> String {
+    format_crew_status_summary_for_species(member, exertion, None)
+}
+
+/// Derives the pure, colorblind-safe three-channel visual specification for a `CrewMember`
+/// using an optional `SpeciesDef` lookup.
+pub fn crew_visual_spec_for_species(
+    member: &CrewMember,
+    species: Option<&SpeciesDef>,
+) -> CrewVisualSpec {
+    let species_silhouette = species
+        .map(|s| species_silhouette_for_id(&s.silhouette_id))
+        .unwrap_or(SpeciesSilhouette::HumanoidStandard);
+
     let (department_color, badge_shape) = match member.department {
         Department::Helm => (
             crew_palette::DEPT_HELM,
@@ -252,30 +354,38 @@ pub fn crew_visual_spec(member: &CrewMember) -> CrewVisualSpec {
             DepartmentBadgeShape::LogisticsCrate,
         ),
     };
-    let rank_color = match member.rank {
-        CrewRank::SeniorOfficer => crew_palette::RANK_SENIOR,
-        CrewRank::Specialist => crew_palette::RANK_SPECIALIST,
-        CrewRank::Junior => crew_palette::RANK_JUNIOR,
+    let (rank_color, rank_border_weight, rank_badge_count) = match member.rank {
+        CrewRank::Junior => (crew_palette::RANK_JUNIOR, 1.5, 1),
+        CrewRank::Specialist => (crew_palette::RANK_SPECIALIST, 2.5, 2),
+        CrewRank::SeniorOfficer => (crew_palette::RANK_SENIOR, 3.5, 3),
     };
 
-    let (hp, health_norm, _) = crew_health_pct_and_badge(member);
-    let downed = hp <= 0.0;
-    let health_color = if hp < 25.0 {
+    let health = crew_health_display(member);
+    let downed = health.pct <= 0.0;
+    let health_color = if health.pct < 25.0 {
         crew_palette::HEALTH_CRIT
-    } else if hp < 60.0 {
+    } else if health.pct < 60.0 {
         crew_palette::HEALTH_WARN
     } else {
         crew_palette::HEALTH_OK
     };
 
     CrewVisualSpec {
+        species_silhouette,
         department_color,
         badge_shape,
         rank_color,
-        health_norm,
+        rank_border_weight,
+        rank_badge_count,
+        health_norm: health.norm,
         health_color,
         downed,
     }
+}
+
+/// Derives the pure, colorblind-safe visual specification for a `CrewMember` with fallback species silhouette.
+pub fn crew_visual_spec(member: &CrewMember) -> CrewVisualSpec {
+    crew_visual_spec_for_species(member, None)
 }
 
 /// Derives the visual specification for an active tile-targeted `CrewOrder`, or `None` when idle.
@@ -369,9 +479,12 @@ pub fn pick_crew_at_world_pos<'a>(
     best.map(|(_, _, entity)| entity)
 }
 
-/// Shared procedural `ColorMaterial` cache for crew tokens, selection rings, and order markers.
+/// Shared procedural `ColorMaterial` and rank-frame mesh cache for crew tokens, selection rings, and order markers.
 #[derive(Resource, Clone)]
 pub struct CrewRenderAssets {
+    pub rank_frame_junior: Handle<Mesh>,
+    pub rank_frame_specialist: Handle<Mesh>,
+    pub rank_frame_senior: Handle<Mesh>,
     pub dept_helm_mat: Handle<ColorMaterial>,
     pub dept_engineering_mat: Handle<ColorMaterial>,
     pub dept_gunnery_mat: Handle<ColorMaterial>,
@@ -379,6 +492,7 @@ pub struct CrewRenderAssets {
     pub dept_logistics_mat: Handle<ColorMaterial>,
     pub chassis_dark_mat: Handle<ColorMaterial>,
     pub chassis_downed_mat: Handle<ColorMaterial>,
+    pub visor_light_mat: Handle<ColorMaterial>,
     pub rank_senior_mat: Handle<ColorMaterial>,
     pub rank_specialist_mat: Handle<ColorMaterial>,
     pub rank_junior_mat: Handle<ColorMaterial>,
@@ -395,8 +509,19 @@ pub struct CrewRenderAssets {
 
 impl FromWorld for CrewRenderAssets {
     fn from_world(world: &mut World) -> Self {
+        let (rank_frame_junior, rank_frame_specialist, rank_frame_senior) = {
+            let mut meshes = world.resource_mut::<Assets<Mesh>>();
+            (
+                meshes.add(Annulus::new(0.45, 0.50)),
+                meshes.add(Annulus::new(0.40, 0.50)),
+                meshes.add(Annulus::new(0.34, 0.50)),
+            )
+        };
         let mut materials = world.resource_mut::<Assets<ColorMaterial>>();
         Self {
+            rank_frame_junior,
+            rank_frame_specialist,
+            rank_frame_senior,
             dept_helm_mat: materials.add(ColorMaterial::from_color(crew_palette::DEPT_HELM)),
             dept_engineering_mat: materials
                 .add(ColorMaterial::from_color(crew_palette::DEPT_ENGINEERING)),
@@ -407,6 +532,7 @@ impl FromWorld for CrewRenderAssets {
             chassis_dark_mat: materials.add(ColorMaterial::from_color(crew_palette::CHASSIS_DARK)),
             chassis_downed_mat: materials
                 .add(ColorMaterial::from_color(crew_palette::CHASSIS_DOWNED)),
+            visor_light_mat: materials.add(ColorMaterial::from_color(crew_palette::VISOR_LIGHT)),
             rank_senior_mat: materials.add(ColorMaterial::from_color(crew_palette::RANK_SENIOR)),
             rank_specialist_mat: materials
                 .add(ColorMaterial::from_color(crew_palette::RANK_SPECIALIST)),
@@ -436,6 +562,7 @@ pub struct RenderedCrewRegistry {
 pub struct CrewVisualRoot {
     pub crew_entity: Entity,
     pub ship_id: PersistentId,
+    pub head_chassis: Entity,
     pub body_chassis: Entity,
     pub selection_ring: Entity,
     pub hover_ring: Entity,
@@ -657,6 +784,7 @@ pub fn sync_crew_visuals_system(
     mut commands: Commands,
     ship_assets: Res<ShipRenderAssets>,
     crew_assets: Res<CrewRenderAssets>,
+    catalog: Option<Res<DataRegistry>>,
     ship_registry: Res<RenderedShipRegistry>,
     mut crew_registry: ResMut<RenderedCrewRegistry>,
     selected_crew: Res<SelectedCrewState>,
@@ -699,6 +827,9 @@ pub fn sync_crew_visuals_system(
             continue;
         };
 
+        let species_def = catalog
+            .as_deref()
+            .and_then(|r| r.species(&member.species_id));
         let root_entity = spawn_crew_visual_hierarchy(
             &mut commands,
             &ship_assets,
@@ -706,6 +837,7 @@ pub fn sync_crew_visuals_system(
             ship_root,
             crew_entity,
             member,
+            species_def,
             loc,
             grid,
         );
@@ -729,7 +861,10 @@ pub fn sync_crew_visuals_system(
         root_tf.translation.y = local_pos.y;
         root_tf.translation.z = Z_CREW_TOKEN;
 
-        let spec = crew_visual_spec(member);
+        let species_def = catalog
+            .as_deref()
+            .and_then(|r| r.species(&member.species_id));
+        let spec = crew_visual_spec_for_species(member, species_def);
         let is_selected = selected_crew.selected == Some(crew_entity);
         let is_hovered = !is_selected && selected_crew.hovered == Some(crew_entity);
 
@@ -749,12 +884,15 @@ pub fn sync_crew_visuals_system(
         }
 
         // Update chassis downed state and health bar.
-        if let Ok(mut mat) = material_query.get_mut(root.body_chassis) {
-            mat.0 = if spec.downed {
-                crew_assets.chassis_downed_mat.clone()
-            } else {
-                crew_assets.chassis_dark_mat.clone()
-            };
+        let chassis_mat = if spec.downed {
+            crew_assets.chassis_downed_mat.clone()
+        } else {
+            crew_assets.chassis_dark_mat.clone()
+        };
+        for chassis_e in [root.head_chassis, root.body_chassis] {
+            if let Ok(mut mat) = material_query.get_mut(chassis_e) {
+                mat.0 = chassis_mat.clone();
+            }
         }
         for &downed_e in &root.downed_markers {
             if let Ok(mut vis) = visibility_query.get_mut(downed_e) {
@@ -820,10 +958,11 @@ fn spawn_crew_visual_hierarchy(
     ship_root: Entity,
     crew_entity: Entity,
     member: &CrewMember,
+    species_def: Option<&SpeciesDef>,
     loc: &CrewLocation,
     grid: &ShipInteriorGrid,
 ) -> Entity {
-    let spec = crew_visual_spec(member);
+    let spec = crew_visual_spec_for_species(member, species_def);
     let local_pos = crew_local_position(loc, grid);
     let dept_mat = match member.department {
         Department::Helm => crew_assets.dept_helm_mat.clone(),
@@ -832,14 +971,24 @@ fn spawn_crew_visual_hierarchy(
         Department::Medbay => crew_assets.dept_medbay_mat.clone(),
         Department::Logistics => crew_assets.dept_logistics_mat.clone(),
     };
-    let rank_mat = match member.rank {
-        CrewRank::SeniorOfficer => crew_assets.rank_senior_mat.clone(),
-        CrewRank::Specialist => crew_assets.rank_specialist_mat.clone(),
-        CrewRank::Junior => crew_assets.rank_junior_mat.clone(),
+    let (rank_mat, rank_frame_mesh) = match member.rank {
+        CrewRank::SeniorOfficer => (
+            crew_assets.rank_senior_mat.clone(),
+            crew_assets.rank_frame_senior.clone(),
+        ),
+        CrewRank::Specialist => (
+            crew_assets.rank_specialist_mat.clone(),
+            crew_assets.rank_frame_specialist.clone(),
+        ),
+        CrewRank::Junior => (
+            crew_assets.rank_junior_mat.clone(),
+            crew_assets.rank_frame_junior.clone(),
+        ),
     };
 
     let mut selection_ring = Entity::PLACEHOLDER;
     let mut hover_ring = Entity::PLACEHOLDER;
+    let mut head_chassis = Entity::PLACEHOLDER;
     let mut body_chassis = Entity::PLACEHOLDER;
     let mut health_bar_fill = Entity::PLACEHOLDER;
     let mut downed_markers = Vec::with_capacity(2);
@@ -858,7 +1007,7 @@ fn spawn_crew_visual_hierarchy(
                     Mesh2d(ship_assets.annulus.clone()),
                     MeshMaterial2d(crew_assets.select_ring_mat.clone()),
                     Transform::from_xyz(0.0, 0.0, Z_CREW_SELECTION - Z_CREW_TOKEN)
-                        .with_scale(Vec3::new(36.0, 36.0, 1.0)),
+                        .with_scale(Vec3::new(37.0, 37.0, 1.0)),
                     Visibility::Hidden,
                 ))
                 .with_children(|ring| {
@@ -886,74 +1035,115 @@ fn spawn_crew_visual_hierarchy(
                     Mesh2d(ship_assets.annulus.clone()),
                     MeshMaterial2d(crew_assets.hover_ring_mat.clone()),
                     Transform::from_xyz(0.0, 0.0, Z_CREW_SELECTION - Z_CREW_TOKEN - 0.05)
-                        .with_scale(Vec3::new(33.0, 33.0, 1.0)),
+                        .with_scale(Vec3::new(34.0, 34.0, 1.0)),
                     Visibility::Hidden,
                 ))
                 .id();
 
-            // Rank-colored outer collar.
+            // Channel 3 (Rank): outer frame/border weight + chevron pip badges (never obscures silhouette).
             parent.spawn((
-                Mesh2d(ship_assets.circle.clone()),
-                MeshMaterial2d(rank_mat),
-                Transform::from_xyz(0.0, 0.0, 0.0).with_scale(Vec3::new(26.0, 26.0, 1.0)),
+                Mesh2d(rank_frame_mesh),
+                MeshMaterial2d(rank_mat.clone()),
+                Transform::from_xyz(0.0, 0.0, 0.0).with_scale(Vec3::new(30.0, 30.0, 1.0)),
             ));
+            let badge_z = Z_CREW_BADGE - Z_CREW_TOKEN;
+            for pip_idx in 0..spec.rank_badge_count {
+                let pip_y = 2.0 + f32::from(pip_idx) * 4.2;
+                parent.spawn((
+                    Mesh2d(ship_assets.triangle_right.clone()),
+                    MeshMaterial2d(rank_mat.clone()),
+                    Transform::from_xyz(14.5, pip_y, badge_z + 0.04)
+                        .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2))
+                        .with_scale(Vec3::new(4.2, 4.8, 1.0)),
+                ));
+            }
 
-            // Dark inner crew token chassis.
-            body_chassis = parent
-                .spawn((
-                    Mesh2d(ship_assets.circle.clone()),
-                    MeshMaterial2d(crew_assets.chassis_dark_mat.clone()),
-                    Transform::from_xyz(0.0, 0.0, 0.1).with_scale(Vec3::new(21.0, 21.0, 1.0)),
-                ))
-                .id();
+            // Channel 1 (Species silhouette) + Channel 2 (Department uniform & icon).
+            match spec.species_silhouette {
+                SpeciesSilhouette::HumanoidStandard => {
+                    head_chassis = parent
+                        .spawn((
+                            Mesh2d(ship_assets.circle.clone()),
+                            MeshMaterial2d(crew_assets.chassis_dark_mat.clone()),
+                            Transform::from_xyz(0.0, 6.0, 0.1).with_scale(Vec3::new(9.5, 9.5, 1.0)),
+                        ))
+                        .id();
+                    parent.spawn((
+                        Mesh2d(ship_assets.unit_square.clone()),
+                        MeshMaterial2d(crew_assets.visor_light_mat.clone()),
+                        Transform::from_xyz(0.0, 6.5, 0.14).with_scale(Vec3::new(5.8, 1.9, 1.0)),
+                    ));
+
+                    body_chassis = parent
+                        .spawn((
+                            Mesh2d(ship_assets.hexagon.clone()),
+                            MeshMaterial2d(crew_assets.chassis_dark_mat.clone()),
+                            Transform::from_xyz(0.0, -3.5, 0.1)
+                                .with_scale(Vec3::new(18.5, 11.5, 1.0)),
+                        ))
+                        .id();
+
+                    // Primary Department uniform torso/shoulders + dark medallion backing for chest icon.
+                    parent.spawn((
+                        Mesh2d(ship_assets.unit_square.clone()),
+                        MeshMaterial2d(dept_mat.clone()),
+                        Transform::from_xyz(0.0, -3.5, 0.12).with_scale(Vec3::new(15.5, 8.0, 1.0)),
+                    ));
+                    parent.spawn((
+                        Mesh2d(ship_assets.circle.clone()),
+                        MeshMaterial2d(crew_assets.chassis_dark_mat.clone()),
+                        Transform::from_xyz(0.0, -3.5, 0.15).with_scale(Vec3::new(10.5, 10.5, 1.0)),
+                    ));
+                }
+            }
 
             // Department distinct icon shape (colorblind-safe shape + Okabe-Ito color).
-            let badge_z = Z_CREW_BADGE - Z_CREW_TOKEN;
+            let chest_y = -3.5_f32;
             match spec.badge_shape {
                 DepartmentBadgeShape::ForwardChevron => {
                     parent.spawn((
                         Mesh2d(ship_assets.triangle_right.clone()),
                         MeshMaterial2d(dept_mat),
-                        Transform::from_xyz(1.0, 0.0, badge_z)
-                            .with_scale(Vec3::new(13.0, 13.0, 1.0)),
+                        Transform::from_xyz(0.5, chest_y, badge_z)
+                            .with_scale(Vec3::new(8.5, 8.5, 1.0)),
                     ));
                 }
                 DepartmentBadgeShape::EngineerHexagon => {
                     parent.spawn((
                         Mesh2d(ship_assets.hexagon.clone()),
                         MeshMaterial2d(dept_mat),
-                        Transform::from_xyz(0.0, 0.0, badge_z)
-                            .with_scale(Vec3::new(13.5, 13.5, 1.0)),
+                        Transform::from_xyz(0.0, chest_y, badge_z)
+                            .with_scale(Vec3::new(9.0, 9.0, 1.0)),
                     ));
                 }
                 DepartmentBadgeShape::CrosshairRhombus => {
                     parent.spawn((
                         Mesh2d(ship_assets.rhombus.clone()),
                         MeshMaterial2d(dept_mat),
-                        Transform::from_xyz(0.0, 0.0, badge_z)
-                            .with_scale(Vec3::new(13.5, 13.5, 1.0)),
+                        Transform::from_xyz(0.0, chest_y, badge_z)
+                            .with_scale(Vec3::new(9.0, 9.0, 1.0)),
                     ));
                 }
                 DepartmentBadgeShape::MedicalCross => {
                     parent.spawn((
                         Mesh2d(ship_assets.unit_square.clone()),
                         MeshMaterial2d(dept_mat.clone()),
-                        Transform::from_xyz(0.0, 0.0, badge_z)
-                            .with_scale(Vec3::new(12.0, 4.2, 1.0)),
+                        Transform::from_xyz(0.0, chest_y, badge_z)
+                            .with_scale(Vec3::new(8.5, 2.8, 1.0)),
                     ));
                     parent.spawn((
                         Mesh2d(ship_assets.unit_square.clone()),
                         MeshMaterial2d(dept_mat),
-                        Transform::from_xyz(0.0, 0.0, badge_z + 0.02)
-                            .with_scale(Vec3::new(4.2, 12.0, 1.0)),
+                        Transform::from_xyz(0.0, chest_y, badge_z + 0.02)
+                            .with_scale(Vec3::new(2.8, 8.5, 1.0)),
                     ));
                 }
                 DepartmentBadgeShape::LogisticsCrate => {
                     parent.spawn((
                         Mesh2d(ship_assets.unit_square.clone()),
                         MeshMaterial2d(dept_mat),
-                        Transform::from_xyz(0.0, 0.0, badge_z)
-                            .with_scale(Vec3::new(11.0, 11.0, 1.0)),
+                        Transform::from_xyz(0.0, chest_y, badge_z)
+                            .with_scale(Vec3::new(7.5, 7.5, 1.0)),
                     ));
                 }
             }
@@ -965,7 +1155,7 @@ fn spawn_crew_visual_hierarchy(
                         .spawn((
                             Mesh2d(ship_assets.unit_square.clone()),
                             MeshMaterial2d(crew_assets.health_crit_mat.clone()),
-                            Transform::from_xyz(0.0, 0.0, badge_z + 0.1)
+                            Transform::from_xyz(0.0, 0.5, badge_z + 0.1)
                                 .with_rotation(Quat::from_rotation_z(angle))
                                 .with_scale(Vec3::new(20.0, 3.0, 1.0)),
                             Visibility::Hidden,
@@ -978,13 +1168,13 @@ fn spawn_crew_visual_hierarchy(
             parent.spawn((
                 Mesh2d(ship_assets.unit_square.clone()),
                 MeshMaterial2d(crew_assets.health_track_mat.clone()),
-                Transform::from_xyz(0.0, -16.5, badge_z).with_scale(Vec3::new(26.0, 5.0, 1.0)),
+                Transform::from_xyz(0.0, -17.5, badge_z).with_scale(Vec3::new(26.0, 5.0, 1.0)),
             ));
             health_bar_fill = parent
                 .spawn((
                     Mesh2d(ship_assets.unit_square.clone()),
                     MeshMaterial2d(crew_assets.health_ok_mat.clone()),
-                    Transform::from_xyz(0.0, -16.5, badge_z + 0.02)
+                    Transform::from_xyz(0.0, -17.5, badge_z + 0.02)
                         .with_scale(Vec3::new(24.0, 3.0, 1.0)),
                 ))
                 .id();
@@ -1085,6 +1275,7 @@ fn spawn_crew_visual_hierarchy(
     let root = CrewVisualRoot {
         crew_entity,
         ship_id: loc.ship_id,
+        head_chassis,
         body_chassis,
         selection_ring,
         hover_ring,
@@ -1258,7 +1449,7 @@ pub fn spawn_crew_status_hud_system(
                 position_type: PositionType::Absolute,
                 bottom: Val::Px(12.0),
                 left: Val::Px(12.0),
-                width: Val::Px(332.0),
+                width: Val::Px(356.0),
                 display: Display::None,
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(6.0),
@@ -1472,6 +1663,7 @@ pub fn spawn_crew_status_hud_system(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sync_crew_status_hud_system(
     selected_crew: Res<SelectedCrewState>,
+    catalog: Option<Res<DataRegistry>>,
     crew: Query<(&CrewMember, Option<&CrewExertion>)>,
     mut root_query: Query<(&mut Node, &mut BorderColor), With<CrewStatusHudRoot>>,
     mut header_query: Query<
@@ -1552,10 +1744,15 @@ pub fn sync_crew_status_hud_system(
         return;
     };
 
-    let spec = crew_visual_spec(member);
+    let species_def = catalog
+        .as_deref()
+        .and_then(|r| r.species(&member.species_id));
+    let spec = crew_visual_spec_for_species(member, species_def);
     let (dept_tag, dept_glyph, dept_name) = department_badge(member.department);
     let rank = rank_tag(member.rank);
-    let (hp, _, hp_badge) = crew_health_pct_and_badge(member);
+    let species_name = resolve_species_display_name(&member.species_id, species_def);
+    let species_tag = species_badge_tag(&member.species_id, species_def);
+    let health = crew_health_display(member);
     let exertion_str = match exertion.copied().unwrap_or(CrewExertion::Idle) {
         CrewExertion::Idle => "Idle",
         CrewExertion::Moving => "Moving",
@@ -1573,11 +1770,13 @@ pub fn sync_crew_status_hud_system(
     }
     for mut text in &mut stats_query {
         text.0 = format!(
-            "Dept: {dept_glyph} {dept_name} ({exertion_str}) | Health: {hp:.0}% {hp_badge}"
+            "Species: [{species_tag}] {species_name} | Dept: {dept_glyph} {dept_name} ({exertion_str})\n\
+             Health: {:.0} / {:.0} | {:.0}% {}",
+            health.hp, health.max_hp, health.pct, health.badge
         );
     }
     for (mut node, mut bg) in &mut health_bar_query {
-        node.width = Val::Percent(hp);
+        node.width = Val::Percent(health.pct);
         bg.0 = spec.health_color;
     }
     for mut text in &mut order_query {

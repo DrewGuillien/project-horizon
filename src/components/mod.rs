@@ -300,6 +300,15 @@ impl TileKind {
             Self::Floor | Self::Corridor | Self::BulkheadDoor | Self::Hardpoint
         )
     }
+
+    /// Returns `true` if this tile kind holds interior atmosphere (`Floor`, `Corridor`, `BulkheadDoor`, `Airlock`).
+    #[inline]
+    pub const fn is_pressurized(self) -> bool {
+        matches!(
+            self,
+            Self::Floor | Self::Corridor | Self::BulkheadDoor | Self::Airlock
+        )
+    }
 }
 
 /// Per-tile physical, atmospheric, power, and persistent scar state.
