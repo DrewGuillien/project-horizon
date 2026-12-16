@@ -126,11 +126,7 @@ pub struct DiegeticOverlayState {
 
 /// Classifies a tile's oxygen state into `Sealed`, `Normal`, `Low`, or `Vacuum`.
 pub fn classify_oxygen_tier(kind: TileKind, oxygen_pct: f32) -> OxygenVisualTier {
-    let is_pressurized = matches!(
-        kind,
-        TileKind::Floor | TileKind::Corridor | TileKind::BulkheadDoor | TileKind::Airlock
-    );
-    if !is_pressurized {
+    if !kind.is_pressurized() {
         return OxygenVisualTier::Sealed;
     }
 
@@ -146,7 +142,7 @@ pub fn classify_oxygen_tier(kind: TileKind, oxygen_pct: f32) -> OxygenVisualTier
 
 /// Returns normalized oxygen fill `[0.0, 1.0]` for pressurized tiles (`0.0` for sealed tiles).
 pub fn normalized_o2_fill(kind: TileKind, oxygen_pct: f32) -> f32 {
-    if matches!(kind, TileKind::HullWall | TileKind::Hardpoint) {
+    if !kind.is_pressurized() {
         return 0.0;
     }
     sanitize_unit_float(oxygen_pct / 100.0)
@@ -216,6 +212,15 @@ pub fn sorted_nonzero_tile_gases(
     entries
 }
 
+fn pick_higher_gas_concentration<'a>(best: &mut Option<(&'a str, f32)>, gas_id: &'a str, pct: f32) {
+    let replace = best.is_none_or(|(best_id, best_pct)| {
+        pct > best_pct + 1e-4 || ((pct - best_pct).abs() <= 1e-4 && gas_id < best_id)
+    });
+    if replace {
+        *best = Some((gas_id, pct));
+    }
+}
+
 /// Classifies non-breathable and toxic gas contamination on `tile` for `species`
 /// (defaulting to Human `"oxygen"` breathable / `"carbon_dioxide" > 10%` toxic when `species` is `None`).
 pub fn classify_gas_hazard(
@@ -223,11 +228,7 @@ pub fn classify_gas_hazard(
     species: Option<&SpeciesDef>,
     gas_defs: Option<&HashMap<String, GasDef>>,
 ) -> TileGasHazardSpec {
-    let is_pressurized = matches!(
-        tile.kind,
-        TileKind::Floor | TileKind::Corridor | TileKind::BulkheadDoor | TileKind::Airlock
-    );
-    if !is_pressurized {
+    if !tile.kind.is_pressurized() {
         return TileGasHazardSpec {
             tier: GasHazardTier::None,
             dominant_gas_id: None,
@@ -247,13 +248,7 @@ pub fn classify_gas_hazard(
                 0.0
             };
             if pct > max_safe {
-                let replace = best_toxic.is_none_or(|(best_id, best_pct)| {
-                    pct > best_pct + 1e-4
-                        || ((pct - best_pct).abs() <= 1e-4 && toxic.gas_id.as_str() < best_id)
-                });
-                if replace {
-                    best_toxic = Some((toxic.gas_id.as_str(), pct));
-                }
+                pick_higher_gas_concentration(&mut best_toxic, toxic.gas_id.as_str(), pct);
             }
         }
     } else {
@@ -284,13 +279,7 @@ pub fn classify_gas_hazard(
         }
         let pct = raw_pct.clamp(0.0, 100.0);
         if pct >= SIGNIFICANT_NON_BREATHABLE_PCT {
-            let replace = best_non_breathable.is_none_or(|(best_id, best_pct)| {
-                pct > best_pct + 1e-4
-                    || ((pct - best_pct).abs() <= 1e-4 && gas_id.as_str() < best_id)
-            });
-            if replace {
-                best_non_breathable = Some((gas_id.as_str(), pct));
-            }
+            pick_higher_gas_concentration(&mut best_non_breathable, gas_id.as_str(), pct);
         }
     }
 
@@ -319,7 +308,7 @@ pub fn format_tile_gases_breakdown(
 ) -> String {
     let entries = sorted_nonzero_tile_gases(tile, gas_defs);
     if entries.is_empty() {
-        return if matches!(tile.kind, TileKind::HullWall | TileKind::Hardpoint) {
+        return if !tile.kind.is_pressurized() {
             "[SEALED]".to_string()
         } else {
             "None (0.0% Vacuum)".to_string()
@@ -361,7 +350,7 @@ pub fn format_tile_telemetry_with_context(
     };
 
     let o2 = tile.gas_pct("oxygen");
-    let o2_badge = if matches!(tile.kind, TileKind::HullWall | TileKind::Hardpoint) {
+    let o2_badge = if !tile.kind.is_pressurized() {
         "[SEAL]"
     } else if o2 <= 1.0 {
         "[X] VACUUM"

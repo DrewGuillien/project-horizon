@@ -3,7 +3,7 @@
 //! Strictly decoupled from simulation mutation: reads `ShipInteriorGrid` and
 //! `SelectedTileState` immutably and emits `ToggleDoor` / `DevHazardCommand` messages.
 
-use crate::components::{ShipInteriorGrid, ShipTile, TileKind};
+use crate::components::{ShipInteriorGrid, ShipTile};
 use crate::resources::{DataRegistry, GasDef};
 use crate::systems::{
     DevHazardAction, DevHazardCommand, ToggleDoor, tile_has_conduit, tile_has_door,
@@ -48,13 +48,6 @@ pub enum DevPaletteAction {
 pub enum DevHotkeyAction {
     Door(ToggleDoor),
     Hazard(DevHazardCommand),
-}
-
-fn is_pressurized_tile(tile: &ShipTile) -> bool {
-    matches!(
-        tile.kind,
-        TileKind::Floor | TileKind::Corridor | TileKind::BulkheadDoor | TileKind::Airlock
-    )
 }
 
 /// Maps playtester hotkeys (`O`, `B`, `F`, `P`, `G`, `V`, `X`) to decoupled tile command messages.
@@ -456,6 +449,93 @@ fn sorted_registered_gas_ids(gas_defs: Option<&HashMap<String, GasDef>>) -> Vec<
     ids
 }
 
+fn populate_dev_gas_rows(
+    commands: &mut Commands,
+    container_entity: Entity,
+    desired_gas_ids: &[String],
+    gas_defs: Option<&HashMap<String, GasDef>>,
+) {
+    commands.entity(container_entity).despawn_children();
+    commands.entity(container_entity).with_children(|list| {
+        for gas_id in desired_gas_ids {
+            let abbr = gas_abbreviation(gas_id, gas_defs.and_then(|d| d.get(gas_id.as_str())));
+            list.spawn(Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(4.0),
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn((
+                    Text::new(format!("{abbr}:")),
+                    TextFont {
+                        font_size: FontSize::Px(12.0),
+                        weight: FontWeight::BOLD,
+                        ..default()
+                    },
+                    TextColor(hud_palette::TEXT_PRIMARY),
+                    Node {
+                        min_width: Val::Px(42.0),
+                        ..default()
+                    },
+                ));
+
+                for (delta_pct, delta_label) in [(25_i16, "+25%"), (-25_i16, "-25%")] {
+                    let gas_for_btn = gas_id.clone();
+                    let gas_for_obs = gas_id.clone();
+                    row.spawn((
+                        Button,
+                        Hovered::default(),
+                        DevGasAdjustButton {
+                            gas_id: gas_for_btn,
+                            delta_pct,
+                        },
+                        Node {
+                            flex_grow: 1.0,
+                            padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)),
+                            border: UiRect::all(Val::Px(1.0)),
+                            border_radius: BorderRadius::all(Val::Px(4.0)),
+                            justify_content: JustifyContent::Center,
+                            ..default()
+                        },
+                        BackgroundColor(hud_palette::BTN_IDLE_BG),
+                        BorderColor::all(hud_palette::BTN_IDLE_BORDER),
+                        observe(
+                            move |_activate: On<Activate>,
+                                  selected: Res<SelectedTileState>,
+                                  mut hazard_writer: MessageWriter<DevHazardCommand>| {
+                                let Some(target) = selected.selected.or(selected.hovered) else {
+                                    return;
+                                };
+                                hazard_writer.write(DevHazardCommand {
+                                    ship_entity: target.ship_entity,
+                                    tile: target.pos,
+                                    action: DevHazardAction::AdjustGas {
+                                        gas_id: gas_for_obs.clone(),
+                                        delta_pct,
+                                    },
+                                });
+                            },
+                        ),
+                    ))
+                    .with_children(|btn| {
+                        btn.spawn((
+                            DevGasAdjustButtonText,
+                            Text::new(format!("{abbr} {delta_label}")),
+                            TextFont {
+                                font_size: FontSize::Px(11.0),
+                                weight: FontWeight::MEDIUM,
+                                ..default()
+                            },
+                            TextColor(hud_palette::TEXT_PRIMARY),
+                        ));
+                    });
+                }
+            });
+        }
+    });
+}
+
 /// Synchronizes the `dev-tools` drawer visibility, live tile telemetry, gas controls, and button states.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sync_dev_tools_palette_system(
@@ -524,100 +604,19 @@ pub fn sync_dev_tools_palette_system(
 ) {
     let gas_defs = catalog.as_deref().map(|r| &r.gases);
     let default_species = catalog.as_deref().and_then(|r| r.species("human"));
-    let desired_gas_ids = sorted_registered_gas_ids(gas_defs);
+    let catalog_changed = catalog.as_ref().is_some_and(|c| c.is_changed());
 
-    for (container_entity, mut container) in &mut gas_container_query {
-        if container.populated_gas_ids == desired_gas_ids {
-            continue;
-        }
-        commands.entity(container_entity).despawn_children();
-        container.populated_gas_ids = desired_gas_ids.clone();
-
-        commands.entity(container_entity).with_children(|list| {
-            for gas_id in &desired_gas_ids {
-                let abbr = gas_abbreviation(gas_id, gas_defs.and_then(|d| d.get(gas_id.as_str())));
-                list.spawn(Node {
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    column_gap: Val::Px(4.0),
-                    ..default()
-                })
-                .with_children(|row| {
-                    row.spawn((
-                        Text::new(format!("{abbr}:")),
-                        TextFont {
-                            font_size: FontSize::Px(12.0),
-                            weight: FontWeight::BOLD,
-                            ..default()
-                        },
-                        TextColor(hud_palette::TEXT_PRIMARY),
-                        Node {
-                            min_width: Val::Px(42.0),
-                            ..default()
-                        },
-                    ));
-
-                    for (delta_pct, delta_label) in [(25_i16, "+25%"), (-25_i16, "-25%")] {
-                        let gas_for_btn = gas_id.clone();
-                        let gas_for_obs = gas_id.clone();
-                        row
-                            .spawn(
-                                (
-                                    Button,
-                                    Hovered::default(),
-                                    DevGasAdjustButton {
-                                        gas_id: gas_for_btn,
-                                        delta_pct,
-                                    },
-                                    Node {
-                                        flex_grow: 1.0,
-                                        padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)),
-                                        border: UiRect::all(Val::Px(1.0)),
-                                        border_radius: BorderRadius::all(Val::Px(4.0)),
-                                        justify_content: JustifyContent::Center,
-                                        ..default()
-                                    },
-                                    BackgroundColor(hud_palette::BTN_IDLE_BG),
-                                    BorderColor::all(hud_palette::BTN_IDLE_BORDER),
-                                    observe(
-                                        move |_activate: On<Activate>,
-                                              selected: Res<SelectedTileState>,
-                                              mut hazard_writer: MessageWriter<
-                                            DevHazardCommand,
-                                        >| {
-                                            let Some(target) =
-                                                selected.selected.or(selected.hovered)
-                                            else {
-                                                return;
-                                            };
-                                            hazard_writer.write(DevHazardCommand {
-                                                ship_entity: target.ship_entity,
-                                                tile: target.pos,
-                                                action: DevHazardAction::AdjustGas {
-                                                    gas_id: gas_for_obs.clone(),
-                                                    delta_pct,
-                                                },
-                                            });
-                                        },
-                                    ),
-                                ),
-                            )
-                            .with_children(|btn| {
-                                btn.spawn((
-                                    DevGasAdjustButtonText,
-                                    Text::new(format!("{abbr} {delta_label}")),
-                                    TextFont {
-                                        font_size: FontSize::Px(11.0),
-                                        weight: FontWeight::MEDIUM,
-                                        ..default()
-                                    },
-                                    TextColor(hud_palette::TEXT_PRIMARY),
-                                ));
-                            });
-                    }
-                });
+    if gas_container_query
+        .iter()
+        .any(|(_, c)| c.populated_gas_ids.is_empty() || catalog_changed)
+    {
+        let desired_gas_ids = sorted_registered_gas_ids(gas_defs);
+        for (container_entity, mut container) in &mut gas_container_query {
+            if container.populated_gas_ids != desired_gas_ids {
+                container.populated_gas_ids = desired_gas_ids.clone();
+                populate_dev_gas_rows(&mut commands, container_entity, &desired_gas_ids, gas_defs);
             }
-        });
+        }
     }
 
     for mut node in &mut drawer_query {
@@ -665,7 +664,7 @@ pub fn sync_dev_tools_palette_system(
         *border = BorderColor::all(next_border);
     }
 
-    let gas_applicable = tile_ref.is_some_and(is_pressurized_tile);
+    let gas_applicable = tile_ref.is_some_and(|t| t.kind.is_pressurized());
     for (btn, hovered, pressed, mut bg, mut border) in &mut gas_btn_query {
         let has_gas =
             tile_ref.is_some_and(|t| t.gas_pct(&btn.gas_id) > 0.0 && btn.gas_id != "oxygen");
@@ -700,7 +699,7 @@ fn is_action_applicable(action: DevPaletteAction, tile: Option<&ShipTile>) -> bo
     match action {
         DevPaletteAction::ToggleDoor => tile_has_door(tile.kind),
         DevPaletteAction::ToggleBreach | DevPaletteAction::ClearHazards => true,
-        DevPaletteAction::ToggleFire | DevPaletteAction::VentGases => is_pressurized_tile(tile),
+        DevPaletteAction::ToggleFire | DevPaletteAction::VentGases => tile.kind.is_pressurized(),
         DevPaletteAction::ToggleConduit => tile_has_conduit(tile.kind),
     }
 }
@@ -715,7 +714,7 @@ fn is_action_hazard_active(action: DevPaletteAction, tile: Option<&ShipTile>) ->
         DevPaletteAction::ToggleFire => tile.fire_intensity > 0.0,
         DevPaletteAction::ToggleConduit => tile_has_conduit(tile.kind) && !tile.conduit_intact,
         DevPaletteAction::VentGases => {
-            is_pressurized_tile(tile) && tile.gases.values().all(|&v| v <= 0.0)
+            tile.kind.is_pressurized() && tile.gases.values().all(|&v| v <= 0.0)
         }
         DevPaletteAction::ClearHazards => false,
     }
@@ -740,7 +739,7 @@ fn dev_action_label(action: DevPaletteAction, tile: Option<&ShipTile>) -> String
         }
         (DevPaletteAction::ToggleBreach, None) => "[B] Breach: Inject / Seal".to_string(),
         (DevPaletteAction::ToggleFire, Some(t)) => {
-            if !is_pressurized_tile(t) {
+            if !t.kind.is_pressurized() {
                 "[F] Fire (Floor/Door only)".to_string()
             } else if t.fire_intensity > 0.0 {
                 "[F] Fire: Exting. [BURNING]".to_string()
@@ -760,7 +759,7 @@ fn dev_action_label(action: DevPaletteAction, tile: Option<&ShipTile>) -> String
         }
         (DevPaletteAction::ToggleConduit, None) => "[P] Conduit: Sever / Restore".to_string(),
         (DevPaletteAction::VentGases, Some(t)) => {
-            if !is_pressurized_tile(t) {
+            if !t.kind.is_pressurized() {
                 "[V] Gases (Sealed tile)".to_string()
             } else {
                 "[V] Gases: Vent All (0%)".to_string()

@@ -250,7 +250,15 @@ pub fn format_crew_order_label(order: &CrewOrder) -> String {
     }
 }
 
-fn crew_health_pct_and_badge(member: &CrewMember) -> (f32, f32, f32, f32, &'static str) {
+struct CrewHealthDisplay {
+    hp: f32,
+    max_hp: f32,
+    pct: f32,
+    norm: f32,
+    badge: &'static str,
+}
+
+fn crew_health_display(member: &CrewMember) -> CrewHealthDisplay {
     let max_hp = if member.max_health.is_finite() && member.max_health > 0.0 {
         member.max_health
     } else {
@@ -271,7 +279,13 @@ fn crew_health_pct_and_badge(member: &CrewMember) -> (f32, f32, f32, f32, &'stat
     } else {
         "[OK]"
     };
-    (hp, max_hp, pct, (pct / 100.0).clamp(0.0, 1.0), badge)
+    CrewHealthDisplay {
+        hp,
+        max_hp,
+        pct,
+        norm: (pct / 100.0).clamp(0.0, 1.0),
+        badge,
+    }
 }
 
 /// Formats a compact, legible crew status summary containing species, name, department,
@@ -285,7 +299,7 @@ pub fn format_crew_status_summary_for_species(
     let rank = rank_tag(member.rank);
     let species_name = resolve_species_display_name(&member.species_id, species);
     let species_tag = species_badge_tag(&member.species_id, species);
-    let (hp, max_hp, pct, _, hp_badge) = crew_health_pct_and_badge(member);
+    let health = crew_health_display(member);
     let exertion_str = match exertion.unwrap_or(CrewExertion::Idle) {
         CrewExertion::Idle => "Idle",
         CrewExertion::Moving => "Moving",
@@ -297,9 +311,9 @@ pub fn format_crew_status_summary_for_species(
         "[{dept_tag} | {rank}] {}\n\
          Species: [{species_tag}] {species_name}\n\
          Dept:    {dept_glyph} {dept_name} | {exertion_str}\n\
-         HP:      {hp:.0} / {max_hp:.0} | {pct:.0}% {hp_badge}\n\
+         HP:      {:.0} / {:.0} | {:.0}% {}\n\
          Order:   {order_str}",
-        member.name
+        member.name, health.hp, health.max_hp, health.pct, health.badge
     )
 }
 
@@ -346,11 +360,11 @@ pub fn crew_visual_spec_for_species(
         CrewRank::SeniorOfficer => (crew_palette::RANK_SENIOR, 3.5, 3),
     };
 
-    let (_, _, pct, health_norm, _) = crew_health_pct_and_badge(member);
-    let downed = pct <= 0.0;
-    let health_color = if pct < 25.0 {
+    let health = crew_health_display(member);
+    let downed = health.pct <= 0.0;
+    let health_color = if health.pct < 25.0 {
         crew_palette::HEALTH_CRIT
-    } else if pct < 60.0 {
+    } else if health.pct < 60.0 {
         crew_palette::HEALTH_WARN
     } else {
         crew_palette::HEALTH_OK
@@ -363,7 +377,7 @@ pub fn crew_visual_spec_for_species(
         rank_color,
         rank_border_weight,
         rank_badge_count,
-        health_norm,
+        health_norm: health.norm,
         health_color,
         downed,
     }
@@ -1738,7 +1752,7 @@ pub fn sync_crew_status_hud_system(
     let rank = rank_tag(member.rank);
     let species_name = resolve_species_display_name(&member.species_id, species_def);
     let species_tag = species_badge_tag(&member.species_id, species_def);
-    let (hp, max_hp, pct, _, hp_badge) = crew_health_pct_and_badge(member);
+    let health = crew_health_display(member);
     let exertion_str = match exertion.copied().unwrap_or(CrewExertion::Idle) {
         CrewExertion::Idle => "Idle",
         CrewExertion::Moving => "Moving",
@@ -1757,11 +1771,12 @@ pub fn sync_crew_status_hud_system(
     for mut text in &mut stats_query {
         text.0 = format!(
             "Species: [{species_tag}] {species_name} | Dept: {dept_glyph} {dept_name} ({exertion_str})\n\
-             Health: {hp:.0} / {max_hp:.0} | {pct:.0}% {hp_badge}"
+             Health: {:.0} / {:.0} | {:.0}% {}",
+            health.hp, health.max_hp, health.pct, health.badge
         );
     }
     for (mut node, mut bg) in &mut health_bar_query {
-        node.width = Val::Percent(pct);
+        node.width = Val::Percent(health.pct);
         bg.0 = spec.health_color;
     }
     for mut text in &mut order_query {

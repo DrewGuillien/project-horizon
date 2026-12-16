@@ -129,10 +129,7 @@ pub fn apply_dev_hazard_action(
         return false;
     };
 
-    let is_pressurized = matches!(
-        tile.kind,
-        TileKind::Floor | TileKind::Corridor | TileKind::BulkheadDoor | TileKind::Airlock
-    );
+    let is_pressurized = tile.kind.is_pressurized();
 
     match action {
         DevHazardAction::ToggleBreach => {

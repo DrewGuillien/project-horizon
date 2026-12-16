@@ -310,7 +310,7 @@ pub fn tile_visual_spec_for_context(
     let oxygen_tier = classify_oxygen_tier(tile.kind, oxygen_pct);
     let oxygen_pct_norm = normalized_o2_fill(tile.kind, oxygen_pct);
     let gas_hazard = classify_gas_hazard(tile, species, gas_defs);
-    let fire_tier = if matches!(tile.kind, TileKind::HullWall | TileKind::Hardpoint) {
+    let fire_tier = if !tile.kind.is_pressurized() {
         FireIntensityTier::None
     } else {
         classify_fire_tier(tile.fire_intensity)
@@ -1562,7 +1562,7 @@ fn spawn_tile_visuals(
         .id();
 
     // Fire overlays: thermal tint, distinct flame + core glyph, and 3-pip intensity meter.
-    let can_burn = !matches!(tile.kind, TileKind::HullWall | TileKind::Hardpoint);
+    let can_burn = tile.kind.is_pressurized();
     let fire_shade =
         if can_burn {
             let shade_mat = match spec.fire_tier {
