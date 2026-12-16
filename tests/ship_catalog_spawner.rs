@@ -1063,26 +1063,18 @@ fn phase2_placeholder_sprites_exist_with_rgba_alpha_and_snake_case_paths() {
             let idx = ((y as usize) * (ihdr_width as usize) + (x as usize)) * 4 + 3;
             rgba[idx]
         };
-        assert_eq!(
-            alpha_at(0, 0),
-            0,
-            "`{rel_path}` top-left corner must be transparent"
-        );
-        assert_eq!(
-            alpha_at(ihdr_width - 1, 0),
-            0,
-            "`{rel_path}` top-right corner must be transparent"
-        );
-        assert_eq!(
-            alpha_at(0, ihdr_height - 1),
-            0,
-            "`{rel_path}` bottom-left corner must be transparent"
-        );
-        assert_eq!(
-            alpha_at(ihdr_width - 1, ihdr_height - 1),
-            0,
-            "`{rel_path}` bottom-right corner must be transparent"
-        );
+        for (label, x, y) in [
+            ("top-left", 0, 0),
+            ("top-right", ihdr_width - 1, 0),
+            ("bottom-left", 0, ihdr_height - 1),
+            ("bottom-right", ihdr_width - 1, ihdr_height - 1),
+        ] {
+            assert_eq!(
+                alpha_at(x, y),
+                0,
+                "`{rel_path}` {label} corner must be transparent"
+            );
+        }
 
         let (pixels, remainder) = rgba.as_chunks::<4>();
         assert!(remainder.is_empty());
