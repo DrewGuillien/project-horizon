@@ -848,6 +848,7 @@ fn u16_max_submodule_footprint_bounds_never_panic() {
         hardpoint_id: None,
         active: true,
         health: 100.0,
+        thermal: Default::default(),
     };
     let member = CrewMember {
         name: "Test".to_string(),

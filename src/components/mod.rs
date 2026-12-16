@@ -6,6 +6,7 @@
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::f32::consts::PI;
 
 /// 2D integer grid coordinate using fixed-width `u16` for cross-platform serialization.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -179,7 +180,7 @@ pub struct WeaponSpec {
 }
 
 /// Unique persistent ID used across save files instead of ephemeral Bevy `Entity` IDs.
-#[derive(Component, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Component, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PersistentId(pub u64);
 
 /// Interior tile grid for a ship entity.
@@ -242,6 +243,33 @@ fn default_submodule_health() -> f32 {
     100.0
 }
 
+/// Default maximum thermal load threshold before a `Submodule` overheats (`ADR-007`).
+pub const DEFAULT_SUBMODULE_MAX_HEAT: f32 = 100.0;
+
+fn default_submodule_max_heat() -> f32 {
+    DEFAULT_SUBMODULE_MAX_HEAT
+}
+
+/// Per-submodule thermal load tracking overheat throttling and tile fire risk (`ADR-007`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(default)]
+pub struct ThermalState {
+    pub heat: f32,
+    #[serde(default = "default_submodule_max_heat")]
+    pub max_heat: f32,
+    pub overheated: bool,
+}
+
+impl Default for ThermalState {
+    fn default() -> Self {
+        Self {
+            heat: 0.0,
+            max_heat: DEFAULT_SUBMODULE_MAX_HEAT,
+            overheated: false,
+        }
+    }
+}
+
 /// Authoritative installed submodule entity linked to a ship via `PersistentId`.
 #[derive(Component, Serialize, Deserialize, Debug, Clone)]
 pub struct Submodule {
@@ -265,6 +293,8 @@ pub struct Submodule {
     pub active: bool,
     #[serde(default = "default_submodule_health")]
     pub health: f32,
+    #[serde(default)]
+    pub thermal: ThermalState,
 }
 
 /// Structural category of a single ship interior tile.
@@ -667,5 +697,302 @@ impl BezierFlightPlan {
         self.segments.clear();
         self.active_segment = 0;
         self.segment_t = 0.0;
+    }
+}
+
+/// Directional shield sector quadrant around a vessel (`ADR-007`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShieldArcKind {
+    Fore,
+    Aft,
+    Port,
+    Starboard,
+}
+
+/// Individual directional shield arc capacity and recharge delay state (`ADR-007`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+#[serde(default)]
+pub struct ShieldArc {
+    pub current: f32,
+    pub max: f32,
+    pub recharge_delay_remaining: f32,
+}
+
+/// 4-arc directional deflector shields (`Fore`, `Aft`, `Port`, `Starboard`) (`ADR-007`).
+#[derive(Component, Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(default)]
+pub struct ShieldArcs {
+    pub fore: ShieldArc,
+    pub aft: ShieldArc,
+    pub port: ShieldArc,
+    pub starboard: ShieldArc,
+    pub recharge_per_sec: f32,
+    pub recharge_delay_secs: f32,
+}
+
+impl ShieldArcs {
+    /// Creates a `ShieldArcs` with uniform capacity across all 4 directional quadrants.
+    pub fn uniform(max_arc_capacity: f32, recharge_per_sec: f32, recharge_delay_secs: f32) -> Self {
+        let cap = if max_arc_capacity.is_finite() {
+            max_arc_capacity.max(0.0)
+        } else {
+            0.0
+        };
+        let arc = ShieldArc {
+            current: cap,
+            max: cap,
+            recharge_delay_remaining: 0.0,
+        };
+        Self {
+            fore: arc,
+            aft: arc,
+            port: arc,
+            starboard: arc,
+            recharge_per_sec: if recharge_per_sec.is_finite() {
+                recharge_per_sec.max(0.0)
+            } else {
+                0.0
+            },
+            recharge_delay_secs: if recharge_delay_secs.is_finite() {
+                recharge_delay_secs.max(0.0)
+            } else {
+                0.0
+            },
+        }
+    }
+
+    /// Resolves a ship-local impact angle (radians, `0` = `+X` Fore, `+PI/2` = `+Y` Port)
+    /// into the struck `ShieldArcKind`.
+    pub fn resolve_impact_arc(local_angle_rad: f32) -> ShieldArcKind {
+        let a = if local_angle_rad.is_finite() {
+            (local_angle_rad + PI).rem_euclid(2.0 * PI) - PI
+        } else {
+            0.0
+        };
+        let q = PI * 0.25;
+        let q3 = PI * 0.75;
+        if (-q..=q).contains(&a) {
+            ShieldArcKind::Fore
+        } else if a > q && a < q3 {
+            ShieldArcKind::Port
+        } else if a < -q && a > -q3 {
+            ShieldArcKind::Starboard
+        } else {
+            ShieldArcKind::Aft
+        }
+    }
+
+    /// Returns a shared reference to the specified directional `ShieldArc`.
+    #[inline]
+    pub const fn arc(&self, kind: ShieldArcKind) -> &ShieldArc {
+        match kind {
+            ShieldArcKind::Fore => &self.fore,
+            ShieldArcKind::Aft => &self.aft,
+            ShieldArcKind::Port => &self.port,
+            ShieldArcKind::Starboard => &self.starboard,
+        }
+    }
+
+    /// Returns a mutable reference to the specified directional `ShieldArc`.
+    #[inline]
+    pub fn arc_mut(&mut self, kind: ShieldArcKind) -> &mut ShieldArc {
+        match kind {
+            ShieldArcKind::Fore => &mut self.fore,
+            ShieldArcKind::Aft => &mut self.aft,
+            ShieldArcKind::Port => &mut self.port,
+            ShieldArcKind::Starboard => &mut self.starboard,
+        }
+    }
+
+    /// Returns sum of `current` across all 4 shield arcs.
+    pub fn total_current(&self) -> f32 {
+        self.fore.current + self.aft.current + self.port.current + self.starboard.current
+    }
+
+    /// Returns sum of `max` across all 4 shield arcs.
+    pub fn total_max(&self) -> f32 {
+        self.fore.max + self.aft.max + self.port.max + self.starboard.max
+    }
+}
+
+/// Player-configurable firing stance for an exterior weapon hardpoint (`ADR-007`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WeaponFiringMode {
+    HoldFire,
+    #[default]
+    FireAtWill,
+    FocusTarget,
+}
+
+/// Primary hostile contact selected by the player or AI on a vessel (`ADR-007`).
+#[derive(Component, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct CombatTargetState {
+    pub selected_target: Option<PersistentId>,
+}
+
+/// Bitmask status flags reporting why a weapon cannot currently fire or is throttled (`ADR-007`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[serde(default)]
+pub struct WeaponStatusFlags(pub u8);
+
+impl WeaponStatusFlags {
+    pub const NONE: Self = Self(0);
+    pub const UNMANNED: Self = Self(1 << 0);
+    pub const NO_POWER: Self = Self(1 << 1);
+    pub const OVERHEATED: Self = Self(1 << 2);
+    pub const OUT_OF_ARC: Self = Self(1 << 3);
+    pub const SLEWING: Self = Self(1 << 4);
+
+    /// Returns `true` if all bits in `other` are set.
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Sets all bits in `other`.
+    #[inline]
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// Clears all bits in `other`.
+    #[inline]
+    pub fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+
+    /// Returns `true` if no status flags are set.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl std::ops::BitOr for WeaponStatusFlags {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for WeaponStatusFlags {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Live weapon turret orientation, cooldown, firing mode, and operational flags (`ADR-007`).
+#[derive(Component, Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(default)]
+pub struct WeaponHardpointState {
+    pub hardpoint_id: String,
+    pub submodule_id: PersistentId,
+    pub current_turret_angle_deg: f32,
+    pub cooldown_remaining: f32,
+    pub firing_mode: WeaponFiringMode,
+    pub status_flags: WeaponStatusFlags,
+    pub shots_fired: u64,
+}
+
+impl WeaponHardpointState {
+    /// Returns `true` when the weapon has no blocking status flags (`Unmanned | NoPower | OutOfArc | Slewing`).
+    #[inline]
+    pub const fn can_fire_when_ready(&self) -> bool {
+        let blocking = WeaponStatusFlags::UNMANNED.0
+            | WeaponStatusFlags::NO_POWER.0
+            | WeaponStatusFlags::OUT_OF_ARC.0
+            | WeaponStatusFlags::SLEWING.0;
+        (self.status_flags.0 & blocking) == 0
+    }
+}
+
+/// In-flight ballistic, thermal, or interceptable guided ordnance projectile (`ADR-007`).
+#[derive(Component, Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct Projectile {
+    pub owner_id: PersistentId,
+    pub source_weapon_id: PersistentId,
+    pub target_id: Option<PersistentId>,
+    pub damage_profile: DamageProfile,
+    pub weapon_role: WeaponRole,
+    pub x: f64,
+    pub y: f64,
+    pub vx: f32,
+    pub vy: f32,
+    pub damage: f32,
+    pub armor_penetration: f32,
+    pub scar_impulse: f32,
+    pub shield_penetration_mult: f32,
+    pub shield_drain_mult: f32,
+    pub heat_impulse: f32,
+    pub remaining_range: f32,
+    /// Phase 3+ interceptable Guided Ordnance hook prioritized by `PointDefense` under `FireAtWill`.
+    pub is_guided_ordnance: bool,
+    pub ordnance_hp: f32,
+}
+
+impl Default for Projectile {
+    fn default() -> Self {
+        Self {
+            owner_id: PersistentId(0),
+            source_weapon_id: PersistentId(0),
+            target_id: None,
+            damage_profile: DamageProfile::Kinetic,
+            weapon_role: WeaponRole::AllPurpose,
+            x: 0.0,
+            y: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            damage: 10.0,
+            armor_penetration: 0.3,
+            scar_impulse: 0.1,
+            shield_penetration_mult: 0.2,
+            shield_drain_mult: 1.0,
+            heat_impulse: 0.0,
+            remaining_range: 500.0,
+            is_guided_ordnance: false,
+            ordnance_hp: 0.0,
+        }
+    }
+}
+
+/// Simplified Phase 2 target or combat drone spawned from `assets/data/drones.ron` (`ADR-008`).
+#[derive(Component, Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct TargetDrone {
+    pub drone_def_id: String,
+    pub display_name: String,
+    pub behavior: DroneBehavior,
+    pub hull_hp: f32,
+    pub max_hull_hp: f32,
+    pub radius: f32,
+    pub max_speed: f32,
+    pub turn_rate_deg_per_sec: f32,
+    pub patrol_anchor: [f64; 2],
+    pub patrol_phase_rad: f32,
+    pub thermal_heat: f32,
+    pub weapon_states: Vec<WeaponHardpointState>,
+}
+
+impl Default for TargetDrone {
+    fn default() -> Self {
+        Self {
+            drone_def_id: String::new(),
+            display_name: String::new(),
+            behavior: DroneBehavior::StationaryTarget,
+            hull_hp: 100.0,
+            max_hull_hp: 100.0,
+            radius: 24.0,
+            max_speed: 0.0,
+            turn_rate_deg_per_sec: 0.0,
+            patrol_anchor: [0.0, 0.0],
+            patrol_phase_rad: 0.0,
+            thermal_heat: 0.0,
+            weapon_states: Vec::new(),
+        }
     }
 }

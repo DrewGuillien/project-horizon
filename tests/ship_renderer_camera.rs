@@ -287,6 +287,7 @@ fn all_tile_kinds_door_states_and_submodules_have_distinct_silhouettes() {
             hardpoint_id: None,
             active: true,
             health: 100.0,
+            thermal: Default::default(),
         };
         let sub_spec = submodule_visual_spec(&sub);
         assert!(

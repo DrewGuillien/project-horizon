@@ -4,9 +4,14 @@
 //! mutating `SimClock` or `ShipInteriorGrid` directly (ADR-002).
 
 use crate::components::{
-    BezierFlightPlan, BezierSegment, CrewExertion, CrewLocation, CrewMember, CrewOrder, FacingMode,
-    GridPos, PersistentId, ShipInteriorGrid, SpaceTransform, SpaceVelocity, Submodule, TileKind,
+    BezierFlightPlan, BezierSegment, CombatTargetState, CrewExertion, CrewLocation, CrewMember,
+    CrewOrder, FacingMode, GridPos, PersistentId, ShipInteriorGrid, SpaceTransform, SpaceVelocity,
+    Submodule, TileKind, WeaponFiringMode, WeaponHardpointState,
 };
+#[cfg(feature = "dev-tools")]
+use crate::components::{Projectile, ShipHull, TargetDrone};
+#[cfg(feature = "dev-tools")]
+use crate::resources::PersistentIdGenerator;
 use crate::resources::{DataRegistry, SimClock, SpeciesDef};
 use crate::systems::crew::{
     CrewSimConfig, compute_crew_order_path_for_species, resolve_station_target_tile_for_species,
@@ -14,6 +19,8 @@ use crate::systems::crew::{
 use crate::systems::space_physics::{
     build_c1_bezier_segments_from_waypoints, enforce_c1_continuity_on_segments, is_mannable_station,
 };
+#[cfg(feature = "dev-tools")]
+use crate::systems::spawner::{spawn_drone, spawn_ship_with_details, spawn_starter_crew_for_hull};
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -104,6 +111,41 @@ impl SetBezierFlightPlan {
 #[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClearBezierFlightPlan {
     pub ship_entity: Entity,
+}
+
+/// Player command message to select or clear a ship's primary combat target (`ADR-007`).
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectCombatTarget {
+    pub ship_entity: Entity,
+    pub target_id: Option<PersistentId>,
+}
+
+/// Player command message to update a weapon hardpoint's `WeaponFiringMode` (`ADR-007`).
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetWeaponFiringMode {
+    pub submodule_id: PersistentId,
+    pub firing_mode: WeaponFiringMode,
+}
+
+/// Playtester command message to spawn a `TargetDrone` from `drones.ron` (`dev-tools` feature).
+#[cfg(feature = "dev-tools")]
+#[derive(Message, Debug, Clone, PartialEq)]
+pub struct DevSpawnDroneCommand {
+    pub drone_def_id: String,
+    pub position: [f64; 2],
+    pub rotation: f32,
+}
+
+/// Playtester command message to despawn all active `TargetDrone`s (`dev-tools` feature).
+#[cfg(feature = "dev-tools")]
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DevClearDronesCommand;
+
+/// Playtester command message to switch the active player ship hull cleanly (`dev-tools` feature).
+#[cfg(feature = "dev-tools")]
+#[derive(Message, Debug, Clone, PartialEq, Eq)]
+pub struct DevSwitchShipHullCommand {
+    pub hull_id: String,
 }
 
 /// Playtester hazard manipulation actions gated behind the `dev-tools` feature.
@@ -464,6 +506,169 @@ pub fn apply_bezier_flight_plan_commands_system(
     for cmd in clear_cmds.read() {
         if let Ok((_, _, mut plan)) = ships.get_mut(cmd.ship_entity) {
             apply_clear_bezier_flight_plan(&mut plan);
+        }
+    }
+}
+
+/// Updates `CombatTargetState.selected_target` for a ship.
+pub fn apply_select_combat_target(
+    combat_state: &mut CombatTargetState,
+    target_id: Option<PersistentId>,
+) {
+    combat_state.selected_target = target_id;
+}
+
+/// Consumes `SelectCombatTarget` messages in `SimCommandSet::Apply`.
+pub fn apply_combat_target_commands_system(
+    mut cmds: MessageReader<SelectCombatTarget>,
+    mut ships: Query<&mut CombatTargetState>,
+) {
+    for cmd in cmds.read() {
+        if let Ok(mut state) = ships.get_mut(cmd.ship_entity) {
+            apply_select_combat_target(&mut state, cmd.target_id);
+        }
+    }
+}
+
+/// Updates `WeaponHardpointState.firing_mode` for a weapon submodule.
+pub fn apply_set_weapon_firing_mode(
+    weapon_state: &mut WeaponHardpointState,
+    firing_mode: WeaponFiringMode,
+) {
+    weapon_state.firing_mode = firing_mode;
+}
+
+/// Consumes `SetWeaponFiringMode` messages in `SimCommandSet::Apply`.
+pub fn apply_weapon_firing_mode_commands_system(
+    mut cmds: MessageReader<SetWeaponFiringMode>,
+    mut weapons: Query<(&PersistentId, &mut WeaponHardpointState)>,
+) {
+    for cmd in cmds.read() {
+        for (pid, mut state) in &mut weapons {
+            if *pid == cmd.submodule_id {
+                apply_set_weapon_firing_mode(&mut state, cmd.firing_mode);
+            }
+        }
+    }
+}
+
+/// Consumes `DevSpawnDroneCommand` messages (`dev-tools`) and spawns drones from `DataRegistry`.
+#[cfg(feature = "dev-tools")]
+pub fn apply_dev_spawn_drone_commands_system(
+    mut commands: Commands,
+    mut cmds: MessageReader<DevSpawnDroneCommand>,
+    registry: Option<Res<DataRegistry>>,
+    mut id_gen: ResMut<PersistentIdGenerator>,
+) {
+    let Some(registry) = registry.as_deref() else {
+        return;
+    };
+    for cmd in cmds.read() {
+        if let Err(err) = spawn_drone(
+            &mut commands,
+            registry,
+            &cmd.drone_def_id,
+            cmd.position,
+            cmd.rotation,
+            &mut id_gen,
+        ) {
+            warn!("DevSpawnDroneCommand failed: {err}");
+        }
+    }
+}
+
+/// Consumes `DevClearDronesCommand` messages (`dev-tools`) and despawns all `TargetDrone` entities.
+#[cfg(feature = "dev-tools")]
+pub fn apply_dev_clear_drones_commands_system(
+    mut commands: Commands,
+    mut cmds: MessageReader<DevClearDronesCommand>,
+    drones: Query<Entity, With<TargetDrone>>,
+    mut ships: Query<&mut CombatTargetState, With<ShipHull>>,
+    drone_pids: Query<&PersistentId, With<TargetDrone>>,
+) {
+    if cmds.read().count() == 0 {
+        return;
+    }
+    let cleared_pids: Vec<PersistentId> = drone_pids.iter().copied().collect();
+    for entity in &drones {
+        commands.entity(entity).despawn();
+    }
+    for mut target_state in &mut ships {
+        if let Some(sel) = target_state.selected_target
+            && cleared_pids.contains(&sel)
+        {
+            target_state.selected_target = None;
+        }
+    }
+}
+
+/// Consumes `DevSwitchShipHullCommand` messages (`dev-tools`) and replaces the player ship hull cleanly.
+#[cfg(feature = "dev-tools")]
+#[allow(clippy::too_many_arguments)]
+pub fn apply_dev_switch_ship_hull_commands_system(
+    mut commands: Commands,
+    mut cmds: MessageReader<DevSwitchShipHullCommand>,
+    registry: Option<Res<DataRegistry>>,
+    crew_config: Option<Res<CrewSimConfig>>,
+    mut id_gen: ResMut<PersistentIdGenerator>,
+    ships: Query<(Entity, Option<&SpaceTransform>), With<ShipHull>>,
+    submodules: Query<Entity, With<Submodule>>,
+    crew: Query<Entity, With<CrewMember>>,
+    projectiles: Query<Entity, With<Projectile>>,
+) {
+    let Some(last_cmd) = cmds.read().last() else {
+        return;
+    };
+    let Some(registry) = registry.as_deref() else {
+        return;
+    };
+    if registry.hull(&last_cmd.hull_id).is_none() {
+        warn!(
+            "DevSwitchShipHullCommand ignored: unknown hull `{}`",
+            last_cmd.hull_id
+        );
+        return;
+    }
+
+    let preserved_pose = ships
+        .iter()
+        .next()
+        .and_then(|(_, tf)| tf.copied())
+        .unwrap_or_default();
+
+    for entity in &ships {
+        commands.entity(entity.0).despawn();
+    }
+    for entity in &submodules {
+        commands.entity(entity).despawn();
+    }
+    for entity in &crew {
+        commands.entity(entity).despawn();
+    }
+    for entity in &projectiles {
+        commands.entity(entity).despawn();
+    }
+
+    match spawn_ship_with_details(
+        &mut commands,
+        registry,
+        &last_cmd.hull_id,
+        preserved_pose,
+        &mut id_gen,
+    ) {
+        Ok((_ship_ent, ship_pid, grid)) => {
+            spawn_starter_crew_for_hull(
+                &mut commands,
+                registry,
+                crew_config.as_deref(),
+                ship_pid,
+                &last_cmd.hull_id,
+                &grid,
+                &mut id_gen,
+            );
+        }
+        Err(err) => {
+            warn!("DevSwitchShipHullCommand failed: {err}");
         }
     }
 }

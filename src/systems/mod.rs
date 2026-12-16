@@ -11,17 +11,21 @@ pub use atmosphere::{
     AtmosphereFireConfig, atmosphere_and_fire_system, is_tile_permeable, step_atmosphere_and_fire,
 };
 pub use commands::{
-    AssignCrewOrder, BezierRouteSpec, BezierWaypoint, ClearBezierFlightPlan, SetBezierFlightPlan,
-    SetSimClock, SimCommandSet, ToggleDoor, apply_assign_crew_order,
-    apply_assign_crew_order_for_species, apply_assign_crew_order_system,
+    AssignCrewOrder, BezierRouteSpec, BezierWaypoint, ClearBezierFlightPlan, SelectCombatTarget,
+    SetBezierFlightPlan, SetSimClock, SetWeaponFiringMode, SimCommandSet, ToggleDoor,
+    apply_assign_crew_order, apply_assign_crew_order_for_species, apply_assign_crew_order_system,
     apply_assign_crew_order_with_stations, apply_bezier_flight_plan_commands_system,
-    apply_clear_bezier_flight_plan, apply_clock_commands_system, apply_door_commands_system,
-    apply_set_bezier_flight_plan, apply_set_sim_clock, apply_toggle_door, tile_has_conduit,
-    tile_has_door,
+    apply_clear_bezier_flight_plan, apply_clock_commands_system,
+    apply_combat_target_commands_system, apply_door_commands_system, apply_select_combat_target,
+    apply_set_bezier_flight_plan, apply_set_sim_clock, apply_set_weapon_firing_mode,
+    apply_toggle_door, apply_weapon_firing_mode_commands_system, tile_has_conduit, tile_has_door,
 };
 #[cfg(feature = "dev-tools")]
 pub use commands::{
-    DevHazardAction, DevHazardCommand, apply_dev_hazard_action, apply_dev_hazard_commands_system,
+    DevClearDronesCommand, DevHazardAction, DevHazardCommand, DevSpawnDroneCommand,
+    DevSwitchShipHullCommand, apply_dev_clear_drones_commands_system, apply_dev_hazard_action,
+    apply_dev_hazard_commands_system, apply_dev_spawn_drone_commands_system,
+    apply_dev_switch_ship_hull_commands_system,
 };
 pub use crew::{
     CrewSimConfig, compute_crew_order_path, compute_crew_order_path_for_species,
@@ -32,19 +36,28 @@ pub use crew::{
     step_crew_on_ship, step_crew_respiration_and_health,
 };
 pub use power::{
+    OVERHEAT_CLEAR_RATIO, OVERHEAT_FIRE_IGNITION_RATE_PER_SEC, OVERHEAT_THROTTLE_MULT,
+    PASSIVE_COOLING_BASE_PER_SEC, PASSIVE_COOLING_PROPORTIONAL_PER_SEC,
+    apply_submodule_heat_impulse, has_powered_bus_adapter,
     interior_atmosphere_and_life_support_system, power_flood_fill_system, recompute_ship_power,
-    step_life_support,
+    sanitize_thermal_state, step_life_support, step_submodule_thermal,
+    submodule_brand_synergy_multiplier, submodule_thermal_multipliers,
 };
 pub use space_physics::{
-    ShipStationManning, ShipThrustAuthority, SpaceFlightConfig,
-    build_c1_bezier_segments_from_waypoints, compute_ship_thrust_authority,
-    enforce_c1_continuity_on_segments, is_crew_stationed_at, is_mannable_station,
+    ShipStationManning, ShipThrustAuthority, SpaceFlightConfig, TILE_WORLD_SIZE,
+    apply_shield_and_hull_damage, build_c1_bezier_segments_from_waypoints,
+    compute_intercept_lead_angle_rad, compute_ship_thrust_authority,
+    effective_weapon_swivel_arc_deg, enforce_c1_continuity_on_segments, gunnery_reload_multiplier,
+    gunnery_slew_multiplier, hardpoint_world_position, is_crew_stationed_at, is_mannable_station,
     is_submodule_powered_and_intact, is_tile_on_submodule, piloting_skill_multiplier,
-    resolve_station_manning, space_flight_system, step_ship_space_flight,
+    resolve_station_manning, slew_turret_angle_deg, space_flight_system, step_shield_arcs,
+    step_ship_space_flight, sync_ship_shield_arcs, wrap_deg_180, wrap_deg_360,
 };
 pub use spawner::{
-    STARTER_CREW_COUNT, STARTER_HULL_ID, SpawnShipError, load_catalog_startup_system, spawn_ship,
-    spawn_starter_crew, spawn_starter_crew_startup_system, spawn_starter_ship_startup_system,
+    STARTER_CREW_COUNT, STARTER_HULL_ID, SpawnDroneError, SpawnShipError,
+    load_catalog_startup_system, spawn_drone, spawn_ship, spawn_ship_at_pose, spawn_starter_crew,
+    spawn_starter_crew_for_hull, spawn_starter_crew_startup_system,
+    spawn_starter_ship_startup_system,
 };
 
 use crate::resources::{PersistentIdGenerator, SimClock};
@@ -64,10 +77,15 @@ impl Plugin for SimPlugin {
             .add_message::<ToggleDoor>()
             .add_message::<AssignCrewOrder>()
             .add_message::<SetBezierFlightPlan>()
-            .add_message::<ClearBezierFlightPlan>();
+            .add_message::<ClearBezierFlightPlan>()
+            .add_message::<SelectCombatTarget>()
+            .add_message::<SetWeaponFiringMode>();
 
         #[cfg(feature = "dev-tools")]
-        app.add_message::<DevHazardCommand>();
+        app.add_message::<DevHazardCommand>()
+            .add_message::<DevSpawnDroneCommand>()
+            .add_message::<DevClearDronesCommand>()
+            .add_message::<DevSwitchShipHullCommand>();
 
         app.add_systems(
             Startup,
@@ -85,6 +103,8 @@ impl Plugin for SimPlugin {
                 apply_door_commands_system,
                 apply_assign_crew_order_system,
                 apply_bezier_flight_plan_commands_system,
+                apply_combat_target_commands_system,
+                apply_weapon_firing_mode_commands_system,
             )
                 .in_set(SimCommandSet::Apply),
         );
@@ -92,7 +112,13 @@ impl Plugin for SimPlugin {
         #[cfg(feature = "dev-tools")]
         app.add_systems(
             Update,
-            apply_dev_hazard_commands_system.in_set(SimCommandSet::Apply),
+            (
+                apply_dev_hazard_commands_system,
+                apply_dev_spawn_drone_commands_system,
+                apply_dev_clear_drones_commands_system,
+                apply_dev_switch_ship_hull_commands_system,
+            )
+                .in_set(SimCommandSet::Apply),
         );
 
         app.add_systems(
