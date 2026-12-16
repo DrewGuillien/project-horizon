@@ -291,16 +291,99 @@ pub struct CrewLocation {
     pub work_progress: f32,
 }
 
+/// Default baseline maximum health for a crew member before species/trait scaling.
+pub const BASE_CREW_MAX_HEALTH: f32 = 100.0;
+
+/// Minimum bound for positive multiplicative crew stat modifiers (speed, work, firefighting, max health).
+pub const MIN_CREW_POSITIVE_MULT: f32 = 0.05;
+
+/// Minimum bound for non-negative multiplicative crew stat modifiers (gas consumption, hazard damage).
+pub const MIN_CREW_NONNEG_MULT: f32 = 0.0;
+
+/// Maximum bound for multiplicative crew stat modifiers.
+pub const MAX_CREW_STAT_MULT: f32 = 10.0;
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+/// Phase 1 multiplicative crew stat modifiers (`species baseline × active trait multipliers`, ADR-005).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(default)]
+pub struct CrewStatModifiers {
+    #[serde(default = "default_one_f32")]
+    pub move_speed_mult: f32,
+    #[serde(default = "default_one_f32")]
+    pub gas_consumption_mult: f32,
+    #[serde(default = "default_one_f32")]
+    pub work_rate_mult: f32,
+    #[serde(default = "default_one_f32")]
+    pub firefighting_rate_mult: f32,
+    #[serde(default = "default_one_f32")]
+    pub hazard_damage_mult: f32,
+    #[serde(default = "default_one_f32")]
+    pub max_health_mult: f32,
+}
+
+impl Default for CrewStatModifiers {
+    fn default() -> Self {
+        Self {
+            move_speed_mult: 1.0,
+            gas_consumption_mult: 1.0,
+            work_rate_mult: 1.0,
+            firefighting_rate_mult: 1.0,
+            hazard_damage_mult: 1.0,
+            max_health_mult: 1.0,
+        }
+    }
+}
+
+impl CrewStatModifiers {
+    /// Clamps every modifier field to safe, finite Phase 1 bounds.
+    pub fn clamped(self) -> Self {
+        let clamp_field = |val: f32, min: f32| {
+            if val.is_finite() {
+                val.clamp(min, MAX_CREW_STAT_MULT)
+            } else {
+                1.0
+            }
+        };
+        Self {
+            move_speed_mult: clamp_field(self.move_speed_mult, MIN_CREW_POSITIVE_MULT),
+            gas_consumption_mult: clamp_field(self.gas_consumption_mult, MIN_CREW_NONNEG_MULT),
+            work_rate_mult: clamp_field(self.work_rate_mult, MIN_CREW_POSITIVE_MULT),
+            firefighting_rate_mult: clamp_field(
+                self.firefighting_rate_mult,
+                MIN_CREW_POSITIVE_MULT,
+            ),
+            hazard_damage_mult: clamp_field(self.hazard_damage_mult, MIN_CREW_NONNEG_MULT),
+            max_health_mult: clamp_field(self.max_health_mult, MIN_CREW_POSITIVE_MULT),
+        }
+    }
+}
+
+fn default_human_species() -> String {
+    "human".to_string()
+}
+
+fn default_crew_max_health() -> f32 {
+    BASE_CREW_MAX_HEALTH
+}
+
 /// Crew member RPG & chain-of-command component.
 #[derive(Component, Serialize, Deserialize, Debug, Clone)]
 pub struct CrewMember {
     pub name: String,
+    #[serde(default = "default_human_species")]
+    pub species_id: String,
     pub department: Department,
     pub rank: CrewRank,
     pub mentor_id: Option<PersistentId>,
     pub skills: HashMap<SkillType, f32>,
     pub traits: Vec<String>,
     pub health: f32,
+    #[serde(default = "default_crew_max_health")]
+    pub max_health: f32,
     pub morale: f32,
     pub fatigue: f32,
     pub current_order: CrewOrder,

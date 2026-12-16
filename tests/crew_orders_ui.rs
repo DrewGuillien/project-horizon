@@ -47,12 +47,14 @@ fn make_tile(kind: TileKind, door_open: bool) -> ShipTile {
 fn make_crew_member(name: &str, department: Department, rank: CrewRank, health: f32) -> CrewMember {
     CrewMember {
         name: name.to_string(),
+        species_id: "human".to_string(),
         department,
         rank,
         mentor_id: None,
         skills: HashMap::new(),
         traits: Vec::new(),
         health,
+        max_health: 100.0,
         morale: 90.0,
         fatigue: 0.0,
         current_order: CrewOrder::FollowDepartmentStance,

@@ -11,17 +11,21 @@ pub use atmosphere::{
 };
 pub use commands::{
     AssignCrewOrder, SetSimClock, SimCommandSet, ToggleDoor, apply_assign_crew_order,
-    apply_assign_crew_order_system, apply_clock_commands_system, apply_door_commands_system,
-    apply_set_sim_clock, apply_toggle_door, tile_has_conduit, tile_has_door,
+    apply_assign_crew_order_for_species, apply_assign_crew_order_system,
+    apply_clock_commands_system, apply_door_commands_system, apply_set_sim_clock,
+    apply_toggle_door, tile_has_conduit, tile_has_door,
 };
 #[cfg(feature = "dev-tools")]
 pub use commands::{
     DevHazardAction, DevHazardCommand, apply_dev_hazard_action, apply_dev_hazard_commands_system,
 };
 pub use crew::{
-    CrewSimConfig, compute_crew_order_path, find_crew_path, find_path_to_work_target,
-    interior_simulation_system, is_tile_hazardous, is_tile_walkable, step_crew_o2_and_health,
-    step_crew_on_ship,
+    CrewSimConfig, compute_crew_order_path, compute_crew_order_path_for_species,
+    compute_effective_crew_modifiers, effective_crew_max_health, find_crew_path,
+    find_crew_path_for_species, find_path_to_work_target, find_path_to_work_target_for_species,
+    interior_simulation_system, is_tile_hazardous, is_tile_hazardous_for_species, is_tile_walkable,
+    resolve_crew_modifiers, step_crew_o2_and_health, step_crew_on_ship,
+    step_crew_respiration_and_health,
 };
 pub use power::{
     interior_atmosphere_and_life_support_system, power_flood_fill_system, recompute_ship_power,

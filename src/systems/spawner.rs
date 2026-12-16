@@ -1,12 +1,13 @@
 //! Startup catalog loading and ship grid spawning systems.
 
 use crate::components::{
-    CrewExertion, CrewLocation, CrewMember, CrewOrder, CrewRank, Department, GridPos,
-    HardpointMount, PersistentId, ShipHull, ShipInteriorGrid, ShipTile, SkillType, Submodule,
-    TileKind,
+    BASE_CREW_MAX_HEALTH, CrewExertion, CrewLocation, CrewMember, CrewOrder, CrewRank, Department,
+    GridPos, HardpointMount, PersistentId, ShipHull, ShipInteriorGrid, ShipTile, SkillType,
+    Submodule, TileKind,
 };
 use crate::resources::{DataRegistry, PersistentIdGenerator};
 use crate::systems::atmosphere::valid_grid_dimensions;
+use crate::systems::crew::{CrewSimConfig, resolve_crew_modifiers};
 use bevy::prelude::*;
 use std::collections::HashMap;
 use std::fmt;
@@ -242,6 +243,7 @@ pub fn spawn_starter_ship_startup_system(
 
 struct StarterCrewBlueprint {
     name: &'static str,
+    species_id: &'static str,
     department: Department,
     rank: CrewRank,
     primary_skill: SkillType,
@@ -253,6 +255,7 @@ struct StarterCrewBlueprint {
 const STARTER_CREW_ROSTER: [StarterCrewBlueprint; STARTER_CREW_COUNT] = [
     StarterCrewBlueprint {
         name: "Cmdr. Elena Vance",
+        species_id: "human",
         department: Department::Helm,
         rank: CrewRank::SeniorOfficer,
         primary_skill: SkillType::Piloting,
@@ -262,6 +265,7 @@ const STARTER_CREW_ROSTER: [StarterCrewBlueprint; STARTER_CREW_COUNT] = [
     },
     StarterCrewBlueprint {
         name: "Chief Marcus Cole",
+        species_id: "human",
         department: Department::Engineering,
         rank: CrewRank::SeniorOfficer,
         primary_skill: SkillType::Engineering,
@@ -271,6 +275,7 @@ const STARTER_CREW_ROSTER: [StarterCrewBlueprint; STARTER_CREW_COUNT] = [
     },
     StarterCrewBlueprint {
         name: "Spec. Kira Sato",
+        species_id: "human",
         department: Department::Gunnery,
         rank: CrewRank::Specialist,
         primary_skill: SkillType::Gunnery,
@@ -280,6 +285,7 @@ const STARTER_CREW_ROSTER: [StarterCrewBlueprint; STARTER_CREW_COUNT] = [
     },
     StarterCrewBlueprint {
         name: "Spec. Devon Reyes",
+        species_id: "human",
         department: Department::Medbay,
         rank: CrewRank::Specialist,
         primary_skill: SkillType::Medicine,
@@ -289,6 +295,7 @@ const STARTER_CREW_ROSTER: [StarterCrewBlueprint; STARTER_CREW_COUNT] = [
     },
     StarterCrewBlueprint {
         name: "Apprentice Tobi Okafor",
+        species_id: "human",
         department: Department::Logistics,
         rank: CrewRank::Junior,
         primary_skill: SkillType::Logistics,
@@ -322,6 +329,8 @@ fn resolve_spawn_tile(grid: &ShipInteriorGrid, preferred: GridPos) -> Option<Gri
 /// Spawns the 5-person starter courier `CrewMember` roster onto `ship_pid`'s `ShipInteriorGrid`.
 pub fn spawn_starter_crew(
     commands: &mut Commands,
+    registry: Option<&DataRegistry>,
+    crew_config: Option<&CrewSimConfig>,
     ship_pid: PersistentId,
     grid: &ShipInteriorGrid,
     id_gen: &mut PersistentIdGenerator,
@@ -335,6 +344,9 @@ pub fn spawn_starter_crew(
         allocated_pids.push(id_gen.allocate());
     }
 
+    let empty_traits = HashMap::new();
+    let trait_catalog = crew_config.map_or(&empty_traits, |cfg| &cfg.trait_modifiers);
+
     let mut spawned = Vec::with_capacity(STARTER_CREW_ROSTER.len());
     for (idx, spec) in STARTER_CREW_ROSTER.iter().enumerate() {
         let Some(tile) = resolve_spawn_tile(grid, spec.preferred_tile) else {
@@ -346,17 +358,26 @@ pub fn spawn_starter_crew(
             .mentored_by_index
             .and_then(|mentor_idx| allocated_pids.get(mentor_idx).copied());
 
+        let species_def = registry.and_then(|r| r.species(spec.species_id));
+        let traits = species_def
+            .map(|s| s.default_traits.clone())
+            .unwrap_or_default();
+        let modifiers = resolve_crew_modifiers(species_def, &traits, trait_catalog);
+        let max_health = (BASE_CREW_MAX_HEALTH * modifiers.max_health_mult).max(1.0);
+
         let entity = commands
             .spawn((
                 allocated_pids[idx],
                 CrewMember {
                     name: spec.name.to_string(),
+                    species_id: spec.species_id.to_string(),
                     department: spec.department,
                     rank: spec.rank,
                     mentor_id,
                     skills,
-                    traits: Vec::new(),
-                    health: 100.0,
+                    traits,
+                    health: max_health,
+                    max_health,
                     morale: 85.0,
                     fatigue: 0.0,
                     current_order: CrewOrder::FollowDepartmentStance,
@@ -380,6 +401,8 @@ pub fn spawn_starter_crew(
 /// Startup system that spawns the 5 starter crew members onto the starter ship if no crew exist yet.
 pub fn spawn_starter_crew_startup_system(
     mut commands: Commands,
+    registry: Option<Res<DataRegistry>>,
+    crew_config: Option<Res<CrewSimConfig>>,
     existing_crew: Query<(), With<CrewMember>>,
     ships: Query<(&PersistentId, &ShipInteriorGrid)>,
     mut id_gen: ResMut<PersistentIdGenerator>,
@@ -390,5 +413,12 @@ pub fn spawn_starter_crew_startup_system(
     let Some((ship_pid, grid)) = ships.iter().next() else {
         return;
     };
-    spawn_starter_crew(&mut commands, *ship_pid, grid, &mut id_gen);
+    spawn_starter_crew(
+        &mut commands,
+        registry.as_deref(),
+        crew_config.as_deref(),
+        *ship_pid,
+        grid,
+        &mut id_gen,
+    );
 }

@@ -6,8 +6,8 @@
 //! `AssignCrewOrder` messages for `SimPlugin` to apply in `SimCommandSet::Apply`.
 
 use crate::components::{
-    CrewExertion, CrewLocation, CrewMember, CrewOrder, CrewRank, Department, GridPos, PersistentId,
-    ShipInteriorGrid, ShipTile, TileKind,
+    BASE_CREW_MAX_HEALTH, CrewExertion, CrewLocation, CrewMember, CrewOrder, CrewRank, Department,
+    GridPos, PersistentId, ShipInteriorGrid, ShipTile, TileKind,
 };
 use crate::systems::{AssignCrewOrder, tile_has_conduit};
 use crate::ui::camera::{CameraRig, MainCamera};
@@ -183,24 +183,35 @@ pub fn format_crew_order_label(order: &CrewOrder) -> String {
     }
 }
 
-/// Formats a compact, legible crew status summary containing name, department, health, and order.
-pub fn format_crew_status_summary(member: &CrewMember, exertion: Option<CrewExertion>) -> String {
-    let (dept_tag, dept_glyph, dept_name) = department_badge(member.department);
-    let rank = rank_tag(member.rank);
+fn crew_health_pct_and_badge(member: &CrewMember) -> (f32, f32, &'static str) {
+    let max_hp = if member.max_health.is_finite() && member.max_health > 0.0 {
+        member.max_health
+    } else {
+        BASE_CREW_MAX_HEALTH
+    };
     let hp = if member.health.is_finite() {
-        member.health.clamp(0.0, 100.0)
+        member.health.clamp(0.0, max_hp)
     } else {
         0.0
     };
-    let hp_badge = if hp <= 0.0 {
+    let pct = ((hp / max_hp) * 100.0).clamp(0.0, 100.0);
+    let badge = if pct <= 0.0 {
         "[X] DOWN"
-    } else if hp < 25.0 {
+    } else if pct < 25.0 {
         "[!] CRIT"
-    } else if hp < 60.0 {
+    } else if pct < 60.0 {
         "[!] INJURED"
     } else {
         "[OK]"
     };
+    (pct, (pct / 100.0).clamp(0.0, 1.0), badge)
+}
+
+/// Formats a compact, legible crew status summary containing name, department, health, and order.
+pub fn format_crew_status_summary(member: &CrewMember, exertion: Option<CrewExertion>) -> String {
+    let (dept_tag, dept_glyph, dept_name) = department_badge(member.department);
+    let rank = rank_tag(member.rank);
+    let (hp, _, hp_badge) = crew_health_pct_and_badge(member);
     let exertion_str = match exertion.unwrap_or(CrewExertion::Idle) {
         CrewExertion::Idle => "Idle",
         CrewExertion::Moving => "Moving",
@@ -247,13 +258,8 @@ pub fn crew_visual_spec(member: &CrewMember) -> CrewVisualSpec {
         CrewRank::Junior => crew_palette::RANK_JUNIOR,
     };
 
-    let hp = if member.health.is_finite() {
-        member.health.clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
+    let (hp, health_norm, _) = crew_health_pct_and_badge(member);
     let downed = hp <= 0.0;
-    let health_norm = (hp / 100.0).clamp(0.0, 1.0);
     let health_color = if hp < 25.0 {
         crew_palette::HEALTH_CRIT
     } else if hp < 60.0 {
@@ -1549,20 +1555,7 @@ pub fn sync_crew_status_hud_system(
     let spec = crew_visual_spec(member);
     let (dept_tag, dept_glyph, dept_name) = department_badge(member.department);
     let rank = rank_tag(member.rank);
-    let hp = if member.health.is_finite() {
-        member.health.clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-    let hp_badge = if hp <= 0.0 {
-        "[X] DOWN"
-    } else if hp < 25.0 {
-        "[!] CRIT"
-    } else if hp < 60.0 {
-        "[!] INJURED"
-    } else {
-        "[OK]"
-    };
+    let (hp, _, hp_badge) = crew_health_pct_and_badge(member);
     let exertion_str = match exertion.copied().unwrap_or(CrewExertion::Idle) {
         CrewExertion::Idle => "Idle",
         CrewExertion::Moving => "Moving",

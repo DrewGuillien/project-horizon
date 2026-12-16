@@ -1,0 +1,28 @@
+[
+    (
+        id: "human",
+        display_name: "Human",
+        silhouette_id: "humanoid_standard",
+        breathable_gas: Some((
+            gas_id: "oxygen",
+            min_safe_pct: 20.0,
+        )),
+        toxic_gases: [
+            (
+                gas_id: "carbon_dioxide",
+                max_safe_pct: 10.0,
+                damage_per_sec: 8.0,
+            ),
+        ],
+        respiratory_byproduct: None,
+        modifiers: (
+            move_speed_mult: 1.0,
+            gas_consumption_mult: 1.0,
+            work_rate_mult: 1.0,
+            firefighting_rate_mult: 1.0,
+            hazard_damage_mult: 1.0,
+            max_health_mult: 1.0,
+        ),
+        default_traits: [],
+    ),
+]

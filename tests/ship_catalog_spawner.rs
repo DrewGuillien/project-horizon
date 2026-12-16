@@ -1,10 +1,11 @@
 use bevy::prelude::*;
 use project_horizon::components::{
-    PersistentId, ShipHull, ShipInteriorGrid, ShipTile, Submodule, TileKind,
+    CrewMember, CrewOrder, CrewRank, CrewStatModifiers, Department, PersistentId, ShipHull,
+    ShipInteriorGrid, ShipTile, Submodule, TileKind,
 };
 use project_horizon::resources::{
-    DataLoadError, DataRegistry, HullClass, PersistentIdGenerator, SubmoduleCategory,
-    validate_asset_path,
+    BreathableGasSpec, DataLoadError, DataRegistry, GasByproductSpec, HullClass,
+    PersistentIdGenerator, SpeciesDef, SubmoduleCategory, ToxicGasSpec, validate_asset_path,
 };
 use project_horizon::systems::{STARTER_HULL_ID, SimPlugin, SpawnShipError, spawn_ship};
 use std::collections::{HashMap, HashSet};
@@ -205,6 +206,92 @@ const VALID_GASES_RON: &str = r##"[
     ),
 ]"##;
 
+const VALID_SPECIES_RON: &str = r##"[
+    (
+        id: "human",
+        display_name: "Human",
+        silhouette_id: "humanoid_standard",
+        breathable_gas: Some((
+            gas_id: "oxygen",
+            min_safe_pct: 20.0,
+        )),
+        toxic_gases: [
+            (
+                gas_id: "carbon_dioxide",
+                max_safe_pct: 10.0,
+                damage_per_sec: 8.0,
+            ),
+        ],
+        respiratory_byproduct: None,
+        modifiers: (
+            move_speed_mult: 1.0,
+            gas_consumption_mult: 1.0,
+            work_rate_mult: 1.0,
+            firefighting_rate_mult: 1.0,
+            hazard_damage_mult: 1.0,
+            max_health_mult: 1.0,
+        ),
+        default_traits: [],
+    ),
+]"##;
+
+#[test]
+fn crew_member_ron_and_bincode_round_trip_and_legacy_defaults() {
+    let mut member = CrewMember {
+        name: "Lt. Ada".to_string(),
+        species_id: "human".to_string(),
+        department: Department::Engineering,
+        rank: CrewRank::Specialist,
+        mentor_id: Some(PersistentId(7)),
+        skills: HashMap::new(),
+        traits: vec!["void_adapted".to_string()],
+        health: 92.5,
+        max_health: 120.0,
+        morale: 88.0,
+        fatigue: 12.0,
+        current_order: CrewOrder::FollowDepartmentStance,
+    };
+    member
+        .skills
+        .insert(project_horizon::components::SkillType::Engineering, 3.0);
+
+    let encoded_ron = ron::to_string(&member).expect("serialize CrewMember to RON");
+    let decoded_ron: CrewMember =
+        ron::from_str(&encoded_ron).expect("deserialize CrewMember from RON");
+    assert_eq!(decoded_ron.species_id, "human");
+    assert_eq!(decoded_ron.max_health, 120.0);
+    assert_eq!(decoded_ron.health, 92.5);
+    assert_eq!(decoded_ron.traits, vec!["void_adapted".to_string()]);
+    assert_eq!(decoded_ron.mentor_id, Some(PersistentId(7)));
+
+    let bin = bincode::serde::encode_to_vec(&member, bincode::config::standard())
+        .expect("serialize CrewMember to bincode");
+    let (decoded_bin, _): (CrewMember, usize) =
+        bincode::serde::decode_from_slice(&bin, bincode::config::standard())
+            .expect("deserialize CrewMember from bincode");
+    assert_eq!(decoded_bin.species_id, "human");
+    assert_eq!(decoded_bin.max_health, 120.0);
+    assert_eq!(decoded_bin.health, 92.5);
+
+    let legacy_ron = r#"(
+        name: "Legacy Crew",
+        department: Helm,
+        rank: Junior,
+        mentor_id: None,
+        skills: {},
+        traits: [],
+        health: 80.0,
+        morale: 75.0,
+        fatigue: 5.0,
+        current_order: FollowDepartmentStance,
+    )"#;
+    let migrated: CrewMember =
+        ron::from_str(legacy_ron).expect("legacy CrewMember RON without species_id/max_health");
+    assert_eq!(migrated.species_id, "human");
+    assert_eq!(migrated.max_health, 100.0);
+    assert_eq!(migrated.health, 80.0);
+}
+
 #[test]
 fn catalog_accepts_valid_manufacturer_hull_and_submodules() {
     let registry = DataRegistry::from_ron_strs(
@@ -212,6 +299,7 @@ fn catalog_accepts_valid_manufacturer_hull_and_submodules() {
         VALID_HULLS_RON,
         VALID_SUBMODULES_RON,
         VALID_GASES_RON,
+        VALID_SPECIES_RON,
     )
     .expect("valid catalog should load");
 
@@ -235,6 +323,25 @@ fn catalog_accepts_valid_manufacturer_hull_and_submodules() {
             .expect("oxygen present")
             .supports_combustion
     );
+    let human = registry.species("human").expect("human species present");
+    assert_eq!(human.silhouette_id, "humanoid_standard");
+    assert_eq!(
+        human.breathable_gas,
+        Some(BreathableGasSpec {
+            gas_id: "oxygen".to_string(),
+            min_safe_pct: 20.0,
+        })
+    );
+    assert_eq!(
+        human.toxic_gases,
+        vec![ToxicGasSpec {
+            gas_id: "carbon_dioxide".to_string(),
+            max_safe_pct: 10.0,
+            damage_per_sec: 8.0,
+        }]
+    );
+    assert_eq!(human.respiratory_byproduct, None);
+    assert_eq!(human.modifiers, CrewStatModifiers::default());
 }
 
 #[test]
@@ -245,6 +352,7 @@ fn catalog_rejects_unknown_manufacturer_on_hull_and_submodule() {
         &bad_hull_ron,
         VALID_SUBMODULES_RON,
         VALID_GASES_RON,
+        VALID_SPECIES_RON,
     )
     .expect_err("unknown hull manufacturer should fail");
     assert!(matches!(
@@ -261,6 +369,7 @@ fn catalog_rejects_unknown_manufacturer_on_hull_and_submodule() {
         VALID_HULLS_RON,
         &bad_sub_ron,
         VALID_GASES_RON,
+        VALID_SPECIES_RON,
     )
     .expect_err("unknown submodule manufacturer should fail");
     assert!(matches!(
@@ -280,6 +389,7 @@ fn catalog_rejects_unsupported_hull_class_for_manufacturer() {
         &gunship_as_aegis,
         VALID_SUBMODULES_RON,
         VALID_GASES_RON,
+        VALID_SPECIES_RON,
     )
     .expect_err("Aegis should not support Gunship class");
     assert!(matches!(err, DataLoadError::UnsupportedHullClass { .. }));
@@ -293,6 +403,7 @@ fn catalog_rejects_unsupported_submodule_category_for_manufacturer() {
         VALID_HULLS_RON,
         &weapon_as_aegis,
         VALID_GASES_RON,
+        VALID_SPECIES_RON,
     )
     .expect_err("Aegis should not support Weapon category");
     assert!(matches!(
@@ -312,6 +423,7 @@ fn catalog_rejects_duplicate_invalid_gases_and_unknown_submodule_gas_refs() {
         VALID_HULLS_RON,
         VALID_SUBMODULES_RON,
         dup_gases,
+        r#"[ (id: "human", display_name: "Human", silhouette_id: "humanoid_standard") ]"#,
     )
     .expect_err("duplicate gas id should fail");
     assert!(matches!(
@@ -327,6 +439,7 @@ fn catalog_rejects_duplicate_invalid_gases_and_unknown_submodule_gas_refs() {
         VALID_HULLS_RON,
         VALID_SUBMODULES_RON,
         neg_mult_gases,
+        r#"[ (id: "human", display_name: "Human", silhouette_id: "humanoid_standard") ]"#,
     )
     .expect_err("negative diffusion_rate_mult should fail");
     assert!(matches!(err, DataLoadError::InvalidGasDefinition { .. }));
@@ -339,6 +452,7 @@ fn catalog_rejects_duplicate_invalid_gases_and_unknown_submodule_gas_refs() {
         VALID_HULLS_RON,
         VALID_SUBMODULES_RON,
         empty_id_gases,
+        r#"[ (id: "human", display_name: "Human", silhouette_id: "humanoid_standard") ]"#,
     )
     .expect_err("empty gas id should fail");
     assert!(matches!(err, DataLoadError::InvalidGasDefinition { .. }));
@@ -359,6 +473,7 @@ fn catalog_rejects_duplicate_invalid_gases_and_unknown_submodule_gas_refs() {
         VALID_HULLS_RON,
         unknown_gen_sub,
         VALID_GASES_RON,
+        VALID_SPECIES_RON,
     )
     .expect_err("unknown gas in gas_generation should fail");
     assert!(matches!(err, DataLoadError::UnknownGas { .. }));
@@ -379,6 +494,7 @@ fn catalog_rejects_duplicate_invalid_gases_and_unknown_submodule_gas_refs() {
         VALID_HULLS_RON,
         unknown_scrub_sub,
         VALID_GASES_RON,
+        VALID_SPECIES_RON,
     )
     .expect_err("unknown gas in gas_scrubbing should fail");
     assert!(matches!(err, DataLoadError::UnknownGas { .. }));
@@ -399,12 +515,152 @@ fn catalog_rejects_duplicate_invalid_gases_and_unknown_submodule_gas_refs() {
         VALID_HULLS_RON,
         neg_rate_sub,
         VALID_GASES_RON,
+        VALID_SPECIES_RON,
     )
     .expect_err("negative gas_generation rate should fail");
     assert!(matches!(
         err,
         DataLoadError::InvalidSubmoduleDefinition { .. }
     ));
+}
+
+#[test]
+fn catalog_validates_species_gas_references_duplicates_and_modifier_bounds() {
+    let dup_species = r#"[
+        (id: "human", display_name: "Human", silhouette_id: "humanoid_standard"),
+        (id: "human", display_name: "Human 2", silhouette_id: "humanoid_standard"),
+    ]"#;
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+        dup_species,
+    )
+    .expect_err("duplicate species id should fail");
+    assert!(matches!(
+        err,
+        DataLoadError::DuplicateId {
+            kind: "species",
+            ..
+        }
+    ));
+
+    let unknown_breathable = VALID_SPECIES_RON.replace(r#"gas_id: "oxygen""#, r#"gas_id: "argon""#);
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+        &unknown_breathable,
+    )
+    .expect_err("unknown breathable gas should fail");
+    assert!(matches!(
+        err,
+        DataLoadError::UnknownGas {
+            item_kind: "species",
+            ..
+        }
+    ));
+
+    let unknown_toxic =
+        VALID_SPECIES_RON.replace(r#"gas_id: "carbon_dioxide""#, r#"gas_id: "chlorine""#);
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+        &unknown_toxic,
+    )
+    .expect_err("unknown toxic gas should fail");
+    assert!(matches!(
+        err,
+        DataLoadError::UnknownGas {
+            item_kind: "species",
+            ..
+        }
+    ));
+
+    let unknown_byproduct = VALID_SPECIES_RON.replace(
+        "respiratory_byproduct: None,",
+        r#"respiratory_byproduct: Some((gas_id: "methane", emission_rate_per_sec: 1.0)),"#,
+    );
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+        &unknown_byproduct,
+    )
+    .expect_err("unknown byproduct gas should fail");
+    assert!(matches!(
+        err,
+        DataLoadError::UnknownGas {
+            item_kind: "species",
+            ..
+        }
+    ));
+
+    let bad_move_mod = VALID_SPECIES_RON.replace("move_speed_mult: 1.0", "move_speed_mult: 0.0");
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+        &bad_move_mod,
+    )
+    .expect_err("zero move_speed_mult should fail");
+    assert!(matches!(
+        err,
+        DataLoadError::InvalidSpeciesDefinition { .. }
+    ));
+
+    let bad_hazard_mod =
+        VALID_SPECIES_RON.replace("hazard_damage_mult: 1.0", "hazard_damage_mult: -0.1");
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+        &bad_hazard_mod,
+    )
+    .expect_err("negative hazard_damage_mult should fail");
+    assert!(matches!(
+        err,
+        DataLoadError::InvalidSpeciesDefinition { .. }
+    ));
+
+    let bad_byproduct_rate = VALID_SPECIES_RON.replace(
+        "respiratory_byproduct: None,",
+        r#"respiratory_byproduct: Some((gas_id: "carbon_dioxide", emission_rate_per_sec: -2.0)),"#,
+    );
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+        &bad_byproduct_rate,
+    )
+    .expect_err("negative byproduct emission rate should fail");
+    assert!(matches!(
+        err,
+        DataLoadError::InvalidSpeciesDefinition { .. }
+    ));
+
+    let valid_byproduct = SpeciesDef {
+        id: "florakin".to_string(),
+        display_name: "Florakin".to_string(),
+        silhouette_id: "botanical_biped".to_string(),
+        breathable_gas: None,
+        toxic_gases: Vec::new(),
+        respiratory_byproduct: Some(GasByproductSpec {
+            gas_id: "oxygen".to_string(),
+            emission_rate_per_sec: 2.0,
+        }),
+        modifiers: CrewStatModifiers::default(),
+        default_traits: Vec::new(),
+    };
+    assert_eq!(valid_byproduct.id, "florakin");
 }
 
 #[test]
@@ -418,6 +674,7 @@ fn catalog_rejects_non_lowercase_or_backslash_sprite_path_in_ron() {
         &upper_sprite,
         VALID_SUBMODULES_RON,
         VALID_GASES_RON,
+        VALID_SPECIES_RON,
     )
     .expect_err("uppercase sprite_path should fail");
     assert!(matches!(err, DataLoadError::InvalidAssetPath { .. }));
@@ -431,6 +688,7 @@ fn catalog_rejects_non_lowercase_or_backslash_sprite_path_in_ron() {
         &backslash_sprite,
         VALID_SUBMODULES_RON,
         VALID_GASES_RON,
+        VALID_SPECIES_RON,
     )
     .expect_err("backslash sprite_path should fail");
     assert!(matches!(err, DataLoadError::InvalidAssetPath { .. }));
@@ -445,6 +703,7 @@ fn catalog_rejects_invalid_factory_loadout_placement() {
         &bad_placement,
         VALID_SUBMODULES_RON,
         VALID_GASES_RON,
+        VALID_SPECIES_RON,
     )
     .expect_err("factory loadout on wall tile should fail");
     assert!(matches!(err, DataLoadError::InvalidHullDefinition { .. }));
@@ -489,6 +748,25 @@ fn starter_ron_catalog_loads_and_validates_from_disk() {
     assert!(registry.submodule("cargo_rack_standard").is_some());
     assert!(registry.submodule("helios_reactor_m2").is_some());
     assert!(registry.submodule("bus_adapter_universal").is_some());
+
+    let human = registry.species("human").expect("human in species.ron");
+    assert_eq!(human.silhouette_id, "humanoid_standard");
+    assert_eq!(
+        human.breathable_gas.as_ref().map(|b| b.gas_id.as_str()),
+        Some("oxygen")
+    );
+    assert_eq!(
+        human.breathable_gas.as_ref().map(|b| b.min_safe_pct),
+        Some(20.0)
+    );
+    assert!(
+        human
+            .toxic_gases
+            .iter()
+            .any(|t| t.gas_id == "carbon_dioxide")
+    );
+    assert!(human.respiratory_byproduct.is_none());
+    assert_eq!(human.modifiers, CrewStatModifiers::default());
 }
 
 #[test]
@@ -512,11 +790,34 @@ fn load_from_dir_rejects_non_lowercase_dir_and_exact_casing_mismatch() {
     std::fs::write(temp_dir.join("hulls.ron"), VALID_HULLS_RON).expect("write hulls.ron");
     std::fs::write(temp_dir.join("submodules.ron"), VALID_SUBMODULES_RON)
         .expect("write submodules.ron");
+    std::fs::write(temp_dir.join("species.ron"), VALID_SPECIES_RON).expect("write species.ron");
     std::fs::write(temp_dir.join("Gases.ron"), VALID_GASES_RON).expect("write Gases.ron");
 
     let err = DataRegistry::load_from_dir_unvalidated_root(&temp_dir)
         .expect_err("exact filename casing mismatch on Gases.ron must fail");
     let _ = std::fs::remove_dir_all(&temp_dir);
+    assert!(matches!(err, DataLoadError::IoError { .. }));
+
+    let temp_dir_species = std::env::temp_dir().join(format!("horizon_species_casing_{unique}"));
+    std::fs::create_dir_all(&temp_dir_species).expect("create temp test dir");
+    std::fs::write(
+        temp_dir_species.join("manufacturers.ron"),
+        VALID_MANUFACTURERS_RON,
+    )
+    .expect("write manufacturers.ron");
+    std::fs::write(temp_dir_species.join("hulls.ron"), VALID_HULLS_RON).expect("write hulls.ron");
+    std::fs::write(
+        temp_dir_species.join("submodules.ron"),
+        VALID_SUBMODULES_RON,
+    )
+    .expect("write submodules.ron");
+    std::fs::write(temp_dir_species.join("gases.ron"), VALID_GASES_RON).expect("write gases.ron");
+    std::fs::write(temp_dir_species.join("Species.ron"), VALID_SPECIES_RON)
+        .expect("write Species.ron");
+
+    let err = DataRegistry::load_from_dir_unvalidated_root(&temp_dir_species)
+        .expect_err("exact filename casing mismatch on Species.ron must fail");
+    let _ = std::fs::remove_dir_all(&temp_dir_species);
     assert!(matches!(err, DataLoadError::IoError { .. }));
 }
 

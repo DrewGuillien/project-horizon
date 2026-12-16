@@ -1,11 +1,17 @@
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use project_horizon::components::{
-    CrewExertion, CrewLocation, CrewMember, CrewOrder, CrewRank, Department, GridPos, GridSize,
-    PersistentId, ShipInteriorGrid, ShipTile, Submodule, SubmoduleCategory, TileKind,
+    CrewExertion, CrewLocation, CrewMember, CrewOrder, CrewRank, CrewStatModifiers, Department,
+    GridPos, GridSize, PersistentId, ShipInteriorGrid, ShipTile, Submodule, SubmoduleCategory,
+    TileKind,
 };
-use project_horizon::resources::SimClock;
-use project_horizon::systems::{CrewSimConfig, SimPlugin, find_crew_path, step_crew_o2_and_health};
+use project_horizon::resources::{
+    BreathableGasSpec, DataRegistry, GasByproductSpec, SimClock, SpeciesDef, ToxicGasSpec,
+};
+use project_horizon::systems::{
+    CrewSimConfig, SimPlugin, compute_effective_crew_modifiers, find_crew_path,
+    find_crew_path_for_species, is_tile_hazardous_for_species, step_crew_o2_and_health,
+};
 use std::collections::{HashMap, HashSet};
 
 fn make_sim_tile(kind: TileKind, door_open: bool, oxygen_pct: f32) -> ShipTile {
@@ -110,6 +116,8 @@ fn sim_plugin_spawns_five_starter_crew_with_persistent_ids_departments_ranks_and
         );
         assert_eq!(loc.ship_id, ship_pid);
         assert_eq!(*exertion, CrewExertion::Idle);
+        assert_eq!(member.species_id, "human");
+        assert_eq!(member.max_health, 100.0);
         assert_eq!(member.health, 100.0);
         assert_eq!(member.current_order, CrewOrder::FollowDepartmentStance);
         assert!(loc.tile.x() < grid.width);
@@ -270,16 +278,51 @@ fn step_ticks(app: &mut App, ticks: usize) {
 fn make_crew_member(name: &str, department: Department, rank: CrewRank) -> CrewMember {
     CrewMember {
         name: name.to_string(),
+        species_id: "human".to_string(),
         department,
         rank,
         mentor_id: None,
         skills: HashMap::new(),
         traits: Vec::new(),
         health: 100.0,
+        max_health: 100.0,
         morale: 85.0,
         fatigue: 0.0,
         current_order: CrewOrder::FollowDepartmentStance,
     }
+}
+
+struct TestCrewSpec<'a> {
+    pid: u64,
+    ship_id: PersistentId,
+    tile: GridPos,
+    order: CrewOrder,
+    species_id: &'a str,
+    max_health: f32,
+    traits: Vec<String>,
+}
+
+fn spawn_test_crew_with_species(app: &mut App, spec: TestCrewSpec<'_>) -> Entity {
+    let mut member = make_crew_member("Test Crew", Department::Engineering, CrewRank::Specialist);
+    member.species_id = spec.species_id.to_string();
+    member.health = spec.max_health;
+    member.max_health = spec.max_health;
+    member.traits = spec.traits;
+    member.current_order = spec.order;
+    app.world_mut()
+        .spawn((
+            PersistentId(spec.pid),
+            member,
+            CrewLocation {
+                ship_id: spec.ship_id,
+                tile: spec.tile,
+                move_progress: 0.0,
+                path: Vec::new(),
+                work_progress: 0.0,
+            },
+            CrewExertion::Idle,
+        ))
+        .id()
 }
 
 fn spawn_test_crew(
@@ -840,5 +883,711 @@ fn fight_fire_navigates_to_blaze_and_suppresses_fire_intensity_over_fixed_ticks(
             .expect("crew")
             .current_order,
         CrewOrder::FollowDepartmentStance
+    );
+}
+
+#[test]
+fn compute_effective_crew_modifiers_stacks_species_and_traits_and_clamps_safely() {
+    let species = CrewStatModifiers {
+        move_speed_mult: 1.5,
+        gas_consumption_mult: 0.8,
+        work_rate_mult: 1.25,
+        firefighting_rate_mult: 2.0,
+        hazard_damage_mult: 0.5,
+        max_health_mult: 1.2,
+    };
+    let trait_a = CrewStatModifiers {
+        move_speed_mult: 2.0,
+        gas_consumption_mult: 0.5,
+        work_rate_mult: 2.0,
+        firefighting_rate_mult: 1.5,
+        hazard_damage_mult: 0.5,
+        max_health_mult: 1.25,
+    };
+    let trait_b = CrewStatModifiers {
+        move_speed_mult: 5.0,             // 1.5 * 2.0 * 5.0 = 15.0 -> clamped to 10.0
+        gas_consumption_mult: 0.0,        // 0.0 allowed
+        work_rate_mult: 0.01,             // 1.25 * 2.0 * 0.01 = 0.025 -> clamped to 0.05
+        firefighting_rate_mult: f32::NAN, // non-finite -> treated as 1.0 -> 3.0
+        hazard_damage_mult: -2.0,         // negative -> clamped to 0.0
+        max_health_mult: 1.0,             // 1.2 * 1.25 * 1.0 = 1.5
+    };
+
+    let combined = compute_effective_crew_modifiers(species, &[trait_a, trait_b]);
+    assert_eq!(combined.move_speed_mult, 10.0);
+    assert_eq!(combined.gas_consumption_mult, 0.0);
+    assert_eq!(combined.work_rate_mult, 0.05);
+    assert!((combined.firefighting_rate_mult - 3.0).abs() < 1e-5);
+    assert_eq!(combined.hazard_damage_mult, 0.0);
+    assert!((combined.max_health_mult - 1.5).abs() < 1e-5);
+}
+
+#[test]
+fn species_modifiers_scale_movement_work_firefighting_hazard_damage_and_max_health() {
+    let mut app = setup_headless_sim_app();
+
+    // Register synthetic "vanguard_kin" species (2x move/work/firefighting/gas, 0.5x hazard, 1.5x max_health)
+    // plus a trait "nimble" that stacks another 1.5x move_speed_mult (effective 3.0x move speed).
+    {
+        let mut reg = app.world_mut().resource_mut::<DataRegistry>();
+        reg.species.insert(
+            "vanguard_kin".to_string(),
+            SpeciesDef {
+                id: "vanguard_kin".to_string(),
+                display_name: "Vanguard Kin".to_string(),
+                silhouette_id: "vanguard_bulky".to_string(),
+                breathable_gas: Some(BreathableGasSpec {
+                    gas_id: "oxygen".to_string(),
+                    min_safe_pct: 20.0,
+                }),
+                toxic_gases: Vec::new(),
+                respiratory_byproduct: None,
+                modifiers: CrewStatModifiers {
+                    move_speed_mult: 2.0,
+                    gas_consumption_mult: 2.0,
+                    work_rate_mult: 2.0,
+                    firefighting_rate_mult: 2.0,
+                    hazard_damage_mult: 0.5,
+                    max_health_mult: 1.5,
+                },
+                default_traits: vec!["nimble".to_string()],
+            },
+        );
+    }
+    {
+        let mut cfg = app.world_mut().resource_mut::<CrewSimConfig>();
+        cfg.trait_modifiers.insert(
+            "nimble".to_string(),
+            CrewStatModifiers {
+                move_speed_mult: 1.5,
+                ..CrewStatModifiers::default()
+            },
+        );
+    }
+
+    // 1. Movement speed & gas consumption comparison: human (1.0x) vs vanguard_kin + nimble (3.0x speed, 2.0x gas).
+    let human_ship_pid = PersistentId(9001);
+    let alien_ship_pid = PersistentId(9002);
+    let corridor = build_test_grid(12, 3, &["############", "#..........#", "############"]);
+    let human_ship = app
+        .world_mut()
+        .spawn((human_ship_pid, corridor.clone()))
+        .id();
+    let alien_ship = app.world_mut().spawn((alien_ship_pid, corridor)).id();
+
+    let human_mover = spawn_test_crew_with_species(
+        &mut app,
+        TestCrewSpec {
+            pid: 9003,
+            ship_id: human_ship_pid,
+            tile: GridPos(1, 1),
+            order: CrewOrder::MoveToTile { x: 10, y: 1 },
+            species_id: "human",
+            max_health: 100.0,
+            traits: Vec::new(),
+        },
+    );
+    let alien_mover = spawn_test_crew_with_species(
+        &mut app,
+        TestCrewSpec {
+            pid: 9004,
+            ship_id: alien_ship_pid,
+            tile: GridPos(1, 1),
+            order: CrewOrder::MoveToTile { x: 10, y: 1 },
+            species_id: "vanguard_kin",
+            max_health: 150.0,
+            traits: vec!["nimble".to_string()],
+        },
+    );
+
+    // Run 1.0s (64 ticks): human moves 2 tiles (to x=3), vanguard_kin+nimble moves 6 tiles (to x=7).
+    step_ticks(&mut app, 64);
+    assert_eq!(
+        app.world()
+            .get::<CrewLocation>(human_mover)
+            .expect("loc")
+            .tile,
+        GridPos(3, 1)
+    );
+    assert_eq!(
+        app.world()
+            .get::<CrewLocation>(alien_mover)
+            .expect("loc")
+            .tile,
+        GridPos(7, 1)
+    );
+
+    // Also verify 2.0x gas consumption on alien_ship vs human_ship while both were Moving for 1.0s.
+    let human_o2_left: f32 = app
+        .world()
+        .get::<ShipInteriorGrid>(human_ship)
+        .expect("grid")
+        .tiles
+        .iter()
+        .map(|t| t.gas_pct("oxygen"))
+        .sum();
+    let alien_o2_left: f32 = app
+        .world()
+        .get::<ShipInteriorGrid>(alien_ship)
+        .expect("grid")
+        .tiles
+        .iter()
+        .map(|t| t.gas_pct("oxygen"))
+        .sum();
+    assert!(
+        (1000.0 - alien_o2_left) > (1000.0 - human_o2_left) * 1.8,
+        "2.0x gas_consumption_mult must consume roughly double O2 (human left={human_o2_left}, alien left={alien_o2_left})"
+    );
+
+    // 2. Work rate scaling (breach + conduit repair): 2.0x work_rate_mult completes twice as fast.
+    let work_human_pid = PersistentId(9010);
+    let work_alien_pid = PersistentId(9011);
+    let mut work_grid = build_test_grid(3, 3, &["###", "#.#", "###"]);
+    work_grid.get_mut(1, 1).expect("tile").breach_severity = 1.0;
+    work_grid.get_mut(1, 1).expect("tile").conduit_intact = false;
+
+    let work_human_ship = app
+        .world_mut()
+        .spawn((work_human_pid, work_grid.clone()))
+        .id();
+    let work_alien_ship = app.world_mut().spawn((work_alien_pid, work_grid)).id();
+    spawn_test_crew_with_species(
+        &mut app,
+        TestCrewSpec {
+            pid: 9012,
+            ship_id: work_human_pid,
+            tile: GridPos(1, 1),
+            order: CrewOrder::RepairTile { x: 1, y: 1 },
+            species_id: "human",
+            max_health: 100.0,
+            traits: Vec::new(),
+        },
+    );
+    spawn_test_crew_with_species(
+        &mut app,
+        TestCrewSpec {
+            pid: 9013,
+            ship_id: work_alien_pid,
+            tile: GridPos(1, 1),
+            order: CrewOrder::RepairTile { x: 1, y: 1 },
+            species_id: "vanguard_kin",
+            max_health: 150.0,
+            traits: Vec::new(),
+        },
+    );
+
+    // After 1.0s (64 ticks): breach_repair_rate=0.5/s -> human remaining breach=0.5, alien remaining breach=0.0.
+    step_ticks(&mut app, 64);
+    let human_breach = app
+        .world()
+        .get::<ShipInteriorGrid>(work_human_ship)
+        .expect("grid")
+        .get(1, 1)
+        .expect("tile")
+        .breach_severity;
+    let alien_breach = app
+        .world()
+        .get::<ShipInteriorGrid>(work_alien_ship)
+        .expect("grid")
+        .get(1, 1)
+        .expect("tile")
+        .breach_severity;
+    assert!(
+        human_breach > 0.4,
+        "human breach should still be > 0.4, got {human_breach}"
+    );
+    assert_eq!(
+        alien_breach, 0.0,
+        "2.0x work_rate_mult must finish 1.0 breach in 1.0s"
+    );
+
+    // After 1.0s more (64 ticks): alien (2.0x conduit_repair_rate = 1.0/s) finishes conduit; human still has conduit severed.
+    step_ticks(&mut app, 64);
+    let human_conduit = app
+        .world()
+        .get::<ShipInteriorGrid>(work_human_ship)
+        .expect("grid")
+        .get(1, 1)
+        .expect("tile")
+        .conduit_intact;
+    let alien_conduit = app
+        .world()
+        .get::<ShipInteriorGrid>(work_alien_ship)
+        .expect("grid")
+        .get(1, 1)
+        .expect("tile")
+        .conduit_intact;
+    assert!(
+        !human_conduit,
+        "human conduit should still be severed after 2.0s total"
+    );
+    assert!(
+        alien_conduit,
+        "2.0x work_rate_mult must restore conduit after 2.0s total"
+    );
+
+    // 3. Firefighting rate, hazard damage resistance (0.5x), and max_health clamping (150.0 vs 100.0).
+    let ff_human_pid = PersistentId(9020);
+    let ff_alien_pid = PersistentId(9021);
+    let mut ff_grid = build_test_grid(3, 3, &["###", "#.#", "###"]);
+    ff_grid.get_mut(1, 1).expect("tile").fire_intensity = 90.0;
+    let ff_human_ship = app.world_mut().spawn((ff_human_pid, ff_grid.clone())).id();
+    let ff_alien_ship = app.world_mut().spawn((ff_alien_pid, ff_grid)).id();
+
+    let ff_human = spawn_test_crew_with_species(
+        &mut app,
+        TestCrewSpec {
+            pid: 9022,
+            ship_id: ff_human_pid,
+            tile: GridPos(1, 1),
+            order: CrewOrder::FightFire { x: 1, y: 1 },
+            species_id: "human",
+            max_health: 100.0,
+            traits: Vec::new(),
+        },
+    );
+    let ff_alien = spawn_test_crew_with_species(
+        &mut app,
+        TestCrewSpec {
+            pid: 9023,
+            ship_id: ff_alien_pid,
+            tile: GridPos(1, 1),
+            order: CrewOrder::FightFire { x: 1, y: 1 },
+            species_id: "vanguard_kin",
+            max_health: 150.0,
+            traits: Vec::new(),
+        },
+    );
+
+    // Run 0.5s (32 ticks): alien extinguishes fire faster (150/s vs 75/s) AND starts with 150 HP and takes 0.5x hazard damage.
+    step_ticks(&mut app, 32);
+    let human_fire = app
+        .world()
+        .get::<ShipInteriorGrid>(ff_human_ship)
+        .expect("grid")
+        .get(1, 1)
+        .expect("tile")
+        .fire_intensity;
+    let alien_fire = app
+        .world()
+        .get::<ShipInteriorGrid>(ff_alien_ship)
+        .expect("grid")
+        .get(1, 1)
+        .expect("tile")
+        .fire_intensity;
+    assert!(
+        alien_fire < human_fire,
+        "2.0x firefighting_rate_mult must suppress fire faster (alien={alien_fire}, human={human_fire})"
+    );
+
+    let human_dmg = 100.0
+        - app
+            .world()
+            .get::<CrewMember>(ff_human)
+            .expect("human")
+            .health;
+    let alien_member = app.world().get::<CrewMember>(ff_alien).expect("alien");
+    let alien_dmg = 150.0 - alien_member.health;
+    assert_eq!(alien_member.max_health, 150.0);
+    assert!(
+        alien_member.health > 140.0,
+        "max_health clamping must allow health up to 150.0, got {}",
+        alien_member.health
+    );
+    assert!(
+        alien_dmg < human_dmg * 0.6,
+        "0.5x hazard_damage_mult must halve hazard damage (alien_dmg={alien_dmg}, human_dmg={human_dmg})"
+    );
+}
+
+#[test]
+fn toxic_gas_damages_susceptible_species_and_scales_with_hazard_damage_mult() {
+    let mut app = setup_headless_sim_app();
+
+    {
+        let mut reg = app.world_mut().resource_mut::<DataRegistry>();
+        reg.species.insert(
+            "hardy_human".to_string(),
+            SpeciesDef {
+                id: "hardy_human".to_string(),
+                display_name: "Hardy Human".to_string(),
+                silhouette_id: "humanoid_standard".to_string(),
+                breathable_gas: Some(BreathableGasSpec {
+                    gas_id: "oxygen".to_string(),
+                    min_safe_pct: 20.0,
+                }),
+                toxic_gases: vec![ToxicGasSpec {
+                    gas_id: "carbon_dioxide".to_string(),
+                    max_safe_pct: 10.0,
+                    damage_per_sec: 8.0,
+                }],
+                respiratory_byproduct: None,
+                modifiers: CrewStatModifiers {
+                    hazard_damage_mult: 0.5,
+                    ..CrewStatModifiers::default()
+                },
+                default_traits: Vec::new(),
+            },
+        );
+    }
+
+    // Room A: toxic CO2 (55% > 10% max_safe_pct) with plenty of O2 (100%).
+    let tox_pid = PersistentId(9101);
+    let mut tox_grid = build_test_grid(3, 3, &["###", "#.#", "###"]);
+    tox_grid
+        .get_mut(1, 1)
+        .expect("tile")
+        .set_gas_pct("carbon_dioxide", 55.0);
+    app.world_mut().spawn((tox_pid, tox_grid.clone()));
+    let human_tox = spawn_test_crew_with_species(
+        &mut app,
+        TestCrewSpec {
+            pid: 9102,
+            ship_id: tox_pid,
+            tile: GridPos(1, 1),
+            order: CrewOrder::FollowDepartmentStance,
+            species_id: "human",
+            max_health: 100.0,
+            traits: Vec::new(),
+        },
+    );
+
+    let hardy_pid = PersistentId(9103);
+    app.world_mut().spawn((hardy_pid, tox_grid));
+    let hardy_tox = spawn_test_crew_with_species(
+        &mut app,
+        TestCrewSpec {
+            pid: 9104,
+            ship_id: hardy_pid,
+            tile: GridPos(1, 1),
+            order: CrewOrder::FollowDepartmentStance,
+            species_id: "hardy_human",
+            max_health: 100.0,
+            traits: Vec::new(),
+        },
+    );
+
+    // Room B: safe CO2 (5% <= 10% max_safe_pct) with 100% O2.
+    let safe_pid = PersistentId(9105);
+    let mut safe_grid = build_test_grid(3, 3, &["###", "#.#", "###"]);
+    safe_grid
+        .get_mut(1, 1)
+        .expect("tile")
+        .set_gas_pct("carbon_dioxide", 5.0);
+    app.world_mut().spawn((safe_pid, safe_grid));
+    let human_safe = spawn_test_crew_with_species(
+        &mut app,
+        TestCrewSpec {
+            pid: 9106,
+            ship_id: safe_pid,
+            tile: GridPos(1, 1),
+            order: CrewOrder::FollowDepartmentStance,
+            species_id: "human",
+            max_health: 100.0,
+            traits: Vec::new(),
+        },
+    );
+
+    // Run 2.0s (128 ticks).
+    step_ticks(&mut app, 128);
+
+    let human_tox_hp = app.world().get::<CrewMember>(human_tox).expect("hp").health;
+    let hardy_tox_hp = app.world().get::<CrewMember>(hardy_tox).expect("hp").health;
+    let human_safe_hp = app
+        .world()
+        .get::<CrewMember>(human_safe)
+        .expect("hp")
+        .health;
+
+    assert_eq!(
+        human_safe_hp, 100.0,
+        "CO2 below max_safe_pct must not harm human"
+    );
+    assert!(
+        human_tox_hp < 95.0,
+        "toxic CO2 above max_safe_pct must damage human, got {human_tox_hp}"
+    );
+    let human_loss = 100.0 - human_tox_hp;
+    let hardy_loss = 100.0 - hardy_tox_hp;
+    assert!(
+        (hardy_loss - human_loss * 0.5).abs() < 0.05,
+        "hardy_human (0.5x hazard_damage_mult) must take half toxic damage: human={human_loss}, hardy={hardy_loss}"
+    );
+}
+
+#[test]
+fn non_breathing_species_is_immune_to_vacuum_and_consumes_zero_breathable_gas() {
+    let mut app = setup_headless_sim_app();
+
+    {
+        let mut reg = app.world_mut().resource_mut::<DataRegistry>();
+        reg.species.insert(
+            "synth_shell".to_string(),
+            SpeciesDef {
+                id: "synth_shell".to_string(),
+                display_name: "Synth Shell".to_string(),
+                silhouette_id: "chassis_biped".to_string(),
+                breathable_gas: None,
+                toxic_gases: Vec::new(),
+                respiratory_byproduct: None,
+                modifiers: CrewStatModifiers::default(),
+                default_traits: Vec::new(),
+            },
+        );
+    }
+
+    // Room A: 0% O2 vacuum -> synth takes 0 hypoxia damage.
+    let vac_pid = PersistentId(9201);
+    let mut vac_grid = build_test_grid(3, 3, &["###", "#.#", "###"]);
+    vac_grid
+        .get_mut(1, 1)
+        .expect("tile")
+        .set_gas_pct("oxygen", 0.0);
+    app.world_mut().spawn((vac_pid, vac_grid));
+    let synth_vac = spawn_test_crew_with_species(
+        &mut app,
+        TestCrewSpec {
+            pid: 9202,
+            ship_id: vac_pid,
+            tile: GridPos(1, 1),
+            order: CrewOrder::FollowDepartmentStance,
+            species_id: "synth_shell",
+            max_health: 100.0,
+            traits: Vec::new(),
+        },
+    );
+
+    // Room B: 100% O2 -> synth consumes 0 O2.
+    let oxy_pid = PersistentId(9203);
+    let oxy_grid = build_test_grid(3, 3, &["###", "#.#", "###"]);
+    let oxy_ship = app.world_mut().spawn((oxy_pid, oxy_grid)).id();
+    spawn_test_crew_with_species(
+        &mut app,
+        TestCrewSpec {
+            pid: 9204,
+            ship_id: oxy_pid,
+            tile: GridPos(1, 1),
+            order: CrewOrder::FollowDepartmentStance,
+            species_id: "synth_shell",
+            max_health: 100.0,
+            traits: Vec::new(),
+        },
+    );
+
+    step_ticks(&mut app, 192); // 3.0s
+
+    assert_eq!(
+        app.world()
+            .get::<CrewMember>(synth_vac)
+            .expect("synth")
+            .health,
+        100.0,
+        "non-breathing species must take 0 hypoxia damage in vacuum"
+    );
+    assert_eq!(
+        app.world()
+            .get::<ShipInteriorGrid>(oxy_ship)
+            .expect("grid")
+            .get(1, 1)
+            .expect("tile")
+            .gas_pct("oxygen"),
+        100.0,
+        "non-breathing species must consume 0 O2"
+    );
+
+    // Non-breathing species A* pathfinding treats vacuum as safe while still avoiding fire/toxic gases.
+    let mut path_grid = build_test_grid(5, 3, &["#####", "#...#", "#####"]);
+    path_grid
+        .get_mut(2, 1)
+        .expect("mid")
+        .set_gas_pct("oxygen", 0.0);
+    let synth_def = app
+        .world()
+        .resource::<DataRegistry>()
+        .species("synth_shell")
+        .expect("synth")
+        .clone();
+    let config = CrewSimConfig::default();
+    assert!(!is_tile_hazardous_for_species(
+        path_grid.get(2, 1).expect("mid"),
+        &config,
+        Some(&synth_def)
+    ));
+    assert!(is_tile_hazardous_for_species(
+        path_grid.get(2, 1).expect("mid"),
+        &config,
+        None
+    ));
+    assert!(
+        find_crew_path_for_species(
+            &path_grid,
+            GridPos(1, 1),
+            GridPos(3, 1),
+            false,
+            &config,
+            Some(&synth_def)
+        )
+        .is_some()
+    );
+    assert_eq!(
+        find_crew_path(&path_grid, GridPos(1, 1), GridPos(3, 1), false, &config),
+        None
+    );
+}
+
+#[test]
+fn respiratory_byproduct_emits_gas_onto_occupied_tile_while_alive() {
+    let mut app = setup_headless_sim_app();
+
+    {
+        let mut reg = app.world_mut().resource_mut::<DataRegistry>();
+        reg.species.insert(
+            "florakin".to_string(),
+            SpeciesDef {
+                id: "florakin".to_string(),
+                display_name: "Florakin".to_string(),
+                silhouette_id: "botanical_biped".to_string(),
+                breathable_gas: None,
+                toxic_gases: Vec::new(),
+                respiratory_byproduct: Some(GasByproductSpec {
+                    gas_id: "oxygen".to_string(),
+                    emission_rate_per_sec: 5.0,
+                }),
+                modifiers: CrewStatModifiers::default(),
+                default_traits: Vec::new(),
+            },
+        );
+        reg.species.insert(
+            "co2_exhaler".to_string(),
+            SpeciesDef {
+                id: "co2_exhaler".to_string(),
+                display_name: "CO2 Exhaler".to_string(),
+                silhouette_id: "humanoid_standard".to_string(),
+                breathable_gas: Some(BreathableGasSpec {
+                    gas_id: "oxygen".to_string(),
+                    min_safe_pct: 20.0,
+                }),
+                toxic_gases: Vec::new(),
+                respiratory_byproduct: Some(GasByproductSpec {
+                    gas_id: "carbon_dioxide".to_string(),
+                    emission_rate_per_sec: 3.0,
+                }),
+                modifiers: CrewStatModifiers::default(),
+                default_traits: Vec::new(),
+            },
+        );
+    }
+
+    // Room A: 0% O2 room with living Florakin -> emits oxygen onto tile.
+    let plant_pid = PersistentId(9301);
+    let mut plant_grid = build_test_grid(3, 3, &["###", "#.#", "###"]);
+    plant_grid
+        .get_mut(1, 1)
+        .expect("tile")
+        .set_gas_pct("oxygen", 0.0);
+    let plant_ship = app.world_mut().spawn((plant_pid, plant_grid)).id();
+    let plant_crew = spawn_test_crew_with_species(
+        &mut app,
+        TestCrewSpec {
+            pid: 9302,
+            ship_id: plant_pid,
+            tile: GridPos(1, 1),
+            order: CrewOrder::FollowDepartmentStance,
+            species_id: "florakin",
+            max_health: 100.0,
+            traits: Vec::new(),
+        },
+    );
+
+    // Room B: 100% O2, 0% CO2 room with CO2 Exhaler -> emits carbon_dioxide while consuming oxygen.
+    let exhaler_pid = PersistentId(9303);
+    let exhaler_grid = build_test_grid(3, 3, &["###", "#.#", "###"]);
+    let exhaler_ship = app.world_mut().spawn((exhaler_pid, exhaler_grid)).id();
+    spawn_test_crew_with_species(
+        &mut app,
+        TestCrewSpec {
+            pid: 9304,
+            ship_id: exhaler_pid,
+            tile: GridPos(1, 1),
+            order: CrewOrder::FollowDepartmentStance,
+            species_id: "co2_exhaler",
+            max_health: 100.0,
+            traits: Vec::new(),
+        },
+    );
+
+    // Room C: 100% O2, 0% CO2 room with Human -> emits 0 CO2 (respiratory_byproduct: None).
+    let human_pid = PersistentId(9305);
+    let human_grid = build_test_grid(3, 3, &["###", "#.#", "###"]);
+    let human_ship = app.world_mut().spawn((human_pid, human_grid)).id();
+    spawn_test_crew_with_species(
+        &mut app,
+        TestCrewSpec {
+            pid: 9306,
+            ship_id: human_pid,
+            tile: GridPos(1, 1),
+            order: CrewOrder::FollowDepartmentStance,
+            species_id: "human",
+            max_health: 100.0,
+            traits: Vec::new(),
+        },
+    );
+
+    // Run 2.0s (128 ticks).
+    step_ticks(&mut app, 128);
+
+    let plant_o2 = app
+        .world()
+        .get::<ShipInteriorGrid>(plant_ship)
+        .expect("grid")
+        .get(1, 1)
+        .expect("tile")
+        .gas_pct("oxygen");
+    assert!(
+        (plant_o2 - 10.0).abs() < 0.05,
+        "florakin should emit 5%/s O2 over 2s = 10%, got {plant_o2}"
+    );
+
+    let exhaler_tile = app
+        .world()
+        .get::<ShipInteriorGrid>(exhaler_ship)
+        .expect("grid")
+        .get(1, 1)
+        .expect("tile");
+    assert!(
+        (exhaler_tile.gas_pct("carbon_dioxide") - 6.0).abs() < 0.05,
+        "co2_exhaler should emit 3%/s CO2 over 2s = 6%, got {}",
+        exhaler_tile.gas_pct("carbon_dioxide")
+    );
+    assert!(exhaler_tile.gas_pct("oxygen") < 100.0);
+
+    let human_co2 = app
+        .world()
+        .get::<ShipInteriorGrid>(human_ship)
+        .expect("grid")
+        .get(1, 1)
+        .expect("tile")
+        .gas_pct("carbon_dioxide");
+    assert_eq!(
+        human_co2, 0.0,
+        "human starter pacing emits no CO2 byproduct"
+    );
+
+    // Incapacitated Florakin (health = 0.0) stops emitting O2.
+    app.world_mut()
+        .get_mut::<CrewMember>(plant_crew)
+        .expect("crew")
+        .health = 0.0;
+    step_ticks(&mut app, 64);
+    let plant_o2_after_death = app
+        .world()
+        .get::<ShipInteriorGrid>(plant_ship)
+        .expect("grid")
+        .get(1, 1)
+        .expect("tile")
+        .gas_pct("oxygen");
+    assert!(
+        (plant_o2_after_death - plant_o2).abs() < 1e-4,
+        "incapacitated crew must stop emitting byproduct"
     );
 }
