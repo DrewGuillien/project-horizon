@@ -7,6 +7,7 @@ use crate::components::{
     GridPos, GridSize, HardpointMount, HardpointSlotType, PersistentId, ShipHull, ShipInteriorGrid,
     ShipTile, Submodule, SubmoduleCategory, TileKind,
 };
+use crate::resources::{DataRegistry, GasDef, SpeciesDef};
 use crate::ui::camera::CameraRig;
 use crate::ui::hull_cutaway::{
     CUTAWAY_HIDE_THRESHOLD, HullCutawayMaterial, HullRoofLayer, build_hull_roof_mesh,
@@ -14,10 +15,12 @@ use crate::ui::hull_cutaway::{
 };
 use crate::ui::overlays::{
     BREACH_EPICENTER_OFFSET, CRITICAL_O2_THRESHOLD_PCT, FIRE_GLYPH_OFFSET, FireIntensityTier,
-    OxygenVisualTier, TileOverlayVisual, VENT_DIRECTIONS, classify_fire_tier, classify_oxygen_tier,
-    fire_glyph_scales, normalized_fire_intensity, normalized_o2_fill, venting_chevron_pose,
+    GasHazardTier, OxygenVisualTier, TileOverlayVisual, VENT_DIRECTIONS, classify_fire_tier,
+    classify_gas_hazard, classify_oxygen_tier, fire_glyph_scales, normalized_fire_intensity,
+    normalized_o2_fill, venting_chevron_pose,
 };
 use bevy::prelude::*;
+use bevy::text::{FontSize, FontWeight};
 use std::collections::HashMap;
 
 /// World-space side length of one `ShipInteriorGrid` tile at orthographic `scale = 1.0`.
@@ -103,6 +106,8 @@ pub struct TileVisualSpec {
     pub oxygen_tier: OxygenVisualTier,
     pub oxygen_pct_norm: f32,
     pub low_o2: bool,
+    pub gas_hazard_tier: GasHazardTier,
+    pub gas_hazard_code: Option<String>,
     pub fire_tier: FireIntensityTier,
     pub fire_intensity_norm: f32,
     pub on_fire: bool,
@@ -171,6 +176,13 @@ pub mod palette {
     pub const BREACH_VENT: Color = Color::srgb(0.95, 0.96, 0.99);
     pub const DEEP_SCAR: Color = Color::srgb(0.90, 0.62, 0.00);
 
+    pub const GAS_TOXIC_PATTERN: Color = Color::srgba(0.00, 0.62, 0.45, 0.86); // Bluish green #009E73
+    pub const GAS_TOXIC_SHADE: Color = Color::srgba(0.00, 0.62, 0.45, 0.16);
+    pub const GAS_NON_BREATHABLE_PATTERN: Color = Color::srgba(0.00, 0.45, 0.70, 0.82); // Blue #0072B2
+    pub const GAS_NON_BREATHABLE_SHADE: Color = Color::srgba(0.00, 0.45, 0.70, 0.14);
+    pub const GAS_BADGE_BG: Color = Color::srgba(0.04, 0.06, 0.09, 0.94);
+    pub const GAS_BADGE_TEXT: Color = Color::srgb(0.96, 0.98, 1.00);
+
     pub const SUB_CHASSIS: Color = Color::srgb(0.13, 0.16, 0.22);
     pub const SUB_INACTIVE_TINT: Color = Color::srgb(0.35, 0.38, 0.44);
 }
@@ -201,8 +213,14 @@ pub fn submodule_to_local_center(
     (top_left + bottom_right) * 0.5
 }
 
-/// Derives the pure visual specification (silhouette, colors, conduit, and hazard cues) for a tile.
-pub fn tile_visual_spec(tile: &ShipTile, hardpoint: Option<&HardpointMount>) -> TileVisualSpec {
+/// Derives the pure visual specification (silhouette, colors, conduit, and hazard cues) for a tile
+/// using optional `species` atmospheric rules and `gas_defs` abbreviations.
+pub fn tile_visual_spec_for_context(
+    tile: &ShipTile,
+    hardpoint: Option<&HardpointMount>,
+    species: Option<&SpeciesDef>,
+    gas_defs: Option<&HashMap<String, GasDef>>,
+) -> TileVisualSpec {
     let (silhouette, base_color, detail_color, accent_color) = match tile.kind {
         TileKind::HullWall => (
             TileSilhouette::ArmoredWall,
@@ -291,6 +309,7 @@ pub fn tile_visual_spec(tile: &ShipTile, hardpoint: Option<&HardpointMount>) -> 
     let oxygen_pct = tile.gas_pct("oxygen");
     let oxygen_tier = classify_oxygen_tier(tile.kind, oxygen_pct);
     let oxygen_pct_norm = normalized_o2_fill(tile.kind, oxygen_pct);
+    let gas_hazard = classify_gas_hazard(tile, species, gas_defs);
     let fire_tier = if matches!(tile.kind, TileKind::HullWall | TileKind::Hardpoint) {
         FireIntensityTier::None
     } else {
@@ -320,6 +339,8 @@ pub fn tile_visual_spec(tile: &ShipTile, hardpoint: Option<&HardpointMount>) -> 
             oxygen_tier,
             OxygenVisualTier::Low | OxygenVisualTier::Vacuum
         ),
+        gas_hazard_tier: gas_hazard.tier,
+        gas_hazard_code: gas_hazard.dominant_gas_code,
         fire_tier,
         fire_intensity_norm,
         on_fire: fire_tier != FireIntensityTier::None,
@@ -327,6 +348,11 @@ pub fn tile_visual_spec(tile: &ShipTile, hardpoint: Option<&HardpointMount>) -> 
         breach_severity,
         has_deep_scar: tile.deep_scar_level > 0,
     }
+}
+
+/// Derives the pure visual specification (silhouette, colors, conduit, and hazard cues) for a tile.
+pub fn tile_visual_spec(tile: &ShipTile, hardpoint: Option<&HardpointMount>) -> TileVisualSpec {
+    tile_visual_spec_for_context(tile, hardpoint, None, None)
 }
 
 /// Derives the pure visual specification (silhouette and corporate trim) for an installed `Submodule`.
@@ -426,6 +452,11 @@ pub struct ShipRenderAssets {
     pub hazard_breach_mat: Handle<ColorMaterial>,
     pub breach_vent_mat: Handle<ColorMaterial>,
     pub deep_scar_mat: Handle<ColorMaterial>,
+    pub gas_toxic_pattern_mat: Handle<ColorMaterial>,
+    pub gas_toxic_shade_mat: Handle<ColorMaterial>,
+    pub gas_non_breathable_pattern_mat: Handle<ColorMaterial>,
+    pub gas_non_breathable_shade_mat: Handle<ColorMaterial>,
+    pub gas_badge_bg_mat: Handle<ColorMaterial>,
     pub sub_chassis_mat: Handle<ColorMaterial>,
 }
 
@@ -515,6 +546,15 @@ impl FromWorld for ShipRenderAssets {
             hazard_breach_mat: materials.add(ColorMaterial::from_color(palette::HAZARD_BREACH)),
             breach_vent_mat: materials.add(ColorMaterial::from_color(palette::BREACH_VENT)),
             deep_scar_mat: materials.add(ColorMaterial::from_color(palette::DEEP_SCAR)),
+            gas_toxic_pattern_mat: materials
+                .add(ColorMaterial::from_color(palette::GAS_TOXIC_PATTERN)),
+            gas_toxic_shade_mat: materials.add(ColorMaterial::from_color(palette::GAS_TOXIC_SHADE)),
+            gas_non_breathable_pattern_mat: materials.add(ColorMaterial::from_color(
+                palette::GAS_NON_BREATHABLE_PATTERN,
+            )),
+            gas_non_breathable_shade_mat: materials
+                .add(ColorMaterial::from_color(palette::GAS_NON_BREATHABLE_SHADE)),
+            gas_badge_bg_mat: materials.add(ColorMaterial::from_color(palette::GAS_BADGE_BG)),
             sub_chassis_mat: materials.add(ColorMaterial::from_color(palette::SUB_CHASSIS)),
         }
     }
@@ -554,6 +594,12 @@ pub struct TileVisualSlot {
     pub vacuum_badge_parts: Vec<Entity>,
     pub o2_bar_track: Option<Entity>,
     pub o2_bar_fill: Option<Entity>,
+    pub gas_hazard_shade: Option<Entity>,
+    pub gas_hazard_hatch_parts: Vec<Entity>,
+    pub gas_hazard_stipple_parts: Vec<Entity>,
+    pub gas_hazard_badge_bg: Option<Entity>,
+    pub gas_hazard_badge_border: Option<Entity>,
+    pub gas_hazard_badge_text: Option<Entity>,
     pub fire_shade: Option<Entity>,
     pub fire_badge: Entity,
     pub fire_core: Option<Entity>,
@@ -584,6 +630,7 @@ pub fn sync_ship_visuals_system(
     mut commands: Commands,
     assets: Res<ShipRenderAssets>,
     rig: Res<CameraRig>,
+    catalog: Option<Res<DataRegistry>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut cutaway_materials: ResMut<Assets<HullCutawayMaterial>>,
     mut registry: ResMut<RenderedShipRegistry>,
@@ -603,8 +650,11 @@ pub fn sync_ship_visuals_system(
     >,
     mut visibility_query: Query<&mut Visibility>,
     mut material_query: Query<&mut MeshMaterial2d<ColorMaterial>>,
+    mut text2d_query: Query<&mut Text2d>,
     mut removed_ships: RemovedComponents<ShipInteriorGrid>,
 ) {
+    let gas_defs = catalog.as_deref().map(|r| &r.gases);
+    let default_species = catalog.as_deref().and_then(|r| r.species("human"));
     // 1. Clean up visuals for despawned ships.
     for removed_entity in removed_ships.read() {
         if let Some(root_entity) = registry.ships.remove(&removed_entity) {
@@ -636,6 +686,8 @@ pub fn sync_ship_visuals_system(
             grid,
             ship_transform.copied().unwrap_or_default(),
             rig.cutaway_alpha,
+            default_species,
+            gas_defs,
         );
         registry.ships.insert(ship_entity, root_entity);
         registry.ship_pid_to_root.insert(*ship_pid, root_entity);
@@ -659,7 +711,7 @@ pub fn sync_ship_visuals_system(
             let x = (idx % usize::from(grid.width.max(1))) as u16;
             let y = (idx / usize::from(grid.width.max(1))) as u16;
             let hp = hull.hardpoints.iter().find(|h| h.grid_pos == GridPos(x, y));
-            let spec = tile_visual_spec(tile, hp);
+            let spec = tile_visual_spec_for_context(tile, hp, default_species, gas_defs);
 
             set_entities_visibility(&mut visibility_query, &slot.open_parts, tile.door_open);
             set_entities_visibility(&mut visibility_query, &slot.closed_parts, !tile.door_open);
@@ -798,7 +850,60 @@ pub fn sync_ship_visuals_system(
             }
 
             set_badge_visibility(&mut visibility_query, slot.scar_badge, spec.has_deep_scar);
+
+            // Multi-gas hazard contamination: stippled/hatched pattern + gas code badge.
+            let show_toxic = spec.gas_hazard_tier == GasHazardTier::Toxic;
+            let show_non_breathable = spec.gas_hazard_tier == GasHazardTier::NonBreathable;
+            let show_gas_hazard = show_toxic || show_non_breathable;
+            if let Some(shade_e) = slot.gas_hazard_shade {
+                set_badge_visibility(&mut visibility_query, shade_e, show_gas_hazard);
+                if show_gas_hazard && let Ok(mut mat) = material_query.get_mut(shade_e) {
+                    mat.0 = if show_toxic {
+                        assets.gas_toxic_shade_mat.clone()
+                    } else {
+                        assets.gas_non_breathable_shade_mat.clone()
+                    };
+                }
+            }
+            set_entities_visibility(
+                &mut visibility_query,
+                &slot.gas_hazard_hatch_parts,
+                show_toxic,
+            );
+            set_entities_visibility(
+                &mut visibility_query,
+                &slot.gas_hazard_stipple_parts,
+                show_non_breathable,
+            );
+            if let Some(bg_e) = slot.gas_hazard_badge_bg {
+                set_badge_visibility(&mut visibility_query, bg_e, show_gas_hazard);
+            }
+            if let Some(border_e) = slot.gas_hazard_badge_border {
+                set_badge_visibility(&mut visibility_query, border_e, show_gas_hazard);
+                if show_gas_hazard && let Ok(mut mat) = material_query.get_mut(border_e) {
+                    mat.0 = if show_toxic {
+                        assets.gas_toxic_pattern_mat.clone()
+                    } else {
+                        assets.gas_non_breathable_pattern_mat.clone()
+                    };
+                }
+            }
+            if let Some(text_e) = slot.gas_hazard_badge_text {
+                set_badge_visibility(&mut visibility_query, text_e, show_gas_hazard);
+                if show_gas_hazard && let Ok(mut t2d) = text2d_query.get_mut(text_e) {
+                    t2d.0 = gas_hazard_badge_label(&spec);
+                }
+            }
         }
+    }
+}
+
+fn gas_hazard_badge_label(spec: &TileVisualSpec) -> String {
+    let code = spec.gas_hazard_code.as_deref().unwrap_or("GAS");
+    match spec.gas_hazard_tier {
+        GasHazardTier::Toxic => format!("!{code}"),
+        GasHazardTier::NonBreathable => code.to_string(),
+        GasHazardTier::None => String::new(),
     }
 }
 
@@ -845,6 +950,8 @@ fn spawn_ship_visual_hierarchy(
     grid: &ShipInteriorGrid,
     initial_transform: Transform,
     cutaway_alpha: f32,
+    default_species: Option<&SpeciesDef>,
+    gas_defs: Option<&HashMap<String, GasDef>>,
 ) -> Entity {
     let total_w = f32::from(grid.width) * TILE_SIZE;
     let total_h = f32::from(grid.height) * TILE_SIZE;
@@ -890,7 +997,7 @@ fn spawn_ship_visual_hierarchy(
                     };
                     let center = grid_to_local_center(x, y, grid.width, grid.height, TILE_SIZE);
                     let hp = hull.hardpoints.iter().find(|h| h.grid_pos == GridPos(x, y));
-                    let spec = tile_visual_spec(tile, hp);
+                    let spec = tile_visual_spec_for_context(tile, hp, default_species, gas_defs);
                     let slot = spawn_tile_visuals(parent, assets, center, tile, &spec);
                     tile_slots.push(slot);
                 }
@@ -1571,6 +1678,126 @@ fn spawn_tile_visuals(
         ))
         .id();
 
+    // Multi-gas hazard contamination overlays (pressurized tiles):
+    // - Toxic gas: diagonal hatched stripe pattern + !CODE badge
+    // - Significant non-breathable gas: staggered stipple dot pattern + CODE badge
+    let show_toxic = spec.gas_hazard_tier == GasHazardTier::Toxic;
+    let show_non_breathable = spec.gas_hazard_tier == GasHazardTier::NonBreathable;
+    let show_gas_hazard = show_toxic || show_non_breathable;
+    let mut gas_hazard_hatch_parts = Vec::new();
+    let mut gas_hazard_stipple_parts = Vec::new();
+    let (gas_hazard_shade, gas_hazard_badge_bg, gas_hazard_badge_border, gas_hazard_badge_text) =
+        if is_pressurized {
+            let shade_mat = if show_toxic {
+                assets.gas_toxic_shade_mat.clone()
+            } else {
+                assets.gas_non_breathable_shade_mat.clone()
+            };
+            let shade = parent
+                .spawn((
+                    Mesh2d(assets.unit_square.clone()),
+                    MeshMaterial2d(shade_mat),
+                    Transform::from_xyz(center.x, center.y, Z_ATMOS_SHADE + 0.04)
+                        .with_scale(Vec3::new(TILE_SIZE - 4.0, TILE_SIZE - 4.0, 1.0)),
+                    visibility_from_bool(show_gas_hazard),
+                ))
+                .id();
+
+            // Diagonal hatched bars for toxic gas contamination.
+            for (offset_xy, len) in [
+                (Vec2::new(-9.0, 9.0), 22.0_f32),
+                (Vec2::new(-3.0, 3.0), 36.0_f32),
+                (Vec2::new(3.0, -3.0), 36.0_f32),
+                (Vec2::new(9.0, -9.0), 22.0_f32),
+            ] {
+                gas_hazard_hatch_parts.push(
+                    parent
+                        .spawn((
+                            Mesh2d(assets.unit_square.clone()),
+                            MeshMaterial2d(assets.gas_toxic_pattern_mat.clone()),
+                            Transform::from_xyz(
+                                center.x + offset_xy.x,
+                                center.y + offset_xy.y,
+                                Z_ATMOS_SHADE + 0.06,
+                            )
+                            .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4))
+                            .with_scale(Vec3::new(len, 2.0, 1.0)),
+                            visibility_from_bool(show_toxic),
+                        ))
+                        .id(),
+                );
+            }
+
+            // Staggered stipple dot grid for non-breathable gas contamination.
+            for (sx, sy) in [
+                (-11.0_f32, 10.0_f32),
+                (0.0, 12.0),
+                (11.0, 10.0),
+                (-10.0, -8.0),
+                (0.0, -10.0),
+                (10.0, -8.0),
+            ] {
+                gas_hazard_stipple_parts.push(
+                    parent
+                        .spawn((
+                            Mesh2d(assets.rhombus.clone()),
+                            MeshMaterial2d(assets.gas_non_breathable_pattern_mat.clone()),
+                            Transform::from_xyz(center.x + sx, center.y + sy, Z_ATMOS_SHADE + 0.06)
+                                .with_scale(Vec3::new(5.0, 5.0, 1.0)),
+                            visibility_from_bool(show_non_breathable),
+                        ))
+                        .id(),
+                );
+            }
+
+            let badge_pos = Vec2::new(center.x, center.y + 2.0);
+            let border_mat = if show_toxic {
+                assets.gas_toxic_pattern_mat.clone()
+            } else {
+                assets.gas_non_breathable_pattern_mat.clone()
+            };
+            let badge_border = parent
+                .spawn((
+                    Mesh2d(assets.unit_square.clone()),
+                    MeshMaterial2d(border_mat),
+                    Transform::from_xyz(badge_pos.x, badge_pos.y, Z_HAZARD_OVERLAY + 0.05)
+                        .with_scale(Vec3::new(22.0, 11.5, 1.0)),
+                    visibility_from_bool(show_gas_hazard),
+                ))
+                .id();
+            let badge_bg = parent
+                .spawn((
+                    Mesh2d(assets.unit_square.clone()),
+                    MeshMaterial2d(assets.gas_badge_bg_mat.clone()),
+                    Transform::from_xyz(badge_pos.x, badge_pos.y, Z_HAZARD_OVERLAY + 0.06)
+                        .with_scale(Vec3::new(19.5, 9.0, 1.0)),
+                    visibility_from_bool(show_gas_hazard),
+                ))
+                .id();
+            let badge_text = parent
+                .spawn((
+                    Text2d::new(gas_hazard_badge_label(spec)),
+                    TextFont {
+                        font_size: FontSize::Px(8.0),
+                        weight: FontWeight::BOLD,
+                        ..default()
+                    },
+                    TextColor(palette::GAS_BADGE_TEXT),
+                    Transform::from_xyz(badge_pos.x, badge_pos.y, Z_HAZARD_OVERLAY + 0.08),
+                    visibility_from_bool(show_gas_hazard),
+                ))
+                .id();
+
+            (
+                Some(shade),
+                Some(badge_bg),
+                Some(badge_border),
+                Some(badge_text),
+            )
+        } else {
+            (None, None, None, None)
+        };
+
     TileVisualSlot {
         center,
         open_parts,
@@ -1587,6 +1814,12 @@ fn spawn_tile_visuals(
         vacuum_badge_parts,
         o2_bar_track,
         o2_bar_fill,
+        gas_hazard_shade,
+        gas_hazard_hatch_parts,
+        gas_hazard_stipple_parts,
+        gas_hazard_badge_bg,
+        gas_hazard_badge_border,
+        gas_hazard_badge_text,
         fire_shade,
         fire_badge,
         fire_core,

@@ -22,18 +22,21 @@ pub use crew_ui::{
     CrewHudHealthBarFill, CrewHudOrderText, CrewHudStatsText, CrewOrderModeButton,
     CrewOrderModeText, CrewOrderPathSegment, CrewOrderTargetGlyph, CrewRenderAssets,
     CrewSelectionRing, CrewStatusHudRoot, CrewVisualRoot, CrewVisualSpec, DepartmentBadgeShape,
-    OrderGlyphKind, OrderVisualSpec, RenderedCrewRegistry, SelectedCrewState, Z_CREW_BADGE,
-    Z_CREW_SELECTION, Z_CREW_TOKEN, Z_ORDER_PATH, Z_ORDER_TARGET, crew_local_position,
-    crew_palette, crew_pointer_picking_system, crew_visual_spec, crew_world_position,
-    department_badge, format_crew_order_label, format_crew_status_summary, order_for_tile,
-    order_visual_spec, pick_crew_at_world_pos, rank_tag, spawn_crew_status_hud_system,
+    OrderGlyphKind, OrderVisualSpec, RenderedCrewRegistry, SelectedCrewState, SpeciesSilhouette,
+    Z_CREW_BADGE, Z_CREW_SELECTION, Z_CREW_TOKEN, Z_ORDER_PATH, Z_ORDER_TARGET,
+    crew_local_position, crew_palette, crew_pointer_picking_system, crew_visual_spec,
+    crew_visual_spec_for_species, crew_world_position, department_badge, format_crew_order_label,
+    format_crew_status_summary, format_crew_status_summary_for_species, order_for_tile,
+    order_visual_spec, pick_crew_at_world_pos, rank_tag, resolve_species_display_name,
+    spawn_crew_status_hud_system, species_badge_tag, species_silhouette_for_id,
     sync_crew_status_hud_system, sync_crew_visuals_system,
 };
 #[cfg(feature = "dev-tools")]
 pub use dev_tools::{
-    DevActionButton, DevActionButtonText, DevHotkeyAction, DevPaletteAction, DevToolsDrawerBody,
+    DevActionButton, DevActionButtonText, DevGasAdjustButton, DevGasAdjustButtonText,
+    DevHotkeyAction, DevPaletteAction, DevToolsDrawerBody, DevToolsGasContainer,
     DevToolsPaletteRoot, DevToolsState, DevToolsTelemetryText, DevToolsToggleButton,
-    DevToolsToggleText, dev_hotkey_command, dev_tools_hotkey_system, format_tile_telemetry,
+    DevToolsToggleText, dev_hotkey_command, dev_tools_hotkey_system,
     spawn_dev_tools_palette_system, sync_dev_tools_palette_system,
 };
 pub use hud::{
@@ -48,21 +51,27 @@ pub use hull_cutaway::{
     sync_hull_cutaway_system,
 };
 pub use overlays::{
-    BREACH_EPICENTER_OFFSET, CRITICAL_O2_THRESHOLD_PCT, DiegeticOverlayState, FIRE_GLYPH_OFFSET,
-    FireIntensityTier, LOW_O2_THRESHOLD_PCT, OxygenVisualTier, PAUSED_VENT_PHASES,
-    TileOverlayVisual, VACUUM_O2_THRESHOLD_PCT, VENT_DIRECTIONS, animate_diegetic_overlays_system,
-    classify_fire_tier, classify_oxygen_tier, fire_glyph_scales, normalized_fire_intensity,
-    normalized_o2_fill, venting_chevron_pose,
+    BREACH_EPICENTER_OFFSET, CRITICAL_O2_THRESHOLD_PCT, DEFAULT_TOXIC_CO2_MAX_SAFE_PCT,
+    DiegeticOverlayState, FIRE_GLYPH_OFFSET, FireIntensityTier, GasHazardTier,
+    LOW_O2_THRESHOLD_PCT, OxygenVisualTier, PAUSED_VENT_PHASES, SIGNIFICANT_NON_BREATHABLE_PCT,
+    TileGasHazardSpec, TileOverlayVisual, VACUUM_O2_THRESHOLD_PCT, VENT_DIRECTIONS,
+    animate_diegetic_overlays_system, classify_fire_tier, classify_gas_hazard,
+    classify_oxygen_tier, fire_glyph_scales, format_tile_gases_breakdown, format_tile_telemetry,
+    format_tile_telemetry_with_context, format_tile_telemetry_with_gases, gas_abbreviation,
+    normalized_fire_intensity, normalized_o2_fill, sorted_nonzero_tile_gases, venting_chevron_pose,
 };
 pub use ship_view::{
     ConduitState, RenderedShipRegistry, ShipRenderAssets, ShipVisualRoot, SubmoduleSilhouette,
     SubmoduleVisualRoot, SubmoduleVisualSpec, TILE_SIZE, TileSilhouette, TileVisualSlot,
     TileVisualSpec, grid_to_local_center, submodule_to_local_center, submodule_visual_spec,
     sync_ship_visuals_system, sync_submodule_visuals_system, tile_visual_spec,
+    tile_visual_spec_for_context,
 };
 pub use tile_picker::{
-    HudInputBlocker, HudPointerBlockers, SelectedTileState, TileHoverReticle, TileSelectionReticle,
-    TileTarget, logical_cursor_to_world_2d, pick_tile_at_world_pos, sync_tile_reticles_system,
+    HudInputBlocker, HudPointerBlockers, SelectedTileState, TileHoverReticle,
+    TileInspectorHeaderText, TileInspectorHudRoot, TileInspectorTelemetryText,
+    TileSelectionReticle, TileTarget, logical_cursor_to_world_2d, pick_tile_at_world_pos,
+    spawn_tile_inspector_hud_system, sync_tile_inspector_hud_system, sync_tile_reticles_system,
     tile_pointer_picking_system, world_to_ship_grid_pos,
 };
 
@@ -147,6 +156,7 @@ impl Plugin for UiPlugin {
                 spawn_main_camera_system,
                 spawn_sim_clock_hud_system,
                 spawn_crew_status_hud_system,
+                spawn_tile_inspector_hud_system,
             ),
         );
 
@@ -180,6 +190,7 @@ impl Plugin for UiPlugin {
                 sync_tile_reticles_system,
                 sync_sim_clock_hud_system,
                 sync_crew_status_hud_system,
+                sync_tile_inspector_hud_system,
             )
                 .chain()
                 .after(SimCommandSet::Apply),

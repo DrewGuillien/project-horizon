@@ -7,15 +7,17 @@ use project_horizon::components::{
     CrewExertion, CrewLocation, CrewMember, CrewOrder, CrewRank, Department, GridPos, HullClass,
     PersistentId, ShipHull, ShipInteriorGrid, ShipTile, TileKind,
 };
-use project_horizon::resources::SimClock;
+use project_horizon::resources::{DataRegistry, SimClock, SpeciesDef};
 use project_horizon::systems::{AssignCrewOrder, SimPlugin};
 use project_horizon::ui::{
     CREW_PICK_RADIUS, CameraRig, CrewCancelOrderButton, CrewHudHeaderText, CrewHudOrderText,
     CrewHudStatsText, CrewOrderPathSegment, CrewOrderTargetGlyph, CrewSelectionRing,
     CrewStatusHudRoot, DepartmentBadgeShape, HudInputBlocker, MainCamera, OrderGlyphKind,
-    SelectedCrewState, TILE_SIZE, UiPlugin, Z_CREW_BADGE, Z_CREW_SELECTION, Z_CREW_TOKEN,
-    Z_ORDER_PATH, Z_ORDER_TARGET, crew_palette, crew_visual_spec, crew_world_position,
-    format_crew_status_summary, grid_to_local_center, order_for_tile, order_visual_spec,
+    SelectedCrewState, SpeciesSilhouette, TILE_SIZE, UiPlugin, Z_CREW_BADGE, Z_CREW_SELECTION,
+    Z_CREW_TOKEN, Z_ORDER_PATH, Z_ORDER_TARGET, crew_palette, crew_visual_spec,
+    crew_visual_spec_for_species, crew_world_position, format_crew_status_summary,
+    format_crew_status_summary_for_species, grid_to_local_center, order_for_tile,
+    order_visual_spec, species_silhouette_for_id,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -993,4 +995,114 @@ fn crew_health_ui_normalizes_against_non_100_max_health_and_falls_back_safely() 
     assert!(spec_nan_hp.downed);
     assert_eq!(spec_nan_hp.health_color, crew_palette::HEALTH_CRIT);
     assert!(format_crew_status_summary(&member, None).contains("0% [X] DOWN"));
+}
+
+#[test]
+fn three_channel_crew_legibility_and_hud_species_and_health_display() {
+    assert_eq!(
+        species_silhouette_for_id("humanoid_standard"),
+        SpeciesSilhouette::HumanoidStandard
+    );
+    assert_eq!(
+        species_silhouette_for_id("unknown_future_species"),
+        SpeciesSilhouette::HumanoidStandard
+    );
+
+    let registry = DataRegistry::load_default().expect("starter catalog loads");
+    let human_def = registry.species("human").expect("human species in catalog");
+    let mut member = make_crew_member(
+        "Spec. Kira Sato",
+        Department::Gunnery,
+        CrewRank::Specialist,
+        75.0,
+    );
+    member.max_health = 150.0;
+
+    // Three-channel separation across all ranks and departments.
+    let jr = crew_visual_spec_for_species(
+        &make_crew_member("Jr", Department::Helm, CrewRank::Junior, 100.0),
+        Some(human_def),
+    );
+    let sp = crew_visual_spec_for_species(&member, Some(human_def));
+    let sr = crew_visual_spec_for_species(
+        &make_crew_member(
+            "Sr",
+            Department::Engineering,
+            CrewRank::SeniorOfficer,
+            100.0,
+        ),
+        Some(human_def),
+    );
+    assert_eq!(jr.species_silhouette, SpeciesSilhouette::HumanoidStandard);
+    assert_eq!(sp.species_silhouette, SpeciesSilhouette::HumanoidStandard);
+    assert_eq!(sr.species_silhouette, SpeciesSilhouette::HumanoidStandard);
+    assert!(jr.rank_border_weight < sp.rank_border_weight);
+    assert!(sp.rank_border_weight < sr.rank_border_weight);
+    assert_eq!(jr.rank_badge_count, 1);
+    assert_eq!(sp.rank_badge_count, 2);
+    assert_eq!(sr.rank_badge_count, 3);
+    assert_ne!(jr.rank_color, sp.rank_color);
+    assert_ne!(sp.rank_color, sr.rank_color);
+    assert_ne!(jr.department_color, sp.department_color);
+    assert_ne!(sp.department_color, sr.department_color);
+    assert_ne!(jr.badge_shape, sp.badge_shape);
+    assert_ne!(sp.badge_shape, sr.badge_shape);
+
+    // Custom SpeciesDef fallback when silhouette_id is unfamiliar.
+    let custom_species = SpeciesDef {
+        id: "synthetics".to_string(),
+        display_name: "Synthetic Frame".to_string(),
+        silhouette_id: "unregistered_custom".to_string(),
+        breathable_gas: None,
+        toxic_gases: Vec::new(),
+        respiratory_byproduct: None,
+        modifiers: Default::default(),
+        default_traits: Vec::new(),
+    };
+    let custom_spec = crew_visual_spec_for_species(&member, Some(&custom_species));
+    assert_eq!(
+        custom_spec.species_silhouette,
+        SpeciesSilhouette::HumanoidStandard
+    );
+    let custom_summary = format_crew_status_summary_for_species(
+        &member,
+        Some(CrewExertion::Working),
+        Some(&custom_species),
+    );
+    assert!(custom_summary.contains("Synthetic Frame"));
+    assert!(custom_summary.contains("75 / 150"));
+    assert!(custom_summary.contains("50% [!] INJURED"));
+
+    // End-to-end CrewStatusHudRoot displays Species display name and health / max_health.
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
+    app.update();
+
+    let crew_entity = {
+        let mut q = app.world_mut().query::<(Entity, &mut CrewMember)>();
+        let (e, mut cm) = q.iter_mut(app.world_mut()).next().expect("starter crew");
+        cm.max_health = 120.0;
+        cm.health = 90.0;
+        e
+    };
+    app.world_mut().resource_mut::<SelectedCrewState>().selected = Some(crew_entity);
+    app.update();
+
+    let mut hud_q = app
+        .world_mut()
+        .query_filtered::<&Node, With<CrewStatusHudRoot>>();
+    assert_eq!(hud_q.single(app.world()).unwrap().display, Display::Flex);
+
+    let mut stats_q = app
+        .world_mut()
+        .query_filtered::<&Text, With<CrewHudStatsText>>();
+    let stats_txt = &stats_q.single(app.world()).unwrap().0;
+    assert!(
+        stats_txt.contains("Human"),
+        "expected Species display name 'Human' in CrewStatusHudRoot stats, got:\n{stats_txt}"
+    );
+    assert!(
+        stats_txt.contains("90 / 120"),
+        "expected '90 / 120' health/max_health in CrewStatusHudRoot stats, got:\n{stats_txt}"
+    );
 }

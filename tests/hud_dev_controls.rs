@@ -3,21 +3,23 @@ use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::ui_widgets::Activate;
 use project_horizon::components::{GridPos, ShipInteriorGrid, ShipTile, TileKind};
-use project_horizon::resources::SimClock;
+use project_horizon::resources::{DataRegistry, SimClock};
 #[cfg(feature = "dev-tools")]
-use project_horizon::systems::{DevHazardAction, DevHazardCommand};
+use project_horizon::systems::{DevHazardAction, DevHazardCommand, apply_dev_hazard_action};
 use project_horizon::systems::{SetSimClock, SimPlugin, ToggleDoor};
 use project_horizon::ui::{
     ClockButtonKind, CrewStatusHudRoot, HudInputBlocker, MainCamera, SelectedTileState,
     SimClockButton, SimClockElapsedText, SimClockHudRoot, SimClockStatusText, TILE_SIZE,
-    TileSelectionReticle, TileTarget, UiPlugin, format_sim_elapsed, grid_to_local_center,
+    TileInspectorHeaderText, TileInspectorHudRoot, TileInspectorTelemetryText,
+    TileSelectionReticle, TileTarget, UiPlugin, format_sim_elapsed, format_tile_telemetry,
+    format_tile_telemetry_with_gases, gas_abbreviation, grid_to_local_center,
     logical_cursor_to_world_2d, pick_tile_at_world_pos, sim_clock_badge_spec,
     world_to_ship_grid_pos,
 };
 #[cfg(feature = "dev-tools")]
 use project_horizon::ui::{
-    DevActionButton, DevPaletteAction, DevToolsDrawerBody, DevToolsState, DevToolsToggleButton,
-    format_tile_telemetry,
+    DevActionButton, DevGasAdjustButton, DevPaletteAction, DevToolsDrawerBody, DevToolsState,
+    DevToolsToggleButton,
 };
 
 fn read_all_messages<M: Message + Clone>(world: &World) -> Vec<M> {
@@ -633,4 +635,268 @@ fn dev_tools_palette_buttons_and_hotkeys_emit_commands_and_apply_tile_hazards() 
             Display::None
         );
     }
+}
+
+#[test]
+fn tile_inspector_hud_displays_hovered_and_selected_nonzero_gas_breakdown() {
+    let mut tile = make_sample_tile(TileKind::Floor, false);
+    tile.set_gas_pct("oxygen", 62.5);
+    tile.set_gas_pct("nitrogen", 25.0);
+    tile.set_gas_pct("carbon_dioxide", 12.5);
+    tile.gases.insert("argon".to_string(), 0.0);
+    tile.gases.insert("corrupt_nan".to_string(), f32::NAN);
+
+    let registry = DataRegistry::load_default().expect("starter catalog loads");
+    assert_eq!(gas_abbreviation("oxygen", registry.gas("oxygen")), "O2");
+    assert_eq!(gas_abbreviation("nitrogen", registry.gas("nitrogen")), "N2");
+    assert_eq!(
+        gas_abbreviation("carbon_dioxide", registry.gas("carbon_dioxide")),
+        "CO2"
+    );
+
+    let fallback_txt = format_tile_telemetry(GridPos(2, 1), &tile);
+    assert!(fallback_txt.contains("O2 62.5%"));
+    assert!(fallback_txt.contains("N2 25.0%"));
+    assert!(fallback_txt.contains("CO2 12.5%"));
+    assert!(fallback_txt.contains("[!] TOXIC CO2"));
+    assert!(!fallback_txt.contains("ARGON"));
+    assert!(!fallback_txt.contains("CORRUP"));
+
+    let with_defs = format_tile_telemetry_with_gases(GridPos(2, 1), &tile, Some(&registry.gases));
+    assert!(with_defs.contains("O2 62.5%"));
+    assert!(with_defs.contains("N2 25.0%"));
+    assert!(with_defs.contains("CO2 12.5%"));
+
+    // End-to-end non-dev-tools TileInspectorHudRoot reacts to hovered and selected tiles.
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
+    app.update();
+
+    let (ship_entity, floor_pos, grid_w, grid_h) = {
+        let mut q = app.world_mut().query::<(Entity, &ShipInteriorGrid)>();
+        let (e, g) = q.single(app.world()).expect("starter ship");
+        let idx = g
+            .tiles
+            .iter()
+            .position(|t| t.kind == TileKind::Floor)
+            .expect("floor tile");
+        (
+            e,
+            GridPos(
+                (idx % usize::from(g.width)) as u16,
+                (idx / usize::from(g.width)) as u16,
+            ),
+            g.width,
+            g.height,
+        )
+    };
+
+    {
+        let mut grid = app
+            .world_mut()
+            .get_mut::<ShipInteriorGrid>(ship_entity)
+            .unwrap();
+        let t = grid.get_mut(floor_pos.x(), floor_pos.y()).unwrap();
+        t.set_gas_pct("oxygen", 55.0);
+        t.set_gas_pct("nitrogen", 30.0);
+        t.set_gas_pct("carbon_dioxide", 15.0);
+    }
+
+    // Hidden before hover/selection.
+    {
+        let mut root_q = app
+            .world_mut()
+            .query_filtered::<&Node, With<TileInspectorHudRoot>>();
+        assert_eq!(root_q.single(app.world()).unwrap().display, Display::None);
+    }
+
+    // Position camera over `floor_pos` and spawn PrimaryWindow with cursor at center.
+    let floor_world = grid_to_local_center(floor_pos.x(), floor_pos.y(), grid_w, grid_h, TILE_SIZE);
+    {
+        let mut cam_q = app
+            .world_mut()
+            .query_filtered::<&mut Transform, With<MainCamera>>();
+        let mut cam_t = cam_q.single_mut(app.world_mut()).expect("MainCamera");
+        cam_t.translation.x = floor_world.x;
+        cam_t.translation.y = floor_world.y;
+    }
+    let mut window = Window {
+        resolution: (1280, 720).into(),
+        ..default()
+    };
+    window.set_cursor_position(Some(Vec2::new(640.0, 360.0)));
+    let window_entity = app
+        .world_mut()
+        .spawn((window, bevy::window::PrimaryWindow))
+        .id();
+    app.update();
+
+    {
+        let mut root_q = app
+            .world_mut()
+            .query_filtered::<&Node, With<TileInspectorHudRoot>>();
+        assert_eq!(root_q.single(app.world()).unwrap().display, Display::Flex);
+        let mut hdr_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<TileInspectorHeaderText>>();
+        assert!(hdr_q.single(app.world()).unwrap().0.contains("[HOVER]"));
+        let mut tel_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<TileInspectorTelemetryText>>();
+        let txt = &tel_q.single(app.world()).unwrap().0;
+        assert!(txt.contains("O2 55.0%"));
+        assert!(txt.contains("N2 30.0%"));
+        assert!(txt.contains("CO2 15.0%"));
+        assert!(txt.contains("[!] TOXIC CO2"));
+    }
+
+    // Click to select, then move cursor off-ship so inspector falls back to [SELECTED].
+    left_click_frame(&mut app);
+    app.world_mut()
+        .get_mut::<Window>(window_entity)
+        .unwrap()
+        .set_cursor_position(Some(Vec2::new(10.0, 10.0)));
+    app.update();
+    {
+        let mut hdr_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<TileInspectorHeaderText>>();
+        assert!(hdr_q.single(app.world()).unwrap().0.contains("[SELECTED]"));
+    }
+}
+
+#[cfg(feature = "dev-tools")]
+#[test]
+fn dev_tools_multi_gas_controls_inject_and_vent_registered_gases_from_catalog() {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
+    app.update();
+
+    let (ship_entity, floor_pos, wall_pos) = {
+        let mut q = app.world_mut().query::<(Entity, &ShipInteriorGrid)>();
+        let (e, g) = q.single(app.world()).expect("starter ship");
+        let f_idx = g
+            .tiles
+            .iter()
+            .position(|t| t.kind == TileKind::Floor)
+            .expect("floor tile");
+        let w_idx = g
+            .tiles
+            .iter()
+            .position(|t| t.kind == TileKind::HullWall)
+            .expect("wall tile");
+        (
+            e,
+            GridPos(
+                (f_idx % usize::from(g.width)) as u16,
+                (f_idx / usize::from(g.width)) as u16,
+            ),
+            GridPos(
+                (w_idx % usize::from(g.width)) as u16,
+                (w_idx / usize::from(g.width)) as u16,
+            ),
+        )
+    };
+
+    app.world_mut().resource_mut::<SelectedTileState>().selected = Some(TileTarget {
+        ship_entity,
+        pos: floor_pos,
+    });
+    app.update();
+
+    let gas_btns: Vec<(Entity, String, i16)> = {
+        let mut q = app.world_mut().query::<(Entity, &DevGasAdjustButton)>();
+        q.iter(app.world())
+            .map(|(e, b)| (e, b.gas_id.clone(), b.delta_pct))
+            .collect()
+    };
+    let registry = app.world().resource::<DataRegistry>().clone();
+    for gas_id in registry.gases.keys() {
+        assert!(
+            gas_btns.iter().any(|(_, id, d)| id == gas_id && *d > 0),
+            "missing +gas dev button for registered gas `{gas_id}`"
+        );
+        assert!(
+            gas_btns.iter().any(|(_, id, d)| id == gas_id && *d < 0),
+            "missing -gas dev button for registered gas `{gas_id}`"
+        );
+    }
+
+    let find_gas_btn = |gas_id: &str, positive: bool| {
+        gas_btns
+            .iter()
+            .find_map(|(e, id, d)| (id == gas_id && ((*d > 0) == positive)).then_some(*e))
+            .expect("gas adjust button")
+    };
+
+    // Inject +25% carbon_dioxide and +25% nitrogen via dev buttons.
+    app.world_mut().trigger(Activate {
+        entity: find_gas_btn("carbon_dioxide", true),
+    });
+    app.update();
+    app.world_mut().trigger(Activate {
+        entity: find_gas_btn("nitrogen", true),
+    });
+    app.update();
+
+    {
+        let grid = app.world().get::<ShipInteriorGrid>(ship_entity).unwrap();
+        let tile = grid.get(floor_pos.x(), floor_pos.y()).unwrap();
+        assert!((tile.gas_pct("carbon_dioxide") - 25.0).abs() < 1e-4);
+        assert!((tile.gas_pct("nitrogen") - 25.0).abs() < 1e-4);
+    }
+
+    // Vent -25% carbon_dioxide via dev button.
+    app.world_mut().trigger(Activate {
+        entity: find_gas_btn("carbon_dioxide", false),
+    });
+    app.update();
+    assert_eq!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship_entity)
+            .unwrap()
+            .get(floor_pos.x(), floor_pos.y())
+            .unwrap()
+            .gas_pct("carbon_dioxide"),
+        0.0
+    );
+
+    // KeyG injects +25% CO2 and KeyV vents all gases on the tile.
+    tap_key(&mut app, KeyCode::KeyG);
+    assert!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship_entity)
+            .unwrap()
+            .get(floor_pos.x(), floor_pos.y())
+            .unwrap()
+            .gas_pct("carbon_dioxide")
+            > 0.0
+    );
+
+    tap_key(&mut app, KeyCode::KeyV);
+    {
+        let grid = app.world().get::<ShipInteriorGrid>(ship_entity).unwrap();
+        let tile = grid.get(floor_pos.x(), floor_pos.y()).unwrap();
+        assert!(tile.gases.is_empty());
+    }
+
+    // Sealed HullWall refuses gas injection/venting safely.
+    let mut wall_grid = app
+        .world()
+        .get::<ShipInteriorGrid>(ship_entity)
+        .unwrap()
+        .clone();
+    assert!(!apply_dev_hazard_action(
+        &mut wall_grid,
+        wall_pos,
+        &DevHazardAction::AdjustGas {
+            gas_id: "carbon_dioxide".to_string(),
+            delta_pct: 25,
+        },
+    ));
+    assert!(!apply_dev_hazard_action(
+        &mut wall_grid,
+        wall_pos,
+        &DevHazardAction::VentTileGases,
+    ));
 }
