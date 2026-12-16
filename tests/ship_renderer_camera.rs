@@ -2,8 +2,8 @@ use bevy::input::mouse::MouseScrollUnit;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use project_horizon::components::{
-    GridPos, GridSize, HardpointMount, HardpointSlotType, PersistentId, ShipInteriorGrid, ShipTile,
-    Submodule, SubmoduleCategory, TileKind,
+    AllowedMountKind, GridPos, GridSize, HardpointMount, HardpointSlotType, PersistentId,
+    ShipInteriorGrid, ShipTile, Submodule, SubmoduleCategory, TileKind,
 };
 use project_horizon::resources::{SimClock, validate_asset_path};
 use project_horizon::systems::SimPlugin;
@@ -196,11 +196,17 @@ fn all_tile_kinds_door_states_and_submodules_have_distinct_silhouettes() {
         id: "hp_eng".into(),
         slot_type: HardpointSlotType::MainThruster,
         grid_pos: GridPos(0, 2),
+        mount_facing_deg: 180.0,
+        max_swivel_arc_deg: 0.0,
+        allowed_mounts: AllowedMountKind::Fixed,
     };
     let hp_weapon = HardpointMount {
         id: "hp_nose".into(),
         slot_type: HardpointSlotType::SmallWeapon,
         grid_pos: GridPos(9, 2),
+        mount_facing_deg: 0.0,
+        max_swivel_arc_deg: 15.0,
+        allowed_mounts: AllowedMountKind::Fixed,
     };
 
     let specs = [
@@ -251,6 +257,8 @@ fn all_tile_kinds_door_states_and_submodules_have_distinct_silhouettes() {
         SubmoduleCategory::Reactor,
         SubmoduleCategory::LifeSupport,
         SubmoduleCategory::Medbay,
+        SubmoduleCategory::Helm,
+        SubmoduleCategory::FireControl,
         SubmoduleCategory::Thruster,
         SubmoduleCategory::Shield,
         SubmoduleCategory::Weapon,
@@ -275,6 +283,8 @@ fn all_tile_kinds_door_states_and_submodules_have_distinct_silhouettes() {
             power_draw_mw: 1.0,
             gas_generation: std::collections::HashMap::new(),
             gas_scrubbing: std::collections::HashMap::new(),
+            supports_automation: false,
+            hardpoint_id: None,
             active: true,
             health: 100.0,
         };
@@ -313,17 +323,17 @@ fn ui_plugin_renders_ship_reacts_to_zoom_and_doors_without_mutating_sim_grid() {
     assert_eq!(cameras.len(), 1);
     assert!(matches!(cameras[0].1, Projection::Orthographic(_)));
 
-    // Verify ship visual hierarchy, roof layer, 60 tile slots, and 4 submodules spawned.
+    // Verify ship visual hierarchy, roof layer, 60 tile slots, and 11 submodules spawned.
     let registry = app.world().resource::<RenderedShipRegistry>();
     assert_eq!(registry.ships.len(), 1);
-    assert_eq!(registry.submodules.len(), 4);
+    assert_eq!(registry.submodules.len(), 11);
 
     let mut root_query = app.world_mut().query::<&ShipVisualRoot>();
     let root = root_query.single(app.world()).expect("one ShipVisualRoot");
     assert_eq!(root.tile_slots.len(), 60);
 
     let mut sub_vis_query = app.world_mut().query::<&SubmoduleVisualRoot>();
-    assert_eq!(sub_vis_query.iter(app.world()).count(), 4);
+    assert_eq!(sub_vis_query.iter(app.world()).count(), 11);
 
     // Snapshot authoritative ShipInteriorGrid before running multiple UI camera/render frames.
     let (ship_entity, initial_grid) = {

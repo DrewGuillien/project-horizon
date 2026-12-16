@@ -1,8 +1,9 @@
 //! RON catalog definitions, cross-reference validation, and asset path enforcement.
 
 use crate::components::{
-    CrewStatModifiers, GridPos, GridSize, HardpointSlotType, HullClass, MAX_CREW_STAT_MULT,
-    MIN_CREW_NONNEG_MULT, MIN_CREW_POSITIVE_MULT, SubmoduleCategory, TileKind,
+    AllowedMountKind, CrewStatModifiers, DamageProfile, DroneBehavior, GridPos, GridSize,
+    HardpointSlotType, HullClass, MAX_CREW_STAT_MULT, MIN_CREW_NONNEG_MULT, MIN_CREW_POSITIVE_MULT,
+    MountKind, ShieldSpec, SubmoduleCategory, ThrusterSpec, TileKind, WeaponRole, WeaponSpec,
 };
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -56,6 +57,8 @@ pub enum DataLoadError {
     InvalidGasDefinition { gas_id: String, reason: String },
     /// Species definition has an invalid identifier, silhouette, gas threshold, or modifier.
     InvalidSpeciesDefinition { species_id: String, reason: String },
+    /// Drone definition has an invalid identifier, stats, or weapon loadout.
+    InvalidDroneDefinition { drone_id: String, reason: String },
     /// Submodule or other item referenced an unknown gas ID.
     UnknownGas {
         item_kind: &'static str,
@@ -123,6 +126,9 @@ impl fmt::Display for DataLoadError {
             Self::InvalidSpeciesDefinition { species_id, reason } => {
                 write!(f, "invalid species definition `{species_id}`: {reason}")
             }
+            Self::InvalidDroneDefinition { drone_id, reason } => {
+                write!(f, "invalid drone definition `{drone_id}`: {reason}")
+            }
             Self::UnknownGas {
                 item_kind,
                 item_id,
@@ -159,11 +165,17 @@ pub struct CrewRecommendation {
 }
 
 /// Hardpoint mount definition within a hull catalog entry.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct HardpointDef {
     pub id: String,
     pub slot_type: HardpointSlotType,
     pub grid_pos: GridPos,
+    #[serde(default)]
+    pub mount_facing_deg: f32,
+    #[serde(default)]
+    pub max_swivel_arc_deg: f32,
+    #[serde(default)]
+    pub allowed_mounts: AllowedMountKind,
 }
 
 /// Pre-installed factory submodule placement on a turnkey hull.
@@ -171,6 +183,8 @@ pub struct HardpointDef {
 pub struct FactoryLoadoutEntry {
     pub submodule_id: String,
     pub grid_pos: GridPos,
+    #[serde(default)]
+    pub hardpoint_id: Option<String>,
 }
 
 /// Hull frame specification loaded from `hulls.ron`.
@@ -292,10 +306,61 @@ pub struct SubmoduleDef {
     #[serde(default)]
     pub non_matching_penalty: NonMatchingPenalty,
     #[serde(default)]
+    pub supports_automation: bool,
+    #[serde(default)]
+    pub thruster_spec: Option<ThrusterSpec>,
+    #[serde(default)]
+    pub shield_spec: Option<ShieldSpec>,
+    #[serde(default)]
+    pub weapon_spec: Option<WeaponSpec>,
+    #[serde(default)]
     pub sprite_path: Option<String>,
 }
 
-/// Validated in-memory catalog of manufacturers, hulls, submodules, gases, and species.
+/// Simplified weapon mount entry for an NPC/sandbox drone in `drones.ron` (ADR-008).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct DroneWeaponDef {
+    pub id: String,
+    pub mount_kind: MountKind,
+    pub weapon_role: WeaponRole,
+    #[serde(default)]
+    pub mount_facing_deg: f32,
+    pub swivel_arc_deg: f32,
+    pub slew_rate_deg_per_sec: f32,
+    pub alignment_tolerance_deg: f32,
+    pub damage_profile: DamageProfile,
+    pub range: f32,
+    pub projectile_speed: f32,
+    pub cooldown_secs: f32,
+    pub damage: f32,
+    pub armor_penetration: f32,
+    pub scar_impulse: f32,
+    pub shield_penetration_mult: f32,
+    pub shield_drain_mult: f32,
+}
+
+/// Simplified target/combat drone preset loaded from `drones.ron` (ADR-008).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct DroneDef {
+    pub id: String,
+    pub display_name: String,
+    pub behavior: DroneBehavior,
+    pub hull_hp: f32,
+    #[serde(default)]
+    pub shield_arc_capacity: Option<f32>,
+    #[serde(default)]
+    pub shield_recharge_per_sec: f32,
+    pub radius: f32,
+    pub max_speed: f32,
+    #[serde(default)]
+    pub turn_rate_deg_per_sec: f32,
+    #[serde(default)]
+    pub weapons: Vec<DroneWeaponDef>,
+    #[serde(default)]
+    pub sprite_path: Option<String>,
+}
+
+/// Validated in-memory catalog of manufacturers, hulls, submodules, gases, species, and drones.
 #[derive(Resource, Debug, Clone, Default)]
 pub struct DataRegistry {
     pub manufacturers: HashMap<String, ManufacturerDef>,
@@ -303,6 +368,7 @@ pub struct DataRegistry {
     pub submodules: HashMap<String, SubmoduleDef>,
     pub gases: HashMap<String, GasDef>,
     pub species: HashMap<String, SpeciesDef>,
+    pub drones: HashMap<String, DroneDef>,
 }
 
 impl DataRegistry {
@@ -319,29 +385,61 @@ impl DataRegistry {
     pub fn load_from_dir(dir: &str) -> Result<Self, DataLoadError> {
         validate_asset_path(dir)?;
         verify_relative_dir_casing(dir)?;
-        Self::load_from_dir_unvalidated_root(Path::new(dir))
+        let registry = Self::load_from_dir_unvalidated_root(Path::new(dir))?;
+        if dir == Self::DEFAULT_DATA_DIR {
+            verify_registry_sprite_paths(&registry)?;
+        }
+        Ok(registry)
     }
 
     /// Loads and validates `manufacturers.ron`, `hulls.ron`, `submodules.ron`, `gases.ron`,
-    /// and `species.ron` from `dir`, verifying exact on-disk filename casing for each catalog file.
+    /// `species.ron`, and `drones.ron` from `dir`, verifying exact on-disk filename casing.
     pub fn load_from_dir_unvalidated_root(dir: &Path) -> Result<Self, DataLoadError> {
         let mfg_ron = read_exact_filename(dir, "manufacturers.ron")?;
         let hulls_ron = read_exact_filename(dir, "hulls.ron")?;
         let subs_ron = read_exact_filename(dir, "submodules.ron")?;
         let gases_ron = read_exact_filename(dir, "gases.ron")?;
         let species_ron = read_exact_filename(dir, "species.ron")?;
-        Self::from_ron_strs(&mfg_ron, &hulls_ron, &subs_ron, &gases_ron, &species_ron)
+        let drones_ron = read_exact_filename(dir, "drones.ron")?;
+        Self::from_ron_strs_with_drones(
+            &mfg_ron,
+            &hulls_ron,
+            &subs_ron,
+            &gases_ron,
+            &species_ron,
+            &drones_ron,
+        )
     }
 
-    /// Parses and validates all catalog tables from RON strings, enforcing ADR-003
-    /// manufacturer specialization, ADR-004 gas references, ADR-005 species definitions,
-    /// and Cross-Platform Invariant 1 asset paths.
+    /// Parses and validates core catalog tables from RON strings (with an empty drones catalog).
     pub fn from_ron_strs(
         manufacturers_ron: &str,
         hulls_ron: &str,
         submodules_ron: &str,
         gases_ron: &str,
         species_ron: &str,
+    ) -> Result<Self, DataLoadError> {
+        Self::from_ron_strs_with_drones(
+            manufacturers_ron,
+            hulls_ron,
+            submodules_ron,
+            gases_ron,
+            species_ron,
+            "[]",
+        )
+    }
+
+    /// Parses and validates all catalog tables including `drones.ron` from RON strings,
+    /// enforcing ADR-003 manufacturer specialization, ADR-004 gas references, ADR-005 species
+    /// definitions, ADR-007/ADR-008 hardpoint & Phase 2 catalog rules, and Cross-Platform
+    /// Invariant 1 asset paths.
+    pub fn from_ron_strs_with_drones(
+        manufacturers_ron: &str,
+        hulls_ron: &str,
+        submodules_ron: &str,
+        gases_ron: &str,
+        species_ron: &str,
+        drones_ron: &str,
     ) -> Result<Self, DataLoadError> {
         let mfg_list: Vec<ManufacturerDef> =
             ron::from_str(manufacturers_ron).map_err(|err| DataLoadError::ParseError {
@@ -368,12 +466,18 @@ impl DataRegistry {
                 file: "species.ron".to_string(),
                 message: err.to_string(),
             })?;
+        let drone_list: Vec<DroneDef> =
+            ron::from_str(drones_ron).map_err(|err| DataLoadError::ParseError {
+                file: "drones.ron".to_string(),
+                message: err.to_string(),
+            })?;
 
         let manufacturers = build_manufacturer_map(mfg_list)?;
         let gases = build_gas_map(gas_list)?;
         let submodules = build_and_validate_submodules(submodule_list, &manufacturers, &gases)?;
         let hulls = build_and_validate_hulls(hull_list, &manufacturers, &submodules)?;
         let species = build_and_validate_species(species_list, &gases)?;
+        let drones = build_and_validate_drones(drone_list)?;
 
         Ok(Self {
             manufacturers,
@@ -381,6 +485,7 @@ impl DataRegistry {
             submodules,
             gases,
             species,
+            drones,
         })
     }
 
@@ -407,6 +512,11 @@ impl DataRegistry {
     /// Looks up a species definition by ID.
     pub fn species(&self, id: &str) -> Option<&SpeciesDef> {
         self.species.get(id)
+    }
+
+    /// Looks up a drone definition by ID.
+    pub fn drone(&self, id: &str) -> Option<&DroneDef> {
+        self.drones.get(id)
     }
 }
 
@@ -633,6 +743,201 @@ fn validate_gas_rate_map(
     Ok(())
 }
 
+fn validate_sprite_path(path: &str) -> Result<(), DataLoadError> {
+    validate_asset_path(path)?;
+    if !path.starts_with("assets/sprites/") {
+        return Err(DataLoadError::InvalidAssetPath {
+            path: path.to_string(),
+            reason: "sprite_path must reside under `assets/sprites/`".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_non_negative_finite(value: f32) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
+fn validate_positive_finite(value: f32) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+struct WeaponBoundsView {
+    swivel_arc_deg: f32,
+    slew_rate_deg_per_sec: f32,
+    alignment_tolerance_deg: f32,
+    range: f32,
+    projectile_speed: f32,
+    cooldown_secs: f32,
+    damage: f32,
+    armor_penetration: f32,
+    scar_impulse: f32,
+    shield_penetration_mult: f32,
+    shield_drain_mult: f32,
+}
+
+fn validate_weapon_bounds(
+    item_kind: &'static str,
+    item_id: &str,
+    bounds: WeaponBoundsView,
+) -> Result<(), String> {
+    if !bounds.swivel_arc_deg.is_finite() || !(0.0..=360.0).contains(&bounds.swivel_arc_deg) {
+        return Err(format!(
+            "{item_kind} `{item_id}` swivel_arc_deg must be finite and in [0.0, 360.0]"
+        ));
+    }
+    if !validate_non_negative_finite(bounds.slew_rate_deg_per_sec) {
+        return Err(format!(
+            "{item_kind} `{item_id}` slew_rate_deg_per_sec must be finite and >= 0.0"
+        ));
+    }
+    if !bounds.alignment_tolerance_deg.is_finite()
+        || !(0.0..=180.0).contains(&bounds.alignment_tolerance_deg)
+        || bounds.alignment_tolerance_deg <= 0.0
+    {
+        return Err(format!(
+            "{item_kind} `{item_id}` alignment_tolerance_deg must be finite and in (0.0, 180.0]"
+        ));
+    }
+    for (name, val) in [
+        ("range", bounds.range),
+        ("projectile_speed", bounds.projectile_speed),
+        ("cooldown_secs", bounds.cooldown_secs),
+        ("damage", bounds.damage),
+    ] {
+        if !validate_positive_finite(val) {
+            return Err(format!(
+                "{item_kind} `{item_id}` {name} must be finite and > 0.0"
+            ));
+        }
+    }
+    for (name, val) in [
+        ("armor_penetration", bounds.armor_penetration),
+        ("scar_impulse", bounds.scar_impulse),
+        ("shield_penetration_mult", bounds.shield_penetration_mult),
+        ("shield_drain_mult", bounds.shield_drain_mult),
+    ] {
+        if !validate_non_negative_finite(val) {
+            return Err(format!(
+                "{item_kind} `{item_id}` {name} must be finite and >= 0.0"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_submodule_specs(sub: &SubmoduleDef) -> Result<(), DataLoadError> {
+    let err = |reason: String| DataLoadError::InvalidSubmoduleDefinition {
+        submodule_id: sub.id.clone(),
+        reason,
+    };
+
+    if sub.supports_automation {
+        return Err(err(
+            "supports_automation must be false in Phase 2 (no-automation guard)".to_string(),
+        ));
+    }
+
+    for (name, val) in [
+        ("power_output_mw", sub.power_output_mw),
+        ("power_draw_mw", sub.power_draw_mw),
+        ("heat_generation", sub.heat_generation),
+    ] {
+        if !validate_non_negative_finite(val) {
+            return Err(err(format!("{name} must be finite and >= 0.0")));
+        }
+    }
+
+    if sub.category == SubmoduleCategory::Thruster {
+        let spec = sub
+            .thruster_spec
+            .as_ref()
+            .ok_or_else(|| err("Thruster submodule must define thruster_spec".to_string()))?;
+        if !validate_positive_finite(spec.thrust_kn) {
+            return Err(err(
+                "thruster_spec.thrust_kn must be finite and > 0.0".to_string()
+            ));
+        }
+        if !validate_non_negative_finite(spec.angular_torque_knm) {
+            return Err(err(
+                "thruster_spec.angular_torque_knm must be finite and >= 0.0".to_string(),
+            ));
+        }
+    } else if sub.thruster_spec.is_some() {
+        return Err(err(
+            "only Thruster submodules may define thruster_spec".to_string()
+        ));
+    }
+
+    if sub.category == SubmoduleCategory::Shield {
+        let spec = sub
+            .shield_spec
+            .as_ref()
+            .ok_or_else(|| err("Shield submodule must define shield_spec".to_string()))?;
+        if !validate_positive_finite(spec.max_arc_capacity) {
+            return Err(err(
+                "shield_spec.max_arc_capacity must be finite and > 0.0".to_string()
+            ));
+        }
+        if !validate_non_negative_finite(spec.recharge_per_sec) {
+            return Err(err(
+                "shield_spec.recharge_per_sec must be finite and >= 0.0".to_string(),
+            ));
+        }
+        if !validate_non_negative_finite(spec.recharge_delay_secs) {
+            return Err(err(
+                "shield_spec.recharge_delay_secs must be finite and >= 0.0".to_string(),
+            ));
+        }
+    } else if sub.shield_spec.is_some() {
+        return Err(err(
+            "only Shield submodules may define shield_spec".to_string()
+        ));
+    }
+
+    if sub.category == SubmoduleCategory::Weapon {
+        let spec = sub
+            .weapon_spec
+            .as_ref()
+            .ok_or_else(|| err("Weapon submodule must define weapon_spec".to_string()))?;
+        if !spec.slot_type.is_weapon_slot() {
+            return Err(err(format!(
+                "weapon_spec.slot_type `{:?}` must be a weapon hardpoint slot",
+                spec.slot_type
+            )));
+        }
+        validate_weapon_bounds(
+            "submodule",
+            &sub.id,
+            WeaponBoundsView {
+                swivel_arc_deg: spec.swivel_arc_deg,
+                slew_rate_deg_per_sec: spec.slew_rate_deg_per_sec,
+                alignment_tolerance_deg: spec.alignment_tolerance_deg,
+                range: spec.range,
+                projectile_speed: spec.projectile_speed,
+                cooldown_secs: spec.cooldown_secs,
+                damage: spec.damage,
+                armor_penetration: spec.armor_penetration,
+                scar_impulse: spec.scar_impulse,
+                shield_penetration_mult: spec.shield_penetration_mult,
+                shield_drain_mult: spec.shield_drain_mult,
+            },
+        )
+        .map_err(err)?;
+        if !validate_non_negative_finite(spec.heat_per_shot) {
+            return Err(err(
+                "weapon_spec.heat_per_shot must be finite and >= 0.0".to_string()
+            ));
+        }
+    } else if sub.weapon_spec.is_some() {
+        return Err(err(
+            "only Weapon submodules may define weapon_spec".to_string()
+        ));
+    }
+
+    Ok(())
+}
+
 fn build_and_validate_submodules(
     list: Vec<SubmoduleDef>,
     manufacturers: &HashMap<String, ManufacturerDef>,
@@ -640,6 +945,12 @@ fn build_and_validate_submodules(
 ) -> Result<HashMap<String, SubmoduleDef>, DataLoadError> {
     let mut map = HashMap::with_capacity(list.len());
     for sub in list {
+        if sub.id.is_empty() {
+            return Err(DataLoadError::InvalidSubmoduleDefinition {
+                submodule_id: String::new(),
+                reason: "submodule id must not be empty".to_string(),
+            });
+        }
         if map.contains_key(&sub.id) {
             return Err(DataLoadError::DuplicateId {
                 kind: "submodule",
@@ -666,10 +977,11 @@ fn build_and_validate_submodules(
                 reason: "footprint dimensions must be >= 1".to_string(),
             });
         }
+        validate_submodule_specs(&sub)?;
         validate_gas_rate_map(&sub.id, "gas_generation", &sub.gas_generation, gases)?;
         validate_gas_rate_map(&sub.id, "gas_scrubbing", &sub.gas_scrubbing, gases)?;
         if let Some(path) = &sub.sprite_path {
-            validate_asset_path(path)?;
+            validate_sprite_path(path)?;
         }
         map.insert(sub.id.clone(), sub);
     }
@@ -683,6 +995,12 @@ fn build_and_validate_hulls(
 ) -> Result<HashMap<String, HullDef>, DataLoadError> {
     let mut map = HashMap::with_capacity(list.len());
     for hull in list {
+        if hull.id.is_empty() {
+            return Err(DataLoadError::InvalidHullDefinition {
+                hull_id: String::new(),
+                reason: "hull id must not be empty".to_string(),
+            });
+        }
         if map.contains_key(&hull.id) {
             return Err(DataLoadError::DuplicateId {
                 kind: "hull",
@@ -703,8 +1021,20 @@ fn build_and_validate_hulls(
                 hull_class: format!("{:?}", hull.hull_class),
             });
         }
+        if !validate_positive_finite(hull.base_hull_hp) {
+            return Err(DataLoadError::InvalidHullDefinition {
+                hull_id: hull.id.clone(),
+                reason: "base_hull_hp must be finite and > 0.0".to_string(),
+            });
+        }
+        if !validate_positive_finite(hull.mass_tons) {
+            return Err(DataLoadError::InvalidHullDefinition {
+                hull_id: hull.id.clone(),
+                reason: "mass_tons must be finite and > 0.0".to_string(),
+            });
+        }
         if let Some(path) = &hull.sprite_path {
-            validate_asset_path(path)?;
+            validate_sprite_path(path)?;
         }
         validate_hull_grid(&hull, submodules)?;
         map.insert(hull.id.clone(), hull);
@@ -751,10 +1081,17 @@ fn validate_hull_grid(
         }
     }
 
-    let mut seen_hp_ids = HashSet::new();
+    let mut hardpoints_by_id: HashMap<&str, &HardpointDef> =
+        HashMap::with_capacity(hull.hardpoints.len());
     let mut seen_hp_pos = HashSet::new();
     for hp in &hull.hardpoints {
-        if !seen_hp_ids.insert(hp.id.as_str()) {
+        if hp.id.is_empty() {
+            return Err(DataLoadError::InvalidHullDefinition {
+                hull_id: hull.id.clone(),
+                reason: "hardpoint id must not be empty".to_string(),
+            });
+        }
+        if hardpoints_by_id.insert(hp.id.as_str(), hp).is_some() {
             return Err(DataLoadError::InvalidHullDefinition {
                 hull_id: hull.id.clone(),
                 reason: format!("duplicate hardpoint id `{}`", hp.id),
@@ -767,6 +1104,21 @@ fn validate_hull_grid(
                     "duplicate hardpoint position ({}, {})",
                     hp.grid_pos.x(),
                     hp.grid_pos.y()
+                ),
+            });
+        }
+        if !hp.mount_facing_deg.is_finite() {
+            return Err(DataLoadError::InvalidHullDefinition {
+                hull_id: hull.id.clone(),
+                reason: format!("hardpoint `{}` mount_facing_deg must be finite", hp.id),
+            });
+        }
+        if !hp.max_swivel_arc_deg.is_finite() || !(0.0..=360.0).contains(&hp.max_swivel_arc_deg) {
+            return Err(DataLoadError::InvalidHullDefinition {
+                hull_id: hull.id.clone(),
+                reason: format!(
+                    "hardpoint `{}` max_swivel_arc_deg must be finite and in [0.0, 360.0]",
+                    hp.id
                 ),
             });
         }
@@ -790,6 +1142,7 @@ fn validate_hull_grid(
     }
 
     let mut occupied = vec![false; width * height];
+    let mut bound_hardpoints: HashSet<&str> = HashSet::new();
     for entry in &hull.factory_loadout {
         let sub = submodules.get(&entry.submodule_id).ok_or_else(|| {
             DataLoadError::InvalidHullDefinition {
@@ -837,9 +1190,212 @@ fn validate_hull_grid(
                 occupied[idx] = true;
             }
         }
+
+        if sub.category == SubmoduleCategory::Weapon {
+            let hp_id = entry.hardpoint_id.as_deref().ok_or_else(|| {
+                DataLoadError::InvalidHullDefinition {
+                    hull_id: hull.id.clone(),
+                    reason: format!(
+                        "Weapon factory_loadout `{}` must specify hardpoint_id",
+                        entry.submodule_id
+                    ),
+                }
+            })?;
+            let hp = hardpoints_by_id.get(hp_id).copied().ok_or_else(|| {
+                DataLoadError::InvalidHullDefinition {
+                    hull_id: hull.id.clone(),
+                    reason: format!(
+                        "factory_loadout `{}` references unknown hardpoint `{hp_id}`",
+                        entry.submodule_id
+                    ),
+                }
+            })?;
+            if !bound_hardpoints.insert(hp_id) {
+                return Err(DataLoadError::InvalidHullDefinition {
+                    hull_id: hull.id.clone(),
+                    reason: format!("hardpoint `{hp_id}` is linked by multiple submodules"),
+                });
+            }
+            if !hp.slot_type.is_weapon_slot() {
+                return Err(DataLoadError::InvalidHullDefinition {
+                    hull_id: hull.id.clone(),
+                    reason: format!(
+                        "Weapon `{}` cannot link to non-weapon hardpoint `{hp_id}` ({:?})",
+                        entry.submodule_id, hp.slot_type
+                    ),
+                });
+            }
+            let weapon_spec =
+                sub.weapon_spec
+                    .as_ref()
+                    .ok_or_else(|| DataLoadError::InvalidHullDefinition {
+                        hull_id: hull.id.clone(),
+                        reason: format!("Weapon `{}` missing weapon_spec", entry.submodule_id),
+                    })?;
+            if !hp.allowed_mounts.allows(weapon_spec.mount_kind) {
+                return Err(DataLoadError::InvalidHullDefinition {
+                    hull_id: hull.id.clone(),
+                    reason: format!(
+                        "Weapon `{}` ({:?}) violates hardpoint `{hp_id}` allowed_mounts ({:?})",
+                        entry.submodule_id, weapon_spec.mount_kind, hp.allowed_mounts
+                    ),
+                });
+            }
+            if !hp.slot_type.accepts_weapon_slot(weapon_spec.slot_type) {
+                return Err(DataLoadError::InvalidHullDefinition {
+                    hull_id: hull.id.clone(),
+                    reason: format!(
+                        "Weapon `{}` slot {:?} does not fit hardpoint `{hp_id}` slot {:?}",
+                        entry.submodule_id, weapon_spec.slot_type, hp.slot_type
+                    ),
+                });
+            }
+            let effective_arc = hp.max_swivel_arc_deg.min(weapon_spec.swivel_arc_deg);
+            if !effective_arc.is_finite() || !(0.0..=360.0).contains(&effective_arc) {
+                return Err(DataLoadError::InvalidHullDefinition {
+                    hull_id: hull.id.clone(),
+                    reason: format!(
+                        "Weapon `{}` on `{hp_id}` has invalid effective swivel arc {effective_arc}",
+                        entry.submodule_id
+                    ),
+                });
+            }
+        } else if entry.hardpoint_id.is_some() {
+            return Err(DataLoadError::InvalidHullDefinition {
+                hull_id: hull.id.clone(),
+                reason: format!(
+                    "non-Weapon factory_loadout `{}` cannot specify hardpoint_id",
+                    entry.submodule_id
+                ),
+            });
+        }
     }
 
     Ok(())
+}
+
+fn build_and_validate_drones(
+    list: Vec<DroneDef>,
+) -> Result<HashMap<String, DroneDef>, DataLoadError> {
+    let mut map = HashMap::with_capacity(list.len());
+    for drone in list {
+        if drone.id.is_empty() {
+            return Err(DataLoadError::InvalidDroneDefinition {
+                drone_id: String::new(),
+                reason: "drone id must not be empty".to_string(),
+            });
+        }
+        if map.contains_key(&drone.id) {
+            return Err(DataLoadError::DuplicateId {
+                kind: "drone",
+                id: drone.id,
+            });
+        }
+        if drone.display_name.trim().is_empty() {
+            return Err(DataLoadError::InvalidDroneDefinition {
+                drone_id: drone.id.clone(),
+                reason: "display_name must not be empty".to_string(),
+            });
+        }
+        if !validate_positive_finite(drone.hull_hp) {
+            return Err(DataLoadError::InvalidDroneDefinition {
+                drone_id: drone.id.clone(),
+                reason: "hull_hp must be finite and > 0.0".to_string(),
+            });
+        }
+        if !validate_positive_finite(drone.radius) {
+            return Err(DataLoadError::InvalidDroneDefinition {
+                drone_id: drone.id.clone(),
+                reason: "radius must be finite and > 0.0".to_string(),
+            });
+        }
+        if !validate_non_negative_finite(drone.max_speed) {
+            return Err(DataLoadError::InvalidDroneDefinition {
+                drone_id: drone.id.clone(),
+                reason: "max_speed must be finite and >= 0.0".to_string(),
+            });
+        }
+        if matches!(
+            drone.behavior,
+            DroneBehavior::PatrolTurret | DroneBehavior::HostileGunship
+        ) && drone.max_speed <= 0.0
+        {
+            return Err(DataLoadError::InvalidDroneDefinition {
+                drone_id: drone.id.clone(),
+                reason: "mobile drone behaviors must have max_speed > 0.0".to_string(),
+            });
+        }
+        if !validate_non_negative_finite(drone.turn_rate_deg_per_sec) {
+            return Err(DataLoadError::InvalidDroneDefinition {
+                drone_id: drone.id.clone(),
+                reason: "turn_rate_deg_per_sec must be finite and >= 0.0".to_string(),
+            });
+        }
+        if let Some(cap) = drone.shield_arc_capacity
+            && !validate_positive_finite(cap)
+        {
+            return Err(DataLoadError::InvalidDroneDefinition {
+                drone_id: drone.id.clone(),
+                reason: "shield_arc_capacity must be finite and > 0.0 when Some".to_string(),
+            });
+        }
+        if !validate_non_negative_finite(drone.shield_recharge_per_sec) {
+            return Err(DataLoadError::InvalidDroneDefinition {
+                drone_id: drone.id.clone(),
+                reason: "shield_recharge_per_sec must be finite and >= 0.0".to_string(),
+            });
+        }
+
+        let mut seen_weapon_ids = HashSet::new();
+        for weapon in &drone.weapons {
+            if weapon.id.is_empty() {
+                return Err(DataLoadError::InvalidDroneDefinition {
+                    drone_id: drone.id.clone(),
+                    reason: "drone weapon id must not be empty".to_string(),
+                });
+            }
+            if !seen_weapon_ids.insert(weapon.id.as_str()) {
+                return Err(DataLoadError::InvalidDroneDefinition {
+                    drone_id: drone.id.clone(),
+                    reason: format!("duplicate drone weapon id `{}`", weapon.id),
+                });
+            }
+            if !weapon.mount_facing_deg.is_finite() {
+                return Err(DataLoadError::InvalidDroneDefinition {
+                    drone_id: drone.id.clone(),
+                    reason: format!("weapon `{}` mount_facing_deg must be finite", weapon.id),
+                });
+            }
+            validate_weapon_bounds(
+                "drone weapon",
+                &format!("{}:{}", drone.id, weapon.id),
+                WeaponBoundsView {
+                    swivel_arc_deg: weapon.swivel_arc_deg,
+                    slew_rate_deg_per_sec: weapon.slew_rate_deg_per_sec,
+                    alignment_tolerance_deg: weapon.alignment_tolerance_deg,
+                    range: weapon.range,
+                    projectile_speed: weapon.projectile_speed,
+                    cooldown_secs: weapon.cooldown_secs,
+                    damage: weapon.damage,
+                    armor_penetration: weapon.armor_penetration,
+                    scar_impulse: weapon.scar_impulse,
+                    shield_penetration_mult: weapon.shield_penetration_mult,
+                    shield_drain_mult: weapon.shield_drain_mult,
+                },
+            )
+            .map_err(|reason| DataLoadError::InvalidDroneDefinition {
+                drone_id: drone.id.clone(),
+                reason,
+            })?;
+        }
+
+        if let Some(path) = &drone.sprite_path {
+            validate_sprite_path(path)?;
+        }
+
+        map.insert(drone.id.clone(), drone);
+    }
+    Ok(map)
 }
 
 /// Validates that an asset path uses forward slashes and lowercase `snake_case` segments
@@ -900,24 +1456,55 @@ pub fn validate_asset_path(path: &str) -> Result<(), DataLoadError> {
 }
 
 fn verify_relative_dir_casing(dir: &str) -> Result<(), DataLoadError> {
+    verify_relative_path_casing(dir, false)
+}
+
+fn verify_relative_path_casing(path: &str, expect_file: bool) -> Result<(), DataLoadError> {
     let mut current = std::path::PathBuf::from(".");
-    for segment in dir.split('/') {
+    let segments: Vec<&str> = path.split('/').collect();
+    for (idx, segment) in segments.iter().enumerate() {
+        let is_last = idx + 1 == segments.len();
         let entries = fs::read_dir(&current).map_err(|err| DataLoadError::IoError {
-            path: dir.to_string(),
+            path: path.to_string(),
             message: err.to_string(),
         })?;
-        let found = entries
+        let matched = entries
             .filter_map(Result::ok)
-            .any(|entry| entry.file_name().to_str() == Some(segment));
-        if !found {
+            .find(|entry| entry.file_name().to_str() == Some(*segment));
+        let Some(entry) = matched else {
             return Err(DataLoadError::IoError {
-                path: dir.to_string(),
+                path: path.to_string(),
                 message: format!(
-                    "directory segment `{segment}` missing or has non-exact filename casing"
+                    "path segment `{segment}` missing or has non-exact filename casing"
                 ),
+            });
+        };
+        if is_last && expect_file && !entry.path().is_file() {
+            return Err(DataLoadError::IoError {
+                path: path.to_string(),
+                message: format!("expected sprite file `{path}` on disk"),
             });
         }
         current.push(segment);
+    }
+    Ok(())
+}
+
+fn verify_registry_sprite_paths(registry: &DataRegistry) -> Result<(), DataLoadError> {
+    for hull in registry.hulls.values() {
+        if let Some(path) = &hull.sprite_path {
+            verify_relative_path_casing(path, true)?;
+        }
+    }
+    for sub in registry.submodules.values() {
+        if let Some(path) = &sub.sprite_path {
+            verify_relative_path_casing(path, true)?;
+        }
+    }
+    for drone in registry.drones.values() {
+        if let Some(path) = &drone.sprite_path {
+            verify_relative_path_casing(path, true)?;
+        }
     }
     Ok(())
 }
