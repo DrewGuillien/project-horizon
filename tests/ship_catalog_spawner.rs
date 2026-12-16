@@ -354,6 +354,7 @@ fn hardpoint_mount_and_submodule_ron_and_bincode_round_trip_and_legacy_defaults(
         hardpoint_id: Some("hp_dorsal_turret".to_string()),
         active: true,
         health: 95.0,
+        thermal: Default::default(),
     };
 
     let encoded_sub_ron = ron::to_string(&submodule).expect("serialize Submodule to RON");

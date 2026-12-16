@@ -67,6 +67,7 @@ fn make_reactor(ship_id: PersistentId, x: u16, y: u16, width: u16, height: u16) 
         hardpoint_id: None,
         active: true,
         health: 100.0,
+        thermal: Default::default(),
     }
 }
 
@@ -335,6 +336,7 @@ fn make_life_support(ship_id: PersistentId, x: u16, y: u16, o2_per_sec: f32) -> 
         hardpoint_id: None,
         active: true,
         health: 100.0,
+        thermal: Default::default(),
     }
 }
 

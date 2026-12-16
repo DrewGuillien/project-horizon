@@ -1,19 +1,35 @@
 //! Deterministic `FixedUpdate` Semi-Newtonian 2D flight physics, chained cubic Bezier
-//! autopilot, and mandatory `Helm` / `FireControl` / `Weapon` station manning (`ADR-006`).
+//! autopilot, 4-arc directional shields, hardpoint weapons & slewing, thermal load,
+//! and drone combat AI (`ADR-006`, `ADR-007`, `ADR-008`).
 
 use crate::components::{
-    BezierFlightPlan, BezierSegment, CrewLocation, CrewMember, CrewOrder, FacingMode, GridPos,
-    PersistentId, ShipHull, ShipInteriorGrid, SkillType, SpaceTransform, SpaceVelocity, Submodule,
-    SubmoduleCategory, ThrusterSpec,
+    BezierFlightPlan, BezierSegment, CombatTargetState, CrewLocation, CrewMember, CrewOrder,
+    DamageProfile, DroneBehavior, FacingMode, GridPos, HardpointMount, HullClass, MountKind,
+    PersistentId, Projectile, ShieldArcKind, ShieldArcs, ShipHull, ShipInteriorGrid, SkillType,
+    SpaceTransform, SpaceVelocity, Submodule, SubmoduleCategory, TargetDrone, ThrusterSpec,
+    WeaponFiringMode, WeaponHardpointState, WeaponRole, WeaponSpec, WeaponStatusFlags,
 };
-use crate::resources::{DataRegistry, SimClock};
+use crate::resources::{DataRegistry, DroneWeaponDef, PersistentIdGenerator, SimClock};
 use crate::systems::atmosphere::{compute_substeps, sanitize_nonneg, valid_grid_dimensions};
 use crate::systems::commands::BezierWaypoint;
 use crate::systems::crew::is_tile_walkable;
+pub use crate::systems::power::is_submodule_powered_and_intact;
+use crate::systems::power::{
+    OVERHEAT_THROTTLE_MULT, apply_submodule_heat_impulse, step_submodule_thermal,
+    submodule_brand_synergy_multiplier, submodule_thermal_multipliers,
+};
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
+
+/// World-space side length of one `ShipInteriorGrid` tile (matches `ui::ship_view::TILE_SIZE`).
+pub const TILE_WORLD_SIZE: f32 = 48.0;
+
+const PD_ORDNANCE_INTERCEPT_RADIUS: f32 = 18.0;
+const DRONE_PATROL_ORBIT_RADIUS: f32 = 160.0;
+const GUNSHIP_ENGAGE_MIN_DIST: f32 = 340.0;
+const GUNSHIP_ENGAGE_MAX_DIST: f32 = 520.0;
 
 const FALLBACK_THRUSTER_SPEC: ThrusterSpec = ThrusterSpec {
     thrust_kn: 400.0,
@@ -116,34 +132,6 @@ pub fn is_tile_on_submodule(grid: &ShipInteriorGrid, sub: &Submodule, tile: Grid
         && tile.y() >= sub.grid_pos.y()
         && tile.y() < end_y
         && grid.get(tile.x(), tile.y()).is_some_and(is_tile_walkable)
-}
-
-/// Returns `true` if `sub` is active, has positive finite health, and at least one occupied tile is powered.
-pub fn is_submodule_powered_and_intact(grid: &ShipInteriorGrid, sub: &Submodule) -> bool {
-    if !sub.active || !sub.health.is_finite() || sub.health <= 0.0 {
-        return false;
-    }
-    if valid_grid_dimensions(grid).is_none() {
-        return false;
-    }
-    let end_x = sub
-        .grid_pos
-        .x()
-        .saturating_add(sub.footprint.width)
-        .min(grid.width);
-    let end_y = sub
-        .grid_pos
-        .y()
-        .saturating_add(sub.footprint.height)
-        .min(grid.height);
-    for ty in sub.grid_pos.y()..end_y {
-        for tx in sub.grid_pos.x()..end_x {
-            if grid.get(tx, ty).is_some_and(|t| t.power_connected) {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Computes maneuver responsiveness multiplier from `SkillType::Piloting` skill level.
@@ -295,30 +283,20 @@ pub fn compute_ship_thrust_authority(
                 let Some(spec) = def.thruster_spec.clone() else {
                     continue;
                 };
-                let synergy_mult = def
-                    .brand_synergy
-                    .as_ref()
-                    .filter(|syn| {
-                        syn.efficiency_multiplier.is_finite()
-                            && syn.efficiency_multiplier > 0.0
-                            && (hull.manufacturer_id == syn.matching_manufacturer
-                                || submodules.iter().any(|other| {
-                                    other.ship_id == sub.ship_id
-                                        && other.category == SubmoduleCategory::Reactor
-                                        && other.active
-                                        && other.health.is_finite()
-                                        && other.health > 0.0
-                                        && other.manufacturer_id == syn.matching_manufacturer
-                                }))
-                    })
-                    .map_or(1.0, |syn| syn.efficiency_multiplier);
+                let synergy_mult =
+                    submodule_brand_synergy_multiplier(&hull.manufacturer_id, sub, def, submodules);
                 (spec, synergy_mult)
             }
             None => (FALLBACK_THRUSTER_SPEC, 1.0),
         };
 
-        total_thrust_kn += sanitize_nonneg(spec.thrust_kn) * synergy_mult;
-        total_torque_knm += sanitize_nonneg(spec.angular_torque_knm) * synergy_mult;
+        let overheat_mult = if sub.thermal.overheated {
+            OVERHEAT_THROTTLE_MULT
+        } else {
+            1.0
+        };
+        total_thrust_kn += sanitize_nonneg(spec.thrust_kn) * synergy_mult * overheat_mult;
+        total_torque_knm += sanitize_nonneg(spec.angular_torque_knm) * synergy_mult * overheat_mult;
     }
 
     let thrust_scale = sanitize_nonneg(config.thrust_accel_scale);
@@ -839,24 +817,928 @@ pub fn step_ship_space_flight(
     velocity.angular_vel = next_omega;
 }
 
-/// `FixedUpdate` system simulating Semi-Newtonian 2D flight and Bezier autopilot scaled by `SimClock`.
+/// Wraps an angle in degrees into `(-180.0, 180.0]`.
+#[inline]
+pub fn wrap_deg_180(mut deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    while deg > 180.0 {
+        deg -= 360.0;
+    }
+    while deg <= -180.0 {
+        deg += 360.0;
+    }
+    deg
+}
+
+/// Wraps an angle in degrees into `[0.0, 360.0)`.
+#[inline]
+pub fn wrap_deg_360(mut deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    deg = deg.rem_euclid(360.0);
+    if deg >= 360.0 { 0.0 } else { deg }
+}
+
+/// Computes effective swivel arc `min(hardpoint.max_swivel_arc_deg, weapon.swivel_arc_deg)` (`ADR-007`).
+#[inline]
+pub fn effective_weapon_swivel_arc_deg(hp: &HardpointMount, spec: &WeaponSpec) -> f32 {
+    let hp_arc = if hp.max_swivel_arc_deg.is_finite() {
+        hp.max_swivel_arc_deg.clamp(0.0, 360.0)
+    } else {
+        0.0
+    };
+    let w_arc = if spec.swivel_arc_deg.is_finite() {
+        spec.swivel_arc_deg.clamp(0.0, 360.0)
+    } else {
+        0.0
+    };
+    hp_arc.min(w_arc)
+}
+
+/// Computes reload-rate multiplier from `SkillType::Gunnery` skill level (`ADR-006`).
+#[inline]
+pub fn gunnery_reload_multiplier(skill_level: f32) -> f32 {
+    let clamped = if skill_level.is_finite() {
+        skill_level.clamp(0.0, 10.0)
+    } else {
+        0.0
+    };
+    1.0 + 0.08 * clamped
+}
+
+/// Computes turret slew-speed multiplier from `SkillType::Gunnery` skill level (`ADR-006`).
+#[inline]
+pub fn gunnery_slew_multiplier(skill_level: f32) -> f32 {
+    let clamped = if skill_level.is_finite() {
+        skill_level.clamp(0.0, 10.0)
+    } else {
+        0.0
+    };
+    1.0 + 0.10 * clamped
+}
+
+/// Deterministic angular dispersion in radians (smaller for `Fixed` and high `Gunnery`).
+fn deterministic_gunnery_dispersion_rad(
+    weapon_pid: PersistentId,
+    shot_index: u64,
+    skill_level: f32,
+    mount_kind: MountKind,
+) -> f32 {
+    let clamped = if skill_level.is_finite() {
+        skill_level.clamp(0.0, 10.0)
+    } else {
+        0.0
+    };
+    let mount_factor = match mount_kind {
+        MountKind::Fixed => 0.5,
+        MountKind::Turret => 1.0,
+    };
+    let max_spread = (0.024 * mount_factor) / (1.0 + 0.30 * clamped);
+    let mut hash = weapon_pid
+        .0
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(shot_index.wrapping_mul(1442695040888963407));
+    hash ^= hash >> 30;
+    hash = hash.wrapping_mul(0xbf58476d1ce4e5b9);
+    hash ^= hash >> 27;
+    let unit = ((hash & 0xffff) as f32) / 32767.5 - 1.0;
+    unit * max_spread
+}
+
+/// Computes world-space intercept lead angle (radians) for a projectile of speed `proj_speed`.
+pub fn compute_intercept_lead_angle_rad(
+    shooter_pos: [f64; 2],
+    proj_speed: f32,
+    target_pos: [f64; 2],
+    target_vel: [f32; 2],
+) -> f32 {
+    let rx = (target_pos[0] - shooter_pos[0]) as f32;
+    let ry = (target_pos[1] - shooter_pos[1]) as f32;
+    if !rx.is_finite() || !ry.is_finite() {
+        return 0.0;
+    }
+    let dist = (rx * rx + ry * ry).sqrt();
+    if dist < 1e-4 {
+        return 0.0;
+    }
+    let vp = if proj_speed.is_finite() && proj_speed > 1.0 {
+        proj_speed
+    } else {
+        return ry.atan2(rx);
+    };
+    let vx = if target_vel[0].is_finite() {
+        target_vel[0]
+    } else {
+        0.0
+    };
+    let vy = if target_vel[1].is_finite() {
+        target_vel[1]
+    } else {
+        0.0
+    };
+
+    let a = vx * vx + vy * vy - vp * vp;
+    let b = 2.0 * (rx * vx + ry * vy);
+    let c = rx * rx + ry * ry;
+
+    let t = if a.abs() < 1e-3 {
+        if b.abs() > 1e-3 && (-c / b) > 0.0 {
+            -c / b
+        } else {
+            dist / vp
+        }
+    } else {
+        let disc = b * b - 4.0 * a * c;
+        if disc < 0.0 {
+            dist / vp
+        } else {
+            let sqrt_d = disc.sqrt();
+            let t1 = (-b - sqrt_d) / (2.0 * a);
+            let t2 = (-b + sqrt_d) / (2.0 * a);
+            match (t1 > 0.0, t2 > 0.0) {
+                (true, true) => t1.min(t2),
+                (true, false) => t1,
+                (false, true) => t2,
+                (false, false) => dist / vp,
+            }
+        }
+    };
+
+    let t = t.clamp(0.0, 10.0);
+    let aim_x = rx + vx * t;
+    let aim_y = ry + vy * t;
+    if aim_x * aim_x + aim_y * aim_y > 1e-6 {
+        aim_y.atan2(aim_x)
+    } else {
+        ry.atan2(rx)
+    }
+}
+
+/// Slews `current_deg` toward `desired_local_deg` inside `[mount_facing_deg - half_arc, mount_facing_deg + half_arc]`
+/// by at most `max_slew_step_deg`, returning `(next_angle_deg, out_of_arc)`.
+pub fn slew_turret_angle_deg(
+    current_deg: f32,
+    desired_local_deg: f32,
+    mount_facing_deg: f32,
+    effective_arc_deg: f32,
+    max_slew_step_deg: f32,
+) -> (f32, bool) {
+    let clamped_arc = if effective_arc_deg.is_finite() {
+        effective_arc_deg.clamp(0.0, 360.0)
+    } else {
+        0.0
+    };
+    let half_arc = clamped_arc * 0.5;
+    let desired_offset = wrap_deg_180(desired_local_deg - mount_facing_deg);
+    let full_circle = half_arc >= 179.9;
+    let out_of_arc = !full_circle && desired_offset.abs() > half_arc + 1e-3;
+    let step = sanitize_nonneg(max_slew_step_deg);
+
+    if full_circle {
+        let delta = wrap_deg_180(desired_local_deg - current_deg);
+        let moved = if delta.abs() <= step {
+            desired_local_deg
+        } else {
+            current_deg + delta.signum() * step
+        };
+        (wrap_deg_360(moved), false)
+    } else {
+        let cur_offset = wrap_deg_180(current_deg - mount_facing_deg).clamp(-half_arc, half_arc);
+        let target_offset = desired_offset.clamp(-half_arc, half_arc);
+        let diff = target_offset - cur_offset;
+        let next_offset = if diff.abs() <= step {
+            target_offset
+        } else {
+            cur_offset + diff.signum() * step
+        };
+        (wrap_deg_360(mount_facing_deg + next_offset), out_of_arc)
+    }
+}
+
+/// Computes the world-space center of `grid_pos` on a ship at `ship_tf`.
+pub fn hardpoint_world_position(
+    ship_tf: &SpaceTransform,
+    grid: &ShipInteriorGrid,
+    grid_pos: GridPos,
+) -> [f64; 2] {
+    let w = f32::from(grid.width.max(1));
+    let h = f32::from(grid.height.max(1));
+    let lx = (f32::from(grid_pos.x()) - (w - 1.0) * 0.5) * TILE_WORLD_SIZE;
+    let ly = ((h - 1.0) * 0.5 - f32::from(grid_pos.y())) * TILE_WORLD_SIZE;
+    let (sin_r, cos_r) = ship_tf.rotation.sin_cos();
+    [
+        ship_tf.x + f64::from(lx * cos_r - ly * sin_r),
+        ship_tf.y + f64::from(lx * sin_r + ly * cos_r),
+    ]
+}
+
+/// Synchronizes a ship's `ShieldArcs` max capacity and recharge rate from active powered `Shield` submodules (`ADR-007`).
+pub fn sync_ship_shield_arcs(
+    hull: Option<&ShipHull>,
+    grid: &ShipInteriorGrid,
+    shields: &mut ShieldArcs,
+    submodules: &[&Submodule],
+    registry: Option<&DataRegistry>,
+) {
+    if valid_grid_dimensions(grid).is_none() {
+        return;
+    }
+
+    let mut max_cap = 0.0_f32;
+    let mut recharge = 0.0_f32;
+    let mut delay = 0.0_f32;
+    let mut active_count = 0_u32;
+
+    for &sub in submodules {
+        if sub.category != SubmoduleCategory::Shield || !is_submodule_powered_and_intact(grid, sub)
+        {
+            continue;
+        }
+        let Some(reg) = registry else {
+            continue;
+        };
+        let Some(def) = reg.submodule(&sub.def_id) else {
+            continue;
+        };
+        let Some(spec) = &def.shield_spec else {
+            continue;
+        };
+
+        let (_, eff_mult) =
+            submodule_thermal_multipliers(hull, sub, Some(def), grid, submodules, Some(reg));
+        let throttle = if sub.thermal.overheated {
+            OVERHEAT_THROTTLE_MULT
+        } else {
+            1.0
+        };
+
+        max_cap += sanitize_nonneg(spec.max_arc_capacity);
+        recharge += sanitize_nonneg(spec.recharge_per_sec) * eff_mult * throttle;
+        let sub_delay = sanitize_nonneg(spec.recharge_delay_secs);
+        delay = if active_count == 0 {
+            sub_delay
+        } else {
+            delay.min(sub_delay)
+        };
+        active_count += 1;
+    }
+
+    shields.recharge_per_sec = recharge;
+    shields.recharge_delay_secs = delay;
+    for kind in [
+        ShieldArcKind::Fore,
+        ShieldArcKind::Aft,
+        ShieldArcKind::Port,
+        ShieldArcKind::Starboard,
+    ] {
+        let arc = shields.arc_mut(kind);
+        arc.max = max_cap;
+        if !arc.current.is_finite() || arc.current < 0.0 {
+            arc.current = 0.0;
+        } else if arc.current > max_cap {
+            arc.current = max_cap;
+        }
+    }
+}
+
+/// Advances directional shield recharge timers and regenerates depleted arcs (`ADR-007`).
+pub fn step_shield_arcs(shields: &mut ShieldArcs, dt_secs: f32) {
+    if !dt_secs.is_finite() || dt_secs <= 0.0 {
+        return;
+    }
+    let rate = sanitize_nonneg(shields.recharge_per_sec);
+    for kind in [
+        ShieldArcKind::Fore,
+        ShieldArcKind::Aft,
+        ShieldArcKind::Port,
+        ShieldArcKind::Starboard,
+    ] {
+        let arc = shields.arc_mut(kind);
+        if !arc.max.is_finite() || arc.max <= 0.0 {
+            arc.max = 0.0;
+            arc.current = 0.0;
+            arc.recharge_delay_remaining = 0.0;
+            continue;
+        }
+        if !arc.current.is_finite() || arc.current < 0.0 {
+            arc.current = 0.0;
+        }
+        if !arc.recharge_delay_remaining.is_finite() || arc.recharge_delay_remaining < 0.0 {
+            arc.recharge_delay_remaining = 0.0;
+        }
+        if arc.recharge_delay_remaining > 0.0 {
+            if dt_secs <= arc.recharge_delay_remaining {
+                arc.recharge_delay_remaining -= dt_secs;
+            } else {
+                let leftover = dt_secs - arc.recharge_delay_remaining;
+                arc.recharge_delay_remaining = 0.0;
+                if rate > 0.0 && arc.current < arc.max {
+                    arc.current = (arc.current + rate * leftover).min(arc.max);
+                }
+            }
+        } else if rate > 0.0 && arc.current < arc.max {
+            arc.current = (arc.current + rate * dt_secs).min(arc.max);
+        }
+    }
+}
+
+/// Resolves an impact at `local_impact_angle_rad` against `shields`, draining the struck arc
+/// and passing bleed-through + overflow damage to `hull_hp`.
+pub fn apply_shield_and_hull_damage(
+    shields: &mut ShieldArcs,
+    hull_hp: &mut f32,
+    local_impact_angle_rad: f32,
+    raw_damage: f32,
+    shield_penetration_mult: f32,
+    shield_drain_mult: f32,
+) -> (ShieldArcKind, f32) {
+    let arc_kind = ShieldArcs::resolve_impact_arc(local_impact_angle_rad);
+    let dmg = sanitize_nonneg(raw_damage);
+    if dmg <= 0.0 {
+        return (arc_kind, 0.0);
+    }
+
+    let bleed_ratio = if shield_penetration_mult.is_finite() {
+        shield_penetration_mult.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let drain_mult = sanitize_nonneg(shield_drain_mult);
+    let delay = sanitize_nonneg(shields.recharge_delay_secs);
+    let arc = shields.arc_mut(arc_kind);
+
+    let hull_dmg = if arc.current.is_finite() && arc.current > 0.0 {
+        arc.recharge_delay_remaining = delay;
+        let bleed = dmg * bleed_ratio;
+        let absorbed_base = dmg - bleed;
+        let drain_amount = absorbed_base * drain_mult;
+        if drain_amount <= 0.0 {
+            bleed
+        } else if arc.current >= drain_amount {
+            arc.current -= drain_amount;
+            bleed
+        } else {
+            let absorbed_frac = (arc.current / drain_amount).clamp(0.0, 1.0);
+            let overflow = absorbed_base * (1.0 - absorbed_frac);
+            arc.current = 0.0;
+            bleed + overflow
+        }
+    } else {
+        dmg
+    };
+
+    if hull_hp.is_finite() {
+        *hull_hp = (*hull_hp - hull_dmg).max(0.0);
+    }
+    (arc_kind, hull_dmg)
+}
+
+#[derive(Clone, Copy)]
+struct TargetCandidate {
+    pid: PersistentId,
+    x: f64,
+    y: f64,
+    vx: f32,
+    vy: f32,
+    is_guided_ordnance: bool,
+    is_small_craft: bool,
+    max_hull_hp: f32,
+}
+
+#[derive(Clone, Copy)]
+struct WeaponEvalSpec {
+    mount_kind: MountKind,
+    weapon_role: WeaponRole,
+    mount_facing_deg: f32,
+    effective_arc_deg: f32,
+    slew_rate_deg_per_sec: f32,
+    alignment_tolerance_deg: f32,
+    damage_profile: DamageProfile,
+    range: f32,
+    projectile_speed: f32,
+    cooldown_secs: f32,
+    damage: f32,
+    armor_penetration: f32,
+    scar_impulse: f32,
+    shield_penetration_mult: f32,
+    shield_drain_mult: f32,
+    heat_per_shot: f32,
+}
+
+fn candidate_in_arc(
+    shooter_pos: [f64; 2],
+    shooter_rot: f32,
+    w_spec: WeaponEvalSpec,
+    cand: TargetCandidate,
+) -> bool {
+    let half_arc = w_spec.effective_arc_deg * 0.5;
+    if half_arc >= 179.9 {
+        return true;
+    }
+    let lead_rad = compute_intercept_lead_angle_rad(
+        shooter_pos,
+        w_spec.projectile_speed,
+        [cand.x, cand.y],
+        [cand.vx, cand.vy],
+    );
+    let desired_local_deg = wrap_deg_360((lead_rad - shooter_rot).to_degrees());
+    let diff = wrap_deg_180(desired_local_deg - w_spec.mount_facing_deg).abs();
+    diff <= half_arc + 1e-3
+}
+
+fn candidate_dist_sq(shooter_pos: [f64; 2], cand: TargetCandidate) -> f64 {
+    let dx = cand.x - shooter_pos[0];
+    let dy = cand.y - shooter_pos[1];
+    dx * dx + dy * dy
+}
+
+fn select_weapon_target(
+    shooter_pos: [f64; 2],
+    shooter_rot: f32,
+    w_spec: WeaponEvalSpec,
+    firing_mode: WeaponFiringMode,
+    selected_target: Option<PersistentId>,
+    candidates: &[TargetCandidate],
+) -> Option<TargetCandidate> {
+    match firing_mode {
+        WeaponFiringMode::HoldFire => None,
+        WeaponFiringMode::FocusTarget => {
+            let pid = selected_target?;
+            candidates.iter().copied().find(|c| c.pid == pid)
+        }
+        WeaponFiringMode::FireAtWill => {
+            let range_sq = f64::from(w_spec.range) * f64::from(w_spec.range);
+            let in_range: Vec<TargetCandidate> = candidates
+                .iter()
+                .copied()
+                .filter(|c| candidate_dist_sq(shooter_pos, *c) <= range_sq)
+                .collect();
+
+            match w_spec.weapon_role {
+                WeaponRole::PointDefense => {
+                    // 1. Interceptable Guided Ordnance first (preferring in-arc, then closest).
+                    let best_ordnance = in_range
+                        .iter()
+                        .copied()
+                        .filter(|c| c.is_guided_ordnance)
+                        .min_by(|a, b| {
+                            let a_arc = candidate_in_arc(shooter_pos, shooter_rot, w_spec, *a);
+                            let b_arc = candidate_in_arc(shooter_pos, shooter_rot, w_spec, *b);
+                            b_arc.cmp(&a_arc).then_with(|| {
+                                candidate_dist_sq(shooter_pos, *a)
+                                    .total_cmp(&candidate_dist_sq(shooter_pos, *b))
+                            })
+                        });
+                    if best_ordnance.is_some() {
+                        return best_ordnance;
+                    }
+                    // 2. Closest small craft / drone.
+                    let best_small = in_range
+                        .iter()
+                        .copied()
+                        .filter(|c| c.is_small_craft)
+                        .min_by(|a, b| {
+                            let a_arc = candidate_in_arc(shooter_pos, shooter_rot, w_spec, *a);
+                            let b_arc = candidate_in_arc(shooter_pos, shooter_rot, w_spec, *b);
+                            b_arc.cmp(&a_arc).then_with(|| {
+                                candidate_dist_sq(shooter_pos, *a)
+                                    .total_cmp(&candidate_dist_sq(shooter_pos, *b))
+                            })
+                        });
+                    if best_small.is_some() {
+                        return best_small;
+                    }
+                }
+                WeaponRole::AntiSmallCraft => {
+                    let best_small = in_range
+                        .iter()
+                        .copied()
+                        .filter(|c| !c.is_guided_ordnance)
+                        .min_by(|a, b| {
+                            let a_arc = candidate_in_arc(shooter_pos, shooter_rot, w_spec, *a);
+                            let b_arc = candidate_in_arc(shooter_pos, shooter_rot, w_spec, *b);
+                            b_arc
+                                .cmp(&a_arc)
+                                .then_with(|| b.is_small_craft.cmp(&a.is_small_craft))
+                                .then_with(|| {
+                                    candidate_dist_sq(shooter_pos, *a)
+                                        .total_cmp(&candidate_dist_sq(shooter_pos, *b))
+                                })
+                        });
+                    if best_small.is_some() {
+                        return best_small;
+                    }
+                }
+                WeaponRole::AntiLargeCraft => {
+                    let best_large = in_range
+                        .iter()
+                        .copied()
+                        .filter(|c| !c.is_guided_ordnance)
+                        .max_by(|a, b| {
+                            let a_arc = candidate_in_arc(shooter_pos, shooter_rot, w_spec, *a);
+                            let b_arc = candidate_in_arc(shooter_pos, shooter_rot, w_spec, *b);
+                            a_arc
+                                .cmp(&b_arc)
+                                .then_with(|| a.max_hull_hp.total_cmp(&b.max_hull_hp))
+                                .then_with(|| {
+                                    candidate_dist_sq(shooter_pos, *b)
+                                        .total_cmp(&candidate_dist_sq(shooter_pos, *a))
+                                })
+                        });
+                    if best_large.is_some() {
+                        return best_large;
+                    }
+                }
+                WeaponRole::AllPurpose => {
+                    if let Some(sel_pid) = selected_target
+                        && let Some(sel) = in_range
+                            .iter()
+                            .copied()
+                            .find(|c| c.pid == sel_pid && !c.is_guided_ordnance)
+                        && candidate_in_arc(shooter_pos, shooter_rot, w_spec, sel)
+                    {
+                        return Some(sel);
+                    }
+                }
+            }
+
+            // Fallback: closest non-ordnance target in range (preferring in-arc, then global candidates if Focus/selected).
+            in_range
+                .iter()
+                .copied()
+                .filter(|c| !c.is_guided_ordnance)
+                .min_by(|a, b| {
+                    let a_arc = candidate_in_arc(shooter_pos, shooter_rot, w_spec, *a);
+                    let b_arc = candidate_in_arc(shooter_pos, shooter_rot, w_spec, *b);
+                    b_arc.cmp(&a_arc).then_with(|| {
+                        candidate_dist_sq(shooter_pos, *a)
+                            .total_cmp(&candidate_dist_sq(shooter_pos, *b))
+                    })
+                })
+                .or_else(|| {
+                    selected_target
+                        .and_then(|pid| candidates.iter().copied().find(|c| c.pid == pid))
+                })
+        }
+    }
+}
+
+/// Evaluates slewing, alignment, and firing for a single weapon (ship or drone), returning a newly
+/// spawned `Projectile` if the shot fired this substep.
+#[allow(clippy::too_many_arguments)]
+fn step_weapon_mount_and_fire(
+    owner_pid: PersistentId,
+    weapon_pid: PersistentId,
+    muzzle_pos: [f64; 2],
+    owner_rot: f32,
+    w_spec: WeaponEvalSpec,
+    state: &mut WeaponHardpointState,
+    operational: bool,
+    base_flags: WeaponStatusFlags,
+    gunnery_skill: f32,
+    overheated: bool,
+    selected_target: Option<PersistentId>,
+    candidates: &[TargetCandidate],
+    dt_secs: f32,
+) -> Option<Projectile> {
+    state.status_flags = base_flags;
+    if overheated {
+        state.status_flags.insert(WeaponStatusFlags::OVERHEATED);
+    }
+
+    let reload_mult = gunnery_reload_multiplier(gunnery_skill)
+        * if overheated {
+            OVERHEAT_THROTTLE_MULT
+        } else {
+            1.0
+        };
+    if !state.cooldown_remaining.is_finite() || state.cooldown_remaining < 0.0 {
+        state.cooldown_remaining = 0.0;
+    }
+    if state.cooldown_remaining > 0.0 {
+        state.cooldown_remaining = (state.cooldown_remaining - dt_secs * reload_mult).max(0.0);
+    }
+
+    if !operational || state.firing_mode == WeaponFiringMode::HoldFire {
+        return None;
+    }
+
+    let target = select_weapon_target(
+        muzzle_pos,
+        owner_rot,
+        w_spec,
+        state.firing_mode,
+        selected_target,
+        candidates,
+    )?;
+
+    let lead_rad = compute_intercept_lead_angle_rad(
+        muzzle_pos,
+        w_spec.projectile_speed,
+        [target.x, target.y],
+        [target.vx, target.vy],
+    );
+    let desired_local_deg = wrap_deg_360((lead_rad - owner_rot).to_degrees());
+    let half_arc = w_spec.effective_arc_deg * 0.5;
+
+    let fire_local_deg =
+        if w_spec.mount_kind == MountKind::Fixed && w_spec.slew_rate_deg_per_sec <= 0.0 {
+            state.current_turret_angle_deg = wrap_deg_360(w_spec.mount_facing_deg);
+            let diff = wrap_deg_180(desired_local_deg - w_spec.mount_facing_deg).abs();
+            if diff > half_arc + 1e-3 || diff > w_spec.alignment_tolerance_deg + 1e-3 {
+                state.status_flags.insert(WeaponStatusFlags::OUT_OF_ARC);
+                return None;
+            }
+            desired_local_deg
+        } else {
+            let slew_rate = w_spec.slew_rate_deg_per_sec * gunnery_slew_multiplier(gunnery_skill);
+            let (next_deg, out_of_arc) = slew_turret_angle_deg(
+                state.current_turret_angle_deg,
+                desired_local_deg,
+                w_spec.mount_facing_deg,
+                w_spec.effective_arc_deg,
+                slew_rate * dt_secs,
+            );
+            state.current_turret_angle_deg = next_deg;
+            if out_of_arc {
+                state.status_flags.insert(WeaponStatusFlags::OUT_OF_ARC);
+                return None;
+            }
+            let err = wrap_deg_180(desired_local_deg - state.current_turret_angle_deg).abs();
+            if err > w_spec.alignment_tolerance_deg + 1e-3 {
+                state.status_flags.insert(WeaponStatusFlags::SLEWING);
+                return None;
+            }
+            state.current_turret_angle_deg
+        };
+
+    let dist = candidate_dist_sq(muzzle_pos, target).sqrt() as f32;
+    if dist > w_spec.range || state.cooldown_remaining > 0.0 || !state.can_fire_when_ready() {
+        return None;
+    }
+
+    let dispersion = deterministic_gunnery_dispersion_rad(
+        weapon_pid,
+        state.shots_fired,
+        gunnery_skill,
+        w_spec.mount_kind,
+    );
+    let fire_world_rad = owner_rot + fire_local_deg.to_radians() + dispersion;
+    let (sin_f, cos_f) = fire_world_rad.sin_cos();
+
+    state.cooldown_remaining = w_spec.cooldown_secs;
+    state.shots_fired = state.shots_fired.saturating_add(1);
+
+    let heat_impulse = match w_spec.damage_profile {
+        DamageProfile::Thermal => w_spec.damage * 0.45,
+        DamageProfile::Kinetic => 0.0,
+    };
+
+    Some(Projectile {
+        owner_id: owner_pid,
+        source_weapon_id: weapon_pid,
+        target_id: Some(target.pid),
+        damage_profile: w_spec.damage_profile,
+        weapon_role: w_spec.weapon_role,
+        x: muzzle_pos[0],
+        y: muzzle_pos[1],
+        vx: cos_f * w_spec.projectile_speed,
+        vy: sin_f * w_spec.projectile_speed,
+        damage: w_spec.damage,
+        armor_penetration: w_spec.armor_penetration,
+        scar_impulse: w_spec.scar_impulse,
+        shield_penetration_mult: w_spec.shield_penetration_mult,
+        shield_drain_mult: w_spec.shield_drain_mult,
+        heat_impulse,
+        remaining_range: w_spec.range,
+        is_guided_ordnance: false,
+        ordnance_hp: 0.0,
+    })
+}
+
+fn drone_weapon_eval_spec(def: &DroneWeaponDef) -> WeaponEvalSpec {
+    WeaponEvalSpec {
+        mount_kind: def.mount_kind,
+        weapon_role: def.weapon_role,
+        mount_facing_deg: def.mount_facing_deg,
+        effective_arc_deg: def.swivel_arc_deg.clamp(0.0, 360.0),
+        slew_rate_deg_per_sec: def.slew_rate_deg_per_sec,
+        alignment_tolerance_deg: def.alignment_tolerance_deg,
+        damage_profile: def.damage_profile,
+        range: def.range,
+        projectile_speed: def.projectile_speed,
+        cooldown_secs: def.cooldown_secs,
+        damage: def.damage,
+        armor_penetration: def.armor_penetration,
+        scar_impulse: def.scar_impulse,
+        shield_penetration_mult: def.shield_penetration_mult,
+        shield_drain_mult: def.shield_drain_mult,
+        heat_per_shot: 0.0,
+    }
+}
+
+fn step_drone_flight(
+    drone: &mut TargetDrone,
+    tf: &mut SpaceTransform,
+    vel: &mut SpaceVelocity,
+    ship_targets: &[TargetCandidate],
+    dt_secs: f32,
+) {
+    if drone.hull_hp <= 0.0 {
+        vel.vx = 0.0;
+        vel.vy = 0.0;
+        vel.angular_vel = 0.0;
+        return;
+    }
+
+    match drone.behavior {
+        DroneBehavior::StationaryTarget => {
+            vel.vx = 0.0;
+            vel.vy = 0.0;
+            vel.angular_vel = 0.0;
+        }
+        DroneBehavior::PatrolTurret => {
+            let speed = sanitize_nonneg(drone.max_speed);
+            if speed > 0.0 {
+                let omega = speed / DRONE_PATROL_ORBIT_RADIUS;
+                drone.patrol_phase_rad = wrap_angle_pi(drone.patrol_phase_rad + omega * dt_secs);
+                let target_x = drone.patrol_anchor[0]
+                    + f64::from(DRONE_PATROL_ORBIT_RADIUS * drone.patrol_phase_rad.cos());
+                let target_y = drone.patrol_anchor[1]
+                    + f64::from(DRONE_PATROL_ORBIT_RADIUS * drone.patrol_phase_rad.sin());
+                let dx = (target_x - tf.x) as f32;
+                let dy = (target_y - tf.y) as f32;
+                let desired_dir = normalize_or(
+                    [dx, dy],
+                    [-drone.patrol_phase_rad.sin(), drone.patrol_phase_rad.cos()],
+                );
+                vel.vx = desired_dir[0] * speed;
+                vel.vy = desired_dir[1] * speed;
+                tf.x += f64::from(vel.vx) * f64::from(dt_secs);
+                tf.y += f64::from(vel.vy) * f64::from(dt_secs);
+                let desired_rot = desired_dir[1].atan2(desired_dir[0]);
+                let max_turn = sanitize_nonneg(drone.turn_rate_deg_per_sec).to_radians() * dt_secs;
+                let err = wrap_angle_pi(desired_rot - tf.rotation);
+                tf.rotation = wrap_angle_pi(tf.rotation + err.clamp(-max_turn, max_turn));
+            }
+        }
+        DroneBehavior::HostileGunship => {
+            let nearest = ship_targets.iter().copied().min_by(|a, b| {
+                candidate_dist_sq([tf.x, tf.y], *a).total_cmp(&candidate_dist_sq([tf.x, tf.y], *b))
+            });
+            let Some(target) = nearest else {
+                vel.vx = 0.0;
+                vel.vy = 0.0;
+                return;
+            };
+            let dx = (target.x - tf.x) as f32;
+            let dy = (target.y - tf.y) as f32;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let to_target = normalize_or([dx, dy], [1.0, 0.0]);
+            let strafe = [-to_target[1], to_target[0]];
+            let move_dir = if dist > GUNSHIP_ENGAGE_MAX_DIST {
+                normalize_or(
+                    [
+                        to_target[0] + strafe[0] * 0.35,
+                        to_target[1] + strafe[1] * 0.35,
+                    ],
+                    to_target,
+                )
+            } else if dist < GUNSHIP_ENGAGE_MIN_DIST {
+                normalize_or(
+                    [
+                        strafe[0] - to_target[0] * 0.4,
+                        strafe[1] - to_target[1] * 0.4,
+                    ],
+                    strafe,
+                )
+            } else {
+                strafe
+            };
+
+            let speed = sanitize_nonneg(drone.max_speed);
+            vel.vx = move_dir[0] * speed;
+            vel.vy = move_dir[1] * speed;
+            tf.x += f64::from(vel.vx) * f64::from(dt_secs);
+            tf.y += f64::from(vel.vy) * f64::from(dt_secs);
+
+            let desired_rot = dy.atan2(dx);
+            let max_turn = sanitize_nonneg(drone.turn_rate_deg_per_sec).to_radians() * dt_secs;
+            let err = wrap_angle_pi(desired_rot - tf.rotation);
+            tf.rotation = wrap_angle_pi(tf.rotation + err.clamp(-max_turn, max_turn));
+        }
+    }
+}
+
+fn segment_intersects_circle(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    center: [f64; 2],
+    radius: f32,
+) -> Option<[f64; 2]> {
+    let r = f64::from(radius.max(1.0));
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq <= 1e-9 {
+        0.0
+    } else {
+        (((center[0] - p0[0]) * dx + (center[1] - p0[1]) * dy) / len_sq).clamp(0.0, 1.0)
+    };
+    let cx = p0[0] + dx * t;
+    let cy = p0[1] + dy * t;
+    let dist_sq = (cx - center[0]).powi(2) + (cy - center[1]).powi(2);
+    if dist_sq <= r * r {
+        Some([cx, cy])
+    } else {
+        None
+    }
+}
+
+fn point_in_ship_obb(
+    point: [f64; 2],
+    ship_tf: &SpaceTransform,
+    half_w: f32,
+    half_h: f32,
+) -> Option<f32> {
+    let dx = (point[0] - ship_tf.x) as f32;
+    let dy = (point[1] - ship_tf.y) as f32;
+    let (sin_r, cos_r) = ship_tf.rotation.sin_cos();
+    let lx = dx * cos_r + dy * sin_r;
+    let ly = -dx * sin_r + dy * cos_r;
+    if lx.abs() <= half_w && ly.abs() <= half_h {
+        Some(ly.atan2(lx))
+    } else {
+        None
+    }
+}
+
+fn segment_intersects_ship_obb(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    ship_tf: &SpaceTransform,
+    grid: &ShipInteriorGrid,
+) -> Option<f32> {
+    let half_w = (f32::from(grid.width.max(1)) * TILE_WORLD_SIZE * 0.5).max(24.0);
+    let half_h = (f32::from(grid.height.max(1)) * TILE_WORLD_SIZE * 0.5).max(24.0);
+    for frac in [0.0_f64, 0.25, 0.5, 0.75, 1.0] {
+        let pt = [
+            p0[0] + (p1[0] - p0[0]) * frac,
+            p0[1] + (p1[1] - p0[1]) * frac,
+        ];
+        if let Some(angle) = point_in_ship_obb(pt, ship_tf, half_w, half_h) {
+            return Some(angle);
+        }
+    }
+    None
+}
+
+/// `FixedUpdate` system simulating Semi-Newtonian 2D flight, Bezier autopilot, 4-arc shields,
+/// weapon slewing/firing, per-submodule thermal load, projectiles, and drone combat AI
+/// inside a unified lockstep substep loop (`ADR-006`, `ADR-007`, `ADR-008`).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn space_flight_system(
+    mut commands: Commands,
     time: Res<Time<Fixed>>,
     clock: Res<SimClock>,
     config: Res<SpaceFlightConfig>,
     registry: Option<Res<DataRegistry>>,
+    mut id_gen: ResMut<PersistentIdGenerator>,
     mut ships: Query<(
         &PersistentId,
-        &ShipHull,
-        &ShipInteriorGrid,
+        &mut ShipHull,
+        &mut ShipInteriorGrid,
         &mut SpaceTransform,
         &mut SpaceVelocity,
         &mut BezierFlightPlan,
+        Option<&mut ShieldArcs>,
+        Option<&CombatTargetState>,
     )>,
-    targets: Query<(&PersistentId, &SpaceTransform), Without<ShipHull>>,
-    submodules: Query<(&PersistentId, &Submodule)>,
+    mut drones: Query<
+        (
+            Entity,
+            &PersistentId,
+            &mut TargetDrone,
+            &mut SpaceTransform,
+            &mut SpaceVelocity,
+            &mut ShieldArcs,
+        ),
+        Without<ShipHull>,
+    >,
+    other_targets: Query<
+        (&PersistentId, &SpaceTransform),
+        (Without<ShipHull>, Without<TargetDrone>),
+    >,
+    mut submodules: Query<(
+        &PersistentId,
+        &mut Submodule,
+        Option<&mut WeaponHardpointState>,
+    )>,
     crew: Query<(&CrewMember, &CrewLocation)>,
+    mut projectiles: Query<(Entity, &PersistentId, &mut Projectile)>,
 ) {
     let Some((total_steps, step_dt)) =
         compute_substeps(time.delta_secs_f64(), &clock, config.max_substep_secs)
@@ -865,19 +1747,8 @@ pub fn space_flight_system(
     };
 
     let mut target_positions: HashMap<PersistentId, [f64; 2]> = HashMap::new();
-    for (pid, tf) in &targets {
+    for (pid, tf) in &other_targets {
         target_positions.insert(*pid, [tf.x, tf.y]);
-    }
-    for (pid, _, _, tf, _, _) in &ships {
-        target_positions.insert(*pid, [tf.x, tf.y]);
-    }
-
-    let mut subs_by_ship: HashMap<PersistentId, Vec<(&PersistentId, &Submodule)>> = HashMap::new();
-    for (pid, sub) in &submodules {
-        subs_by_ship
-            .entry(sub.ship_id)
-            .or_default()
-            .push((pid, sub));
     }
 
     let mut crew_by_ship: HashMap<PersistentId, Vec<(&CrewMember, &CrewLocation)>> = HashMap::new();
@@ -889,36 +1760,522 @@ pub fn space_flight_system(
     }
 
     let mut ship_items: Vec<_> = ships.iter_mut().collect();
-    ship_items.sort_by_key(|(pid, _, _, _, _, _)| pid.0);
+    ship_items.sort_by_key(|(pid, _, _, _, _, _, _, _)| pid.0);
 
-    for (ship_pid, hull, grid, mut tf, mut vel, mut plan) in ship_items {
-        let ship_station_subs: &[(&PersistentId, &Submodule)] =
-            subs_by_ship.get(ship_pid).map(Vec::as_slice).unwrap_or(&[]);
-        let ship_subs_only: Vec<&Submodule> = ship_station_subs.iter().map(|&(_, s)| s).collect();
-        let ship_crew: &[(&CrewMember, &CrewLocation)] =
-            crew_by_ship.get(ship_pid).map(Vec::as_slice).unwrap_or(&[]);
+    let mut drone_items: Vec<_> = drones.iter_mut().collect();
+    drone_items.sort_by_key(|(_, pid, _, _, _, _)| pid.0);
 
-        let manning = resolve_station_manning(*ship_pid, grid, ship_station_subs, ship_crew);
-        let authority = compute_ship_thrust_authority(
-            hull,
-            grid,
-            &ship_subs_only,
-            registry.as_deref(),
-            &config,
-        );
+    let mut sub_items: Vec<_> = submodules.iter_mut().collect();
+    sub_items.sort_by_key(|(pid, _, _)| pid.0);
 
-        for _ in 0..total_steps {
+    let mut existing_proj_items: Vec<_> = projectiles.iter_mut().collect();
+    existing_proj_items.sort_by_key(|(_, pid, _)| pid.0);
+
+    let mut expired_existing_proj: HashSet<Entity> = HashSet::new();
+    let mut pending_projectiles: Vec<(PersistentId, Projectile)> = Vec::new();
+    let mut destroyed_drones: HashSet<Entity> = HashSet::new();
+
+    for _ in 0..total_steps {
+        for (pid, _, _, tf, _, _, _, _) in &ship_items {
+            target_positions.insert(**pid, [tf.x, tf.y]);
+        }
+        for (_, pid, drone, tf, _, _) in &drone_items {
+            if drone.hull_hp > 0.0 {
+                target_positions.insert(**pid, [tf.x, tf.y]);
+            }
+        }
+
+        // Snapshot living ships as targets for drones & cross-ship targeting.
+        let ship_candidates: Vec<TargetCandidate> = ship_items
+            .iter()
+            .filter(|(_, hull, _, _, _, _, _, _)| hull.current_hull_hp > 0.0)
+            .map(|(pid, hull, _, tf, vel, _, _, _)| TargetCandidate {
+                pid: **pid,
+                x: tf.x,
+                y: tf.y,
+                vx: vel.vx,
+                vy: vel.vy,
+                is_guided_ordnance: false,
+                is_small_craft: matches!(hull.hull_class, HullClass::LightCourier),
+                max_hull_hp: hull.base_hull_hp,
+            })
+            .collect();
+
+        // Snapshot living drones + guided ordnance as candidates for ships.
+        let mut drone_candidates: Vec<TargetCandidate> = drone_items
+            .iter()
+            .filter(|(_, _, d, _, _, _)| d.hull_hp > 0.0)
+            .map(|(_, pid, d, tf, vel, _)| TargetCandidate {
+                pid: **pid,
+                x: tf.x,
+                y: tf.y,
+                vx: vel.vx,
+                vy: vel.vy,
+                is_guided_ordnance: false,
+                is_small_craft: !matches!(d.behavior, DroneBehavior::HostileGunship),
+                max_hull_hp: d.max_hull_hp,
+            })
+            .collect();
+
+        for (ent, pid, proj) in &existing_proj_items {
+            if !expired_existing_proj.contains(ent)
+                && proj.is_guided_ordnance
+                && proj.ordnance_hp > 0.0
+            {
+                drone_candidates.push(TargetCandidate {
+                    pid: **pid,
+                    x: proj.x,
+                    y: proj.y,
+                    vx: proj.vx,
+                    vy: proj.vy,
+                    is_guided_ordnance: true,
+                    is_small_craft: true,
+                    max_hull_hp: proj.ordnance_hp,
+                });
+            }
+        }
+        for (pid, proj) in &pending_projectiles {
+            if proj.is_guided_ordnance && proj.ordnance_hp > 0.0 {
+                drone_candidates.push(TargetCandidate {
+                    pid: *pid,
+                    x: proj.x,
+                    y: proj.y,
+                    vx: proj.vx,
+                    vy: proj.vy,
+                    is_guided_ordnance: true,
+                    is_small_craft: true,
+                    max_hull_hp: proj.ordnance_hp,
+                });
+            }
+        }
+
+        // 1. Step each ship (flight, thermal, shields, weapons).
+        for (ship_pid, hull, grid, tf, vel, plan, shields_opt, target_state_opt) in &mut ship_items
+        {
+            let ship_crew: &[(&CrewMember, &CrewLocation)] = crew_by_ship
+                .get(*ship_pid)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
+            let (manning, authority) = {
+                let ship_station_subs: Vec<(&PersistentId, &Submodule)> = sub_items
+                    .iter()
+                    .filter(|(_, s, _)| s.ship_id == **ship_pid)
+                    .map(|(pid, s, _)| (*pid, &**s))
+                    .collect();
+                let ship_subs_only: Vec<&Submodule> =
+                    ship_station_subs.iter().map(|&(_, s)| s).collect();
+
+                let manning =
+                    resolve_station_manning(**ship_pid, grid, &ship_station_subs, ship_crew);
+                let authority = compute_ship_thrust_authority(
+                    hull,
+                    grid,
+                    &ship_subs_only,
+                    registry.as_deref(),
+                    &config,
+                );
+                if let Some(shields) = shields_opt.as_deref_mut() {
+                    sync_ship_shield_arcs(
+                        Some(hull),
+                        grid,
+                        shields,
+                        &ship_subs_only,
+                        registry.as_deref(),
+                    );
+                }
+                (manning, authority)
+            };
+
             step_ship_space_flight(
-                &mut tf,
-                &mut vel,
-                &mut plan,
+                tf,
+                vel,
+                plan,
                 authority,
                 &manning,
                 &target_positions,
                 step_dt,
                 &config,
             );
-            target_positions.insert(*ship_pid, [tf.x, tf.y]);
+            target_positions.insert(**ship_pid, [tf.x, tf.y]);
+
+            if let Some(shields) = shields_opt.as_deref_mut() {
+                step_shield_arcs(shields, step_dt);
+            }
+
+            // Precompute thermal multipliers per submodule on this ship before mutating.
+            let thermal_params: Vec<(PersistentId, f32, f32, bool)> = {
+                let ship_subs_only: Vec<&Submodule> = sub_items
+                    .iter()
+                    .filter(|(_, s, _)| s.ship_id == **ship_pid)
+                    .map(|(_, s, _)| &**s)
+                    .collect();
+                sub_items
+                    .iter()
+                    .filter(|(_, s, _)| s.ship_id == **ship_pid)
+                    .map(|(sub_pid, s, _)| {
+                        let def = registry.as_deref().and_then(|r| r.submodule(&s.def_id));
+                        let base_heat = def.map_or(0.0, |d| d.heat_generation);
+                        let (heat_mult, _) = submodule_thermal_multipliers(
+                            Some(hull),
+                            s,
+                            def,
+                            grid,
+                            &ship_subs_only,
+                            registry.as_deref(),
+                        );
+                        let is_generating = match s.category {
+                            SubmoduleCategory::Reactor => {
+                                s.active && s.health.is_finite() && s.health > 0.0
+                            }
+                            _ => is_submodule_powered_and_intact(grid, s),
+                        };
+                        (**sub_pid, base_heat, heat_mult, is_generating)
+                    })
+                    .collect()
+            };
+
+            let selected_target = target_state_opt.and_then(|t| t.selected_target);
+            let mut ship_weapon_candidates = drone_candidates.clone();
+            if let Some(sel_pid) = selected_target
+                && !ship_weapon_candidates.iter().any(|c| c.pid == sel_pid)
+                && let Some(&other_ship) = ship_candidates
+                    .iter()
+                    .find(|c| c.pid == sel_pid && c.pid != **ship_pid)
+            {
+                ship_weapon_candidates.push(other_ship);
+            }
+
+            for (sub_pid, sub, weapon_state_opt) in &mut sub_items {
+                if sub.ship_id != **ship_pid {
+                    continue;
+                }
+                let (_, base_heat, heat_mult, is_generating) = thermal_params
+                    .iter()
+                    .find(|(pid, _, _, _)| pid == *sub_pid)
+                    .copied()
+                    .unwrap_or((**sub_pid, 0.0, 1.0, false));
+
+                step_submodule_thermal(sub, grid, base_heat, heat_mult, is_generating, step_dt);
+
+                if sub.category != SubmoduleCategory::Weapon {
+                    continue;
+                }
+                let Some(w_state) = weapon_state_opt.as_deref_mut() else {
+                    continue;
+                };
+                let Some(reg) = registry.as_deref() else {
+                    continue;
+                };
+                let Some(sub_def) = reg.submodule(&sub.def_id) else {
+                    continue;
+                };
+                let Some(w_spec_def) = &sub_def.weapon_spec else {
+                    continue;
+                };
+                let Some(hp) = sub
+                    .hardpoint_id
+                    .as_deref()
+                    .and_then(|id| hull.hardpoints.iter().find(|h| h.id == id))
+                else {
+                    continue;
+                };
+
+                let mut base_flags = WeaponStatusFlags::NONE;
+                let powered = is_submodule_powered_and_intact(grid, sub);
+                if !powered {
+                    base_flags.insert(WeaponStatusFlags::NO_POWER);
+                }
+                let (manned, station_powered, gunnery_skill) = match w_spec_def.mount_kind {
+                    MountKind::Fixed => (
+                        manning.fire_control_manned,
+                        manning.fire_control_operational,
+                        manning.best_gunnery_skill,
+                    ),
+                    MountKind::Turret => match manning.manned_weapon_stations.get(*sub_pid) {
+                        Some(&skill) => (true, true, skill),
+                        None => (false, true, 0.0),
+                    },
+                };
+                if !manned {
+                    base_flags.insert(WeaponStatusFlags::UNMANNED);
+                } else if !station_powered {
+                    base_flags.insert(WeaponStatusFlags::NO_POWER);
+                }
+
+                let operational = powered && manned && station_powered;
+                let muzzle_pos = hardpoint_world_position(tf, grid, hp.grid_pos);
+                let eval_spec = WeaponEvalSpec {
+                    mount_kind: w_spec_def.mount_kind,
+                    weapon_role: w_spec_def.weapon_role,
+                    mount_facing_deg: hp.mount_facing_deg,
+                    effective_arc_deg: effective_weapon_swivel_arc_deg(hp, w_spec_def),
+                    slew_rate_deg_per_sec: w_spec_def.slew_rate_deg_per_sec,
+                    alignment_tolerance_deg: w_spec_def.alignment_tolerance_deg,
+                    damage_profile: w_spec_def.damage_profile,
+                    range: w_spec_def.range,
+                    projectile_speed: w_spec_def.projectile_speed,
+                    cooldown_secs: w_spec_def.cooldown_secs,
+                    damage: w_spec_def.damage,
+                    armor_penetration: w_spec_def.armor_penetration,
+                    scar_impulse: w_spec_def.scar_impulse,
+                    shield_penetration_mult: w_spec_def.shield_penetration_mult,
+                    shield_drain_mult: w_spec_def.shield_drain_mult,
+                    heat_per_shot: w_spec_def.heat_per_shot,
+                };
+
+                if let Some(proj) = step_weapon_mount_and_fire(
+                    **ship_pid,
+                    **sub_pid,
+                    muzzle_pos,
+                    tf.rotation,
+                    eval_spec,
+                    w_state,
+                    operational,
+                    base_flags,
+                    gunnery_skill,
+                    sub.thermal.overheated,
+                    selected_target,
+                    &ship_weapon_candidates,
+                    step_dt,
+                ) {
+                    apply_submodule_heat_impulse(sub, eval_spec.heat_per_shot * heat_mult);
+                    let proj_pid = id_gen.allocate();
+                    pending_projectiles.push((proj_pid, proj));
+                }
+            }
         }
+
+        // 2. Step each drone (movement, shields, weapons).
+        for (drone_ent, drone_pid, drone, tf, vel, shields) in &mut drone_items {
+            if destroyed_drones.contains(drone_ent) || drone.hull_hp <= 0.0 {
+                continue;
+            }
+            step_drone_flight(drone, tf, vel, &ship_candidates, step_dt);
+            target_positions.insert(**drone_pid, [tf.x, tf.y]);
+            step_shield_arcs(shields, step_dt);
+
+            let Some(reg) = registry.as_deref() else {
+                continue;
+            };
+            let Some(drone_def) = reg.drone(&drone.drone_def_id) else {
+                continue;
+            };
+
+            for (w_def, w_state) in drone_def.weapons.iter().zip(drone.weapon_states.iter_mut()) {
+                let eval_spec = drone_weapon_eval_spec(w_def);
+                if let Some(proj) = step_weapon_mount_and_fire(
+                    **drone_pid,
+                    **drone_pid,
+                    [tf.x, tf.y],
+                    tf.rotation,
+                    eval_spec,
+                    w_state,
+                    true,
+                    WeaponStatusFlags::NONE,
+                    1.0,
+                    false,
+                    None,
+                    &ship_candidates,
+                    step_dt,
+                ) {
+                    let proj_pid = id_gen.allocate();
+                    pending_projectiles.push((proj_pid, proj));
+                }
+            }
+        }
+
+        // 3. Step all projectiles (existing + newly spawned in this frame) for one substep.
+        let mut step_one_projectile = |proj: &mut Projectile,
+                                       proj_pid: PersistentId,
+                                       pd_targets: &mut [(&PersistentId, &mut Projectile)]|
+         -> bool {
+            let speed = (proj.vx * proj.vx + proj.vy * proj.vy).sqrt();
+            if !speed.is_finite() || speed <= 0.0 || proj.remaining_range <= 0.0 {
+                return false;
+            }
+            let p0 = [proj.x, proj.y];
+            let p1 = [
+                proj.x + f64::from(proj.vx) * f64::from(step_dt),
+                proj.y + f64::from(proj.vy) * f64::from(step_dt),
+            ];
+            proj.x = p1[0];
+            proj.y = p1[1];
+            proj.remaining_range -= speed * step_dt;
+
+            // Point-defense projectiles intercept hostile guided ordnance first.
+            if !proj.is_guided_ordnance && proj.weapon_role == WeaponRole::PointDefense {
+                for (ord_pid, ord) in pd_targets.iter_mut() {
+                    if **ord_pid == proj_pid
+                        || !ord.is_guided_ordnance
+                        || ord.ordnance_hp <= 0.0
+                        || ord.owner_id == proj.owner_id
+                    {
+                        continue;
+                    }
+                    if segment_intersects_circle(
+                        p0,
+                        p1,
+                        [ord.x, ord.y],
+                        PD_ORDNANCE_INTERCEPT_RADIUS,
+                    )
+                    .is_some()
+                    {
+                        ord.ordnance_hp = (ord.ordnance_hp - proj.damage).max(0.0);
+                        return false;
+                    }
+                }
+            }
+
+            // Check hits against TargetDrones.
+            for (drone_ent, drone_pid, drone, d_tf, _, d_shields) in &mut drone_items {
+                if destroyed_drones.contains(drone_ent)
+                    || drone.hull_hp <= 0.0
+                    || **drone_pid == proj.owner_id
+                {
+                    continue;
+                }
+                if let Some(hit_pt) =
+                    segment_intersects_circle(p0, p1, [d_tf.x, d_tf.y], drone.radius)
+                {
+                    let world_ang =
+                        ((hit_pt[1] - d_tf.y) as f32).atan2((hit_pt[0] - d_tf.x) as f32);
+                    let local_ang = wrap_angle_pi(world_ang - d_tf.rotation);
+                    apply_shield_and_hull_damage(
+                        d_shields,
+                        &mut drone.hull_hp,
+                        local_ang,
+                        proj.damage,
+                        proj.shield_penetration_mult,
+                        proj.shield_drain_mult,
+                    );
+                    drone.thermal_heat += sanitize_nonneg(proj.heat_impulse);
+                    if drone.hull_hp <= 0.0 {
+                        destroyed_drones.insert(*drone_ent);
+                    }
+                    return false;
+                }
+            }
+
+            // Check hits against ShipHulls.
+            for (ship_pid, hull, grid, s_tf, _, _, s_shields_opt, _) in &mut ship_items {
+                if hull.current_hull_hp <= 0.0 || **ship_pid == proj.owner_id {
+                    continue;
+                }
+                if let Some(local_ang) = segment_intersects_ship_obb(p0, p1, s_tf, grid) {
+                    let hull_dmg = if let Some(s_shields) = s_shields_opt.as_deref_mut() {
+                        let (_, hd) = apply_shield_and_hull_damage(
+                            s_shields,
+                            &mut hull.current_hull_hp,
+                            local_ang,
+                            proj.damage,
+                            proj.shield_penetration_mult,
+                            proj.shield_drain_mult,
+                        );
+                        hd
+                    } else {
+                        let dmg = sanitize_nonneg(proj.damage);
+                        hull.current_hull_hp = (hull.current_hull_hp - dmg).max(0.0);
+                        dmg
+                    };
+                    if proj.heat_impulse > 0.0 {
+                        let heat_scale = if hull_dmg > 0.0 { 1.0 } else { 0.35 };
+                        let impulse = proj.heat_impulse * heat_scale;
+                        if let Some((_, sub, _)) = sub_items
+                            .iter_mut()
+                            .find(|(_, s, _)| s.ship_id == **ship_pid && s.active && s.health > 0.0)
+                        {
+                            apply_submodule_heat_impulse(sub, impulse);
+                        }
+                    }
+                    return false;
+                }
+            }
+
+            proj.remaining_range > 0.0 && (!proj.is_guided_ordnance || proj.ordnance_hp > 0.0)
+        };
+
+        // Advance existing ECS projectiles (with pending projectiles as potential ordnance targets).
+        for idx in 0..existing_proj_items.len() {
+            let ent = existing_proj_items[idx].0;
+            if expired_existing_proj.contains(&ent) {
+                continue;
+            }
+            let pid = *existing_proj_items[idx].1;
+            let mut proj = existing_proj_items[idx].2.clone();
+            let mut ord_views: Vec<(&PersistentId, &mut Projectile)> = pending_projectiles
+                .iter_mut()
+                .map(|(p_pid, p)| (&*p_pid, p))
+                .collect();
+            // Also check other existing projectiles for PD interception.
+            let alive = step_one_projectile(&mut proj, pid, &mut ord_views);
+            *existing_proj_items[idx].2 = proj;
+            if !alive {
+                expired_existing_proj.insert(ent);
+                continue;
+            }
+            // Check existing ordnance projectiles if this is a PD round.
+            if !existing_proj_items[idx].2.is_guided_ordnance
+                && existing_proj_items[idx].2.weapon_role == WeaponRole::PointDefense
+            {
+                let pd_x = existing_proj_items[idx].2.x;
+                let pd_y = existing_proj_items[idx].2.y;
+                let pd_owner = existing_proj_items[idx].2.owner_id;
+                let pd_dmg = existing_proj_items[idx].2.damage;
+                for (j, (ord_ent, _, ord)) in existing_proj_items.iter_mut().enumerate() {
+                    if j == idx || expired_existing_proj.contains(ord_ent) {
+                        continue;
+                    }
+                    if ord.is_guided_ordnance
+                        && ord.ordnance_hp > 0.0
+                        && ord.owner_id != pd_owner
+                        && ((ord.x - pd_x).powi(2) + (ord.y - pd_y).powi(2)).sqrt()
+                            <= f64::from(PD_ORDNANCE_INTERCEPT_RADIUS)
+                    {
+                        ord.ordnance_hp = (ord.ordnance_hp - pd_dmg).max(0.0);
+                        if ord.ordnance_hp <= 0.0 {
+                            expired_existing_proj.insert(*ord_ent);
+                        }
+                        expired_existing_proj.insert(ent);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Advance pending projectiles spawned earlier in this multi-substep frame.
+        let mut p_idx = 0;
+        while p_idx < pending_projectiles.len() {
+            let (pid, mut proj) = pending_projectiles[p_idx].clone();
+            let mut ord_views: Vec<(&PersistentId, &mut Projectile)> = existing_proj_items
+                .iter_mut()
+                .filter(|(e, _, _)| !expired_existing_proj.contains(e))
+                .map(|(_, e_pid, e_proj)| (*e_pid, e_proj.as_mut()))
+                .collect();
+            let alive = step_one_projectile(&mut proj, pid, &mut ord_views);
+            if alive {
+                pending_projectiles[p_idx].1 = proj;
+                p_idx += 1;
+            } else {
+                pending_projectiles.swap_remove(p_idx);
+            }
+        }
+
+        // Mark any existing ordnance reduced to 0 HP as expired.
+        for (ent, _, proj) in &existing_proj_items {
+            if proj.is_guided_ordnance && proj.ordnance_hp <= 0.0 {
+                expired_existing_proj.insert(*ent);
+            }
+        }
+    }
+
+    for ent in expired_existing_proj {
+        commands.entity(ent).despawn();
+    }
+    for (pid, proj) in pending_projectiles {
+        commands.spawn((pid, proj));
+    }
+    for drone_ent in destroyed_drones {
+        commands.entity(drone_ent).despawn();
     }
 }

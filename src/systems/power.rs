@@ -1,13 +1,27 @@
 //! Deterministic `FixedUpdate` physical conduit power flood-fill and Life Support coupling.
 
-use crate::components::{PersistentId, ShipInteriorGrid, Submodule, SubmoduleCategory};
-use crate::resources::{DataRegistry, SimClock};
+use crate::components::{
+    DEFAULT_SUBMODULE_MAX_HEAT, PersistentId, ShipHull, ShipInteriorGrid, Submodule,
+    SubmoduleCategory,
+};
+use crate::resources::{DataRegistry, SimClock, SubmoduleDef};
 use crate::systems::atmosphere::{
     AtmosphereFireConfig, compute_sim_substeps, for_each_cardinal_neighbor, is_tile_permeable,
-    sanitize_pct, step_atmosphere_and_fire, valid_grid_dimensions,
+    sanitize_nonneg, sanitize_pct, step_atmosphere_and_fire, valid_grid_dimensions,
 };
 use bevy::prelude::*;
 use std::collections::{HashMap, VecDeque};
+
+/// Output and fire-rate multiplier applied when a `Submodule` is overheated (`ADR-007`).
+pub const OVERHEAT_THROTTLE_MULT: f32 = 0.5;
+/// Fraction of `max_heat` at or below which an overheated `Submodule` clears its overheat state.
+pub const OVERHEAT_CLEAR_RATIO: f32 = 0.65;
+/// Baseline passive thermal dissipation rate per second (`heat / s`).
+pub const PASSIVE_COOLING_BASE_PER_SEC: f32 = 3.5;
+/// Proportional passive thermal dissipation coefficient (`1 / s`).
+pub const PASSIVE_COOLING_PROPORTIONAL_PER_SEC: f32 = 0.11;
+/// Tile fire ignition rate per second while a `Submodule` is overheated (`intensity / s`).
+pub const OVERHEAT_FIRE_IGNITION_RATE_PER_SEC: f32 = 25.0;
 
 fn group_submodules_by_ship<'a>(
     submodules: &'a Query<&Submodule>,
@@ -184,8 +198,13 @@ pub fn step_life_support(
         if area == 0 {
             continue;
         }
-        let gen_deltas = sorted_positive_gas_deltas(&sub.gas_generation, area, dt_secs);
-        let scrub_deltas = sorted_positive_gas_deltas(&sub.gas_scrubbing, area, dt_secs);
+        let eff_dt = if sub.thermal.overheated {
+            dt_secs * OVERHEAT_THROTTLE_MULT
+        } else {
+            dt_secs
+        };
+        let gen_deltas = sorted_positive_gas_deltas(&sub.gas_generation, area, eff_dt);
+        let scrub_deltas = sorted_positive_gas_deltas(&sub.gas_scrubbing, area, eff_dt);
         if gen_deltas.is_empty() && scrub_deltas.is_empty() {
             continue;
         }
@@ -216,6 +235,210 @@ pub fn step_life_support(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` if `sub` is active, has positive finite health, and at least one occupied tile is powered.
+pub fn is_submodule_powered_and_intact(grid: &ShipInteriorGrid, sub: &Submodule) -> bool {
+    if !sub.active || !sub.health.is_finite() || sub.health <= 0.0 {
+        return false;
+    }
+    if valid_grid_dimensions(grid).is_none() {
+        return false;
+    }
+    let end_x = sub
+        .grid_pos
+        .x()
+        .saturating_add(sub.footprint.width)
+        .min(grid.width);
+    let end_y = sub
+        .grid_pos
+        .y()
+        .saturating_add(sub.footprint.height)
+        .min(grid.height);
+    for ty in sub.grid_pos.y()..end_y {
+        for tx in sub.grid_pos.x()..end_x {
+            if grid.get(tx, ty).is_some_and(|t| t.power_connected) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if the ship has an active, intact, powered `BusAdapter` submodule (`ADR-007`).
+pub fn has_powered_bus_adapter(grid: &ShipInteriorGrid, submodules: &[&Submodule]) -> bool {
+    submodules.iter().any(|sub| {
+        sub.category == SubmoduleCategory::BusAdapter && is_submodule_powered_and_intact(grid, sub)
+    })
+}
+
+/// Computes same-brand efficiency synergy (`1.15x` for matched Helios hardware) (`ADR-007`).
+pub fn submodule_brand_synergy_multiplier(
+    hull_manufacturer_id: &str,
+    sub: &Submodule,
+    def: &SubmoduleDef,
+    submodules: &[&Submodule],
+) -> f32 {
+    def.brand_synergy
+        .as_ref()
+        .filter(|syn| {
+            syn.efficiency_multiplier.is_finite()
+                && syn.efficiency_multiplier > 0.0
+                && (hull_manufacturer_id == syn.matching_manufacturer
+                    || submodules.iter().any(|other| {
+                        other.ship_id == sub.ship_id
+                            && other.active
+                            && other.health.is_finite()
+                            && other.health > 0.0
+                            && other.manufacturer_id == syn.matching_manufacturer
+                            && if sub.category == SubmoduleCategory::Reactor {
+                                other.category != SubmoduleCategory::Reactor
+                            } else {
+                                other.category == SubmoduleCategory::Reactor
+                            }
+                    }))
+        })
+        .map_or(1.0, |syn| syn.efficiency_multiplier)
+}
+
+/// Computes `(heat_generation_multiplier, output_efficiency_multiplier)` for `sub` (`ADR-007`).
+///
+/// Unadapted cross-manufacturer mismatches apply `non_matching_penalty.extra_heat_multiplier`
+/// (`1.20x`) unless a powered `BusAdapter` is installed or the manufacturer is exempt.
+/// Matching Helios hardware applies `+15%` efficiency synergy (`1.0 / 1.15` heat, `1.15x` output).
+pub fn submodule_thermal_multipliers(
+    hull: Option<&ShipHull>,
+    sub: &Submodule,
+    def: Option<&SubmoduleDef>,
+    grid: &ShipInteriorGrid,
+    submodules: &[&Submodule],
+    registry: Option<&DataRegistry>,
+) -> (f32, f32) {
+    let Some(def) = def else {
+        return (1.0, 1.0);
+    };
+    let hull_mfg = hull.map_or(sub.manufacturer_id.as_str(), |h| h.manufacturer_id.as_str());
+    let is_exempt = registry
+        .and_then(|r| r.manufacturer(&sub.manufacturer_id))
+        .is_some_and(|m| m.cross_brand_penalty_exempt);
+    let mismatched = !is_exempt && sub.manufacturer_id != hull_mfg;
+    let has_adapter = has_powered_bus_adapter(grid, submodules);
+
+    if mismatched && !has_adapter {
+        let extra = def.non_matching_penalty.extra_heat_multiplier;
+        let clamped_extra = if extra.is_finite() && extra > 0.0 {
+            extra
+        } else {
+            1.0
+        };
+        return (clamped_extra, 1.0);
+    }
+
+    let synergy = submodule_brand_synergy_multiplier(hull_mfg, sub, def, submodules);
+    if synergy > 1.0 {
+        (1.0 / synergy, synergy)
+    } else {
+        (1.0, 1.0)
+    }
+}
+
+/// Adds an instantaneous thermal impulse to `sub.thermal` and triggers overheat if at capacity.
+pub fn apply_submodule_heat_impulse(sub: &mut Submodule, impulse: f32) {
+    if !impulse.is_finite() || impulse <= 0.0 {
+        return;
+    }
+    let max_heat = if sub.thermal.max_heat.is_finite() && sub.thermal.max_heat > 0.0 {
+        sub.thermal.max_heat
+    } else {
+        DEFAULT_SUBMODULE_MAX_HEAT
+    };
+    sub.thermal.max_heat = max_heat;
+    if !sub.thermal.heat.is_finite() || sub.thermal.heat < 0.0 {
+        sub.thermal.heat = 0.0;
+    }
+    sub.thermal.heat += impulse;
+    if sub.thermal.heat >= max_heat {
+        sub.thermal.overheated = true;
+        sub.thermal.heat = max_heat;
+    }
+}
+
+/// Advances one deterministic thermal load & passive dissipation substep for `sub` (`ADR-007`).
+pub fn step_submodule_thermal(
+    sub: &mut Submodule,
+    grid: &mut ShipInteriorGrid,
+    base_heat_gen: f32,
+    heat_mult: f32,
+    is_generating: bool,
+    dt_secs: f32,
+) {
+    if !dt_secs.is_finite() || dt_secs <= 0.0 {
+        return;
+    }
+    let max_heat = if sub.thermal.max_heat.is_finite() && sub.thermal.max_heat > 0.0 {
+        sub.thermal.max_heat
+    } else {
+        DEFAULT_SUBMODULE_MAX_HEAT
+    };
+    sub.thermal.max_heat = max_heat;
+    if !sub.thermal.heat.is_finite() || sub.thermal.heat < 0.0 {
+        sub.thermal.heat = 0.0;
+    }
+
+    if sub.thermal.heat >= max_heat {
+        sub.thermal.overheated = true;
+    }
+
+    if is_generating {
+        let heat_gen_rate = sanitize_nonneg(base_heat_gen);
+        let mult = if heat_mult.is_finite() && heat_mult >= 0.0 {
+            heat_mult
+        } else {
+            1.0
+        };
+        let throttle = if sub.thermal.overheated {
+            OVERHEAT_THROTTLE_MULT
+        } else {
+            1.0
+        };
+        sub.thermal.heat += heat_gen_rate * mult * throttle * dt_secs;
+        if sub.thermal.heat >= max_heat {
+            sub.thermal.overheated = true;
+        }
+    }
+
+    if sub.thermal.heat > 0.0 {
+        let cooling = (PASSIVE_COOLING_BASE_PER_SEC
+            + PASSIVE_COOLING_PROPORTIONAL_PER_SEC * sub.thermal.heat)
+            * dt_secs;
+        sub.thermal.heat = (sub.thermal.heat - cooling).max(0.0);
+    }
+    sub.thermal.heat = sub.thermal.heat.min(max_heat);
+
+    if sub.thermal.overheated && sub.thermal.heat <= max_heat * OVERHEAT_CLEAR_RATIO {
+        sub.thermal.overheated = false;
+    }
+
+    if sub.thermal.overheated && valid_grid_dimensions(grid).is_some() {
+        let start_x = sub.grid_pos.x();
+        let start_y = sub.grid_pos.y();
+        let end_x = start_x.saturating_add(sub.footprint.width).min(grid.width);
+        let end_y = start_y
+            .saturating_add(sub.footprint.height)
+            .min(grid.height);
+        for ty in start_y..end_y {
+            for tx in start_x..end_x {
+                if let Some(tile) = grid.get_mut(tx, ty)
+                    && is_tile_permeable(tile)
+                    && tile.gas_pct("oxygen") >= 15.0
+                {
+                    let next_fire =
+                        tile.fire_intensity + OVERHEAT_FIRE_IGNITION_RATE_PER_SEC * dt_secs;
+                    tile.fire_intensity = sanitize_pct(next_fire);
                 }
             }
         }

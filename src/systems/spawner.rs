@@ -1,9 +1,11 @@
 //! Startup catalog loading and ship grid spawning systems.
 
 use crate::components::{
-    BASE_CREW_MAX_HEALTH, BezierFlightPlan, CrewExertion, CrewLocation, CrewMember, CrewOrder,
-    CrewRank, Department, GridPos, HardpointMount, PersistentId, ShipHull, ShipInteriorGrid,
-    ShipTile, SkillType, SpaceTransform, SpaceVelocity, Submodule, TileKind,
+    BASE_CREW_MAX_HEALTH, BezierFlightPlan, CombatTargetState, CrewExertion, CrewLocation,
+    CrewMember, CrewOrder, CrewRank, Department, GridPos, HardpointMount, PersistentId, ShieldArcs,
+    ShipHull, ShipInteriorGrid, ShipTile, SkillType, SpaceTransform, SpaceVelocity, Submodule,
+    SubmoduleCategory, TargetDrone, ThermalState, TileKind, WeaponFiringMode, WeaponHardpointState,
+    WeaponStatusFlags,
 };
 use crate::resources::{DataRegistry, PersistentIdGenerator};
 use crate::systems::atmosphere::valid_grid_dimensions;
@@ -56,14 +58,61 @@ impl fmt::Display for SpawnShipError {
 
 impl std::error::Error for SpawnShipError {}
 
-/// Spawns a ship entity with `PersistentId`, `ShipHull`, `ShipInteriorGrid`, and all
-/// `PersistentId`-linked factory-loadout `Submodule` entities.
+/// Errors returned by `spawn_drone` without panicking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpawnDroneError {
+    DroneNotFound { drone_id: String },
+}
+
+impl fmt::Display for SpawnDroneError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DroneNotFound { drone_id } => {
+                write!(f, "drone `{drone_id}` not found in DataRegistry")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SpawnDroneError {}
+
+/// Spawns a ship entity with `PersistentId`, `ShipHull`, `ShipInteriorGrid`,
+/// `ShieldArcs`, `CombatTargetState`, and all `PersistentId`-linked factory-loadout
+/// `Submodule` entities (plus `WeaponHardpointState` on weapon submodules).
 pub fn spawn_ship(
     commands: &mut Commands,
     registry: &DataRegistry,
     hull_id: &str,
     id_gen: &mut PersistentIdGenerator,
 ) -> Result<Entity, SpawnShipError> {
+    spawn_ship_at_pose(
+        commands,
+        registry,
+        hull_id,
+        SpaceTransform::default(),
+        id_gen,
+    )
+}
+
+/// Spawns a ship entity at an explicit `SpaceTransform` and returns its `Entity`.
+pub fn spawn_ship_at_pose(
+    commands: &mut Commands,
+    registry: &DataRegistry,
+    hull_id: &str,
+    pose: SpaceTransform,
+    id_gen: &mut PersistentIdGenerator,
+) -> Result<Entity, SpawnShipError> {
+    let (ship_entity, _, _) = spawn_ship_with_details(commands, registry, hull_id, pose, id_gen)?;
+    Ok(ship_entity)
+}
+
+pub(crate) fn spawn_ship_with_details(
+    commands: &mut Commands,
+    registry: &DataRegistry,
+    hull_id: &str,
+    pose: SpaceTransform,
+    id_gen: &mut PersistentIdGenerator,
+) -> Result<(Entity, PersistentId, ShipInteriorGrid), SpawnShipError> {
     let hull_def = registry
         .hull(hull_id)
         .ok_or_else(|| SpawnShipError::HullNotFound {
@@ -100,6 +149,11 @@ pub fn spawn_ship(
     };
     let ship_pid = id_gen.allocate();
 
+    let mut shield_max = 0.0_f32;
+    let mut shield_recharge = 0.0_f32;
+    let mut shield_delay = 0.0_f32;
+    let mut shield_count = 0_u32;
+
     let mut spawned_submodules = Vec::with_capacity(hull_def.factory_loadout.len());
     for entry in &hull_def.factory_loadout {
         let sub_def = registry.submodule(&entry.submodule_id).ok_or_else(|| {
@@ -128,6 +182,46 @@ pub fn spawn_ship(
             }
         }
 
+        if let Some(shield_spec) = &sub_def.shield_spec {
+            let syn_mult = sub_def
+                .brand_synergy
+                .as_ref()
+                .filter(|syn| {
+                    syn.efficiency_multiplier.is_finite()
+                        && syn.efficiency_multiplier > 0.0
+                        && hull_def.manufacturer_id == syn.matching_manufacturer
+                })
+                .map_or(1.0, |syn| syn.efficiency_multiplier);
+            shield_max += shield_spec.max_arc_capacity.max(0.0);
+            shield_recharge += shield_spec.recharge_per_sec.max(0.0) * syn_mult;
+            shield_delay = if shield_count == 0 {
+                shield_spec.recharge_delay_secs.max(0.0)
+            } else {
+                shield_delay.min(shield_spec.recharge_delay_secs.max(0.0))
+            };
+            shield_count += 1;
+        }
+
+        let weapon_state = if sub_def.category == SubmoduleCategory::Weapon {
+            let hp_id = entry.hardpoint_id.clone().unwrap_or_default();
+            let initial_facing = hull_def
+                .hardpoints
+                .iter()
+                .find(|hp| hp.id == hp_id)
+                .map_or(0.0, |hp| hp.mount_facing_deg);
+            Some(WeaponHardpointState {
+                hardpoint_id: hp_id,
+                submodule_id: sub_pid,
+                current_turret_angle_deg: initial_facing,
+                cooldown_remaining: 0.0,
+                firing_mode: WeaponFiringMode::FireAtWill,
+                status_flags: WeaponStatusFlags::NONE,
+                shots_fired: 0,
+            })
+        } else {
+            None
+        };
+
         spawned_submodules.push((
             sub_pid,
             Submodule {
@@ -146,12 +240,17 @@ pub fn spawn_ship(
                 hardpoint_id: entry.hardpoint_id.clone(),
                 active: true,
                 health: 100.0,
+                thermal: ThermalState::default(),
             },
+            weapon_state,
         ));
     }
 
-    for sub_bundle in spawned_submodules {
-        commands.spawn(sub_bundle);
+    for (sub_pid, sub, weapon_state) in spawned_submodules {
+        let mut ent = commands.spawn((sub_pid, sub));
+        if let Some(ws) = weapon_state {
+            ent.insert(ws);
+        }
     }
 
     let hardpoints = hull_def
@@ -167,6 +266,8 @@ pub fn spawn_ship(
         })
         .collect();
 
+    let shields = ShieldArcs::uniform(shield_max, shield_recharge, shield_delay);
+
     let ship_entity = commands
         .spawn((
             ship_pid,
@@ -180,14 +281,94 @@ pub fn spawn_ship(
                 mass_tons: hull_def.mass_tons,
                 hardpoints,
             },
-            grid,
-            SpaceTransform::default(),
+            grid.clone(),
+            pose,
             SpaceVelocity::default(),
             BezierFlightPlan::default(),
+            shields,
+            CombatTargetState::default(),
         ))
         .id();
 
-    Ok(ship_entity)
+    Ok((ship_entity, ship_pid, grid))
+}
+
+/// Spawns a `TargetDrone` entity from `assets/data/drones.ron` (`ADR-008`).
+pub fn spawn_drone(
+    commands: &mut Commands,
+    registry: &DataRegistry,
+    drone_id: &str,
+    position: [f64; 2],
+    rotation: f32,
+    id_gen: &mut PersistentIdGenerator,
+) -> Result<Entity, SpawnDroneError> {
+    let drone_def = registry
+        .drone(drone_id)
+        .ok_or_else(|| SpawnDroneError::DroneNotFound {
+            drone_id: drone_id.to_string(),
+        })?;
+
+    let drone_pid = id_gen.allocate();
+    let px = if position[0].is_finite() {
+        position[0]
+    } else {
+        0.0
+    };
+    let py = if position[1].is_finite() {
+        position[1]
+    } else {
+        0.0
+    };
+    let rot = if rotation.is_finite() { rotation } else { 0.0 };
+
+    let shields = match drone_def.shield_arc_capacity {
+        Some(cap) => ShieldArcs::uniform(cap, drone_def.shield_recharge_per_sec, 2.5),
+        None => ShieldArcs::default(),
+    };
+
+    let weapon_states = drone_def
+        .weapons
+        .iter()
+        .map(|w| WeaponHardpointState {
+            hardpoint_id: w.id.clone(),
+            submodule_id: drone_pid,
+            current_turret_angle_deg: w.mount_facing_deg,
+            cooldown_remaining: 0.0,
+            firing_mode: WeaponFiringMode::FireAtWill,
+            status_flags: WeaponStatusFlags::NONE,
+            shots_fired: 0,
+        })
+        .collect();
+
+    let entity = commands
+        .spawn((
+            drone_pid,
+            TargetDrone {
+                drone_def_id: drone_def.id.clone(),
+                display_name: drone_def.display_name.clone(),
+                behavior: drone_def.behavior,
+                hull_hp: drone_def.hull_hp,
+                max_hull_hp: drone_def.hull_hp,
+                radius: drone_def.radius,
+                max_speed: drone_def.max_speed,
+                turn_rate_deg_per_sec: drone_def.turn_rate_deg_per_sec,
+                patrol_anchor: [px, py],
+                patrol_phase_rad: 0.0,
+                thermal_heat: 0.0,
+                weapon_states,
+            },
+            SpaceTransform {
+                x: px,
+                y: py,
+                rotation: rot,
+            },
+            SpaceVelocity::default(),
+            shields,
+            CombatTargetState::default(),
+        ))
+        .id();
+
+    Ok(entity)
 }
 
 fn default_tile_for_kind(kind: TileKind) -> ShipTile {
@@ -343,6 +524,66 @@ pub fn spawn_starter_crew(
     grid: &ShipInteriorGrid,
     id_gen: &mut PersistentIdGenerator,
 ) -> Vec<Entity> {
+    spawn_starter_crew_with_preferred(
+        commands,
+        registry,
+        crew_config,
+        ship_pid,
+        grid,
+        id_gen,
+        None,
+    )
+}
+
+/// Spawns the 5-person starter crew onto `hull_id`, placing `Helm`, `Gunnery`, `Medbay`,
+/// and `Logistics` personnel onto the hull's corresponding `factory_loadout` stations.
+pub fn spawn_starter_crew_for_hull(
+    commands: &mut Commands,
+    registry: &DataRegistry,
+    crew_config: Option<&CrewSimConfig>,
+    ship_pid: PersistentId,
+    hull_id: &str,
+    grid: &ShipInteriorGrid,
+    id_gen: &mut PersistentIdGenerator,
+) -> Vec<Entity> {
+    let station_overrides = registry.hull(hull_id).map(|hull_def| {
+        let find_cat = |cat: SubmoduleCategory| -> Option<GridPos> {
+            hull_def.factory_loadout.iter().find_map(|entry| {
+                registry
+                    .submodule(&entry.submodule_id)
+                    .filter(|def| def.category == cat)
+                    .map(|_| entry.grid_pos)
+            })
+        };
+        [
+            find_cat(SubmoduleCategory::Helm),
+            find_cat(SubmoduleCategory::Reactor),
+            find_cat(SubmoduleCategory::FireControl),
+            find_cat(SubmoduleCategory::Medbay),
+            find_cat(SubmoduleCategory::CargoBay),
+        ]
+    });
+
+    spawn_starter_crew_with_preferred(
+        commands,
+        Some(registry),
+        crew_config,
+        ship_pid,
+        grid,
+        id_gen,
+        station_overrides,
+    )
+}
+
+fn spawn_starter_crew_with_preferred(
+    commands: &mut Commands,
+    registry: Option<&DataRegistry>,
+    crew_config: Option<&CrewSimConfig>,
+    ship_pid: PersistentId,
+    grid: &ShipInteriorGrid,
+    id_gen: &mut PersistentIdGenerator,
+    station_overrides: Option<[Option<GridPos>; STARTER_CREW_COUNT]>,
+) -> Vec<Entity> {
     if valid_grid_dimensions(grid).is_none() {
         return Vec::new();
     }
@@ -357,7 +598,11 @@ pub fn spawn_starter_crew(
 
     let mut spawned = Vec::with_capacity(STARTER_CREW_ROSTER.len());
     for (idx, spec) in STARTER_CREW_ROSTER.iter().enumerate() {
-        let Some(tile) = resolve_spawn_tile(grid, spec.preferred_tile) else {
+        let preferred = station_overrides
+            .and_then(|arr| arr[idx])
+            .filter(|pos| is_spawnable_floor(grid, *pos))
+            .unwrap_or(spec.preferred_tile);
+        let Some(tile) = resolve_spawn_tile(grid, preferred) else {
             continue;
         };
         let mut skills = HashMap::new();
