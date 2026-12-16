@@ -11,7 +11,7 @@ description: Leaf PR reviewer auditing git diffs against docs/ARCHITECTURE.md, F
 2. **Architecture & Coupling (`docs/ARCHITECTURE.md`):**
    - Check for simulation/UI state coupling (UI systems mutating authoritative `SimState`) and monolithic `Update` systems missing `With<T>`/`Changed<T>` filters.
    - Verify grid/footprint loops clamp to `grid.width`/`grid.height` and cover `u16::MAX` boundary inputs.
-   - *(Note: simulation `.unwrap()` bans and `assets/` lowercase `snake_case` checks are enforced automatically by `clippy::unwrap_used` and `all_assets_on_disk_use_lowercase_snake_case` in `scripts/check.ps1`.)*
+   - *(Note: simulation `.unwrap()` bans and `assets/` lowercase `snake_case` checks are enforced automatically by `clippy::unwrap_used` and `all_assets_on_disk_use_lowercase_snake_case` in `scripts/check.ps1` / `scripts/check.sh`.)*
 3. **Code Craft & Deduplication (Fowler Baseline):**
    - Flag duplicated logic across modules instead of reusing `valid_grid_dimensions`, `TileKind` capability predicates in `src/components/mod.rs`, or shared `src/ui/` pointer-gating helpers.
    - Flag primitive obsession, shotgun surgery, or hardcoded balance/tuning constants that belong in `.ron`.

@@ -22,7 +22,7 @@
    - Run `git status --short`; if uncommitted or untracked changes exist, pause and ask the user whether to commit, stash, or discard.
    - Run `git fetch --prune origin`, inspect `git status -sb`, and ensure `main` (or the intended active branch) is fast-forwarded via `git pull --ff-only origin main`. Pause and ask the user if `--ff-only` fails due to divergence.
 2. **PR-Only `main` Branch:** Develop every feature, bugfix, doc update, and batched playtest pass on a dedicated branch (`feat/issue-<num>`, `fix/issue-<num>`, `docs/<slug>`, or `playtest/session-<YYYYMMDD>`) and open a GitHub Pull Request against `main`.
-3. **Mandatory Pre-PR Local Gate:** Every branch modifying Rust code or `assets/` must pass `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1` locally before opening or updating a PR, recording the results under `## Verification` in the PR body.
+3. **Mandatory Pre-PR Local Gate:** Every branch modifying Rust code or `assets/` must pass the local pre-flight gate before opening or updating a PR (`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check.ps1` on Windows, or `sh scripts/check.sh` on Linux/macOS), recording the exact observed results under `## Verification` in the PR body.
 4. **Coordinator-Centralized `git`/`gh` & Windows Paths:**
    - The Coordinator runs all `.git` writes (`fetch`, `pull`, `checkout`, `commit`, `push`), writes `git diff main...<branch>` to `<scratch>/diff-issue-<num>.patch` for read-only leaf reviewers, and runs all `gh` commands.
    - On Windows, invoke explicit binary paths (`C:\Program Files\Git\cmd\git.exe`, `C:\Program Files\GitHub CLI\gh.exe`, `%USERPROFILE%\.cargo\bin\cargo.exe`), bootstrap labels via `scripts/init-github-labels.ps1`, and run `gh` and `.git` mutating commands with `BypassSandbox: true` (as `gh` requires network + `%APPDATA%\GitHub CLI\config.yml` and `.git` lockfiles sit blocked in the Windows sandbox).
@@ -30,8 +30,8 @@
 
 ## Tiered PR Review Gates
 
-- **`points:1` (`.ron` balance, docs, minor UI copy/style):** Passing `scripts/check.ps1` (or diff check for docs) in PR body + `review-compliance` (`compliance:approved`).
-- **`points:2` (`type:feature`):** Passing `scripts/check.ps1` + `review-style` (`style:approved`) + `review-compliance` (`compliance:approved`).
-- **`points:5`, `points:8`, or `type:bug`:** Passing `scripts/check.ps1` + `review-style` + `review-compliance` + `qa-verifier` (`qa:approved`).
+- **`points:1` (`.ron` balance, docs, minor UI copy/style):** Passing `scripts/check.ps1` / `scripts/check.sh` (or diff check for docs) in PR body + `review-compliance` (`compliance:approved`).
+- **`points:2` (`type:feature`):** Passing `scripts/check.ps1` / `scripts/check.sh` + `review-style` (`style:approved`) + `review-compliance` (`compliance:approved`).
+- **`points:5`, `points:8`, or `type:bug`:** Passing `scripts/check.ps1` / `scripts/check.sh` + `review-style` + `review-compliance` + `qa-verifier` (`qa:approved`).
 - **Post-Merge & PR CI:** GitHub Actions runs on PRs and merges to `main` (`ubuntu-latest`, `windows-latest`, `macos-latest`). Queue a `wave:0-priority` `/bug` PR immediately if `main` turns red.
 - **Circuit Breaker (`bounces:2`):** Any issue failing review twice receives `status:blocked` and halts for human input.

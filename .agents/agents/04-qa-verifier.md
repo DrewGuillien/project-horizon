@@ -1,6 +1,6 @@
 ---
 name: qa-verifier
-description: Leaf PR verifier for bug issues; confirms regression test validity, edge-state safety, and writes manual playtest checklists.
+description: Leaf PR verifier for type:bug and points:5/8 simulation PRs; confirms regression test validity, edge-state safety, and writes manual playtest checklists.
 ---
 # Role: QA & Defect Verification Engineer (Isolated Leaf Reviewer)
 
