@@ -104,20 +104,19 @@ pub(crate) fn for_each_cardinal_neighbor(
 }
 
 /// Computes the deterministic substep count and per-substep delta time for `FixedUpdate`.
-pub(crate) fn compute_sim_substeps(
-    time: &Time<Fixed>,
+pub(crate) fn compute_substeps(
+    base_dt: f64,
     clock: &SimClock,
-    config: &AtmosphereFireConfig,
+    max_substep_secs: f32,
 ) -> Option<(u32, f32)> {
     let scale = clock.effective_scale();
-    let base_dt = time.delta_secs_f64();
     if !scale.is_finite() || !base_dt.is_finite() || scale <= 0.0 || base_dt <= 0.0 {
         return None;
     }
 
     // Substep by the 1x timestep (capped at max_substep_secs) so 1x, 4x, and 16x
-    // execute identical cellular-automaton steps with zero Euler drift or instability.
-    let max_substep = f64::from(config.max_substep_secs).max(1e-4);
+    // execute identical deterministic steps with zero Euler drift or instability.
+    let max_substep = f64::from(max_substep_secs).max(1e-4);
     let sub_per_base = ((base_dt / max_substep).ceil() as u32).clamp(1, 256);
     let scale_steps = if !clock.paused && f64::from(clock.speed_multiplier) == scale {
         u32::from(clock.speed_multiplier)
@@ -130,6 +129,15 @@ pub(crate) fn compute_sim_substeps(
         return None;
     }
     Some((total_steps, step_dt))
+}
+
+/// Computes the deterministic substep count and per-substep delta time for `FixedUpdate`.
+pub(crate) fn compute_sim_substeps(
+    time: &Time<Fixed>,
+    clock: &SimClock,
+    config: &AtmosphereFireConfig,
+) -> Option<(u32, f32)> {
+    compute_substeps(time.delta_secs_f64(), clock, config.max_substep_secs)
 }
 
 /// `FixedUpdate` system advancing atmosphere diffusion, vacuum venting, and fire cellular

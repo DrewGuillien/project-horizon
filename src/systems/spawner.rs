@@ -1,9 +1,9 @@
 //! Startup catalog loading and ship grid spawning systems.
 
 use crate::components::{
-    BASE_CREW_MAX_HEALTH, CrewExertion, CrewLocation, CrewMember, CrewOrder, CrewRank, Department,
-    GridPos, HardpointMount, PersistentId, ShipHull, ShipInteriorGrid, ShipTile, SkillType,
-    Submodule, TileKind,
+    BASE_CREW_MAX_HEALTH, BezierFlightPlan, CrewExertion, CrewLocation, CrewMember, CrewOrder,
+    CrewRank, Department, GridPos, HardpointMount, PersistentId, ShipHull, ShipInteriorGrid,
+    ShipTile, SkillType, SpaceTransform, SpaceVelocity, Submodule, TileKind,
 };
 use crate::resources::{DataRegistry, PersistentIdGenerator};
 use crate::systems::atmosphere::valid_grid_dimensions;
@@ -181,6 +181,9 @@ pub fn spawn_ship(
                 hardpoints,
             },
             grid,
+            SpaceTransform::default(),
+            SpaceVelocity::default(),
+            BezierFlightPlan::default(),
         ))
         .id();
 
