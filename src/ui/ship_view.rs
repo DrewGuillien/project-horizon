@@ -72,6 +72,8 @@ pub enum SubmoduleSilhouette {
     ReactorCore,
     LifeSupportScrubber,
     MedbayCross,
+    HelmConsole,
+    FireControlConsole,
     ThrusterNozzle,
     ShieldEmitter,
     WeaponTurret,
@@ -260,9 +262,10 @@ pub fn tile_visual_spec(tile: &ShipTile, hardpoint: Option<&HardpointMount>) -> 
                 .unwrap_or(HardpointSlotType::UtilityPod);
             let accent = match slot {
                 HardpointSlotType::MainThruster => palette::HARDPOINT_THRUSTER,
-                HardpointSlotType::SmallWeapon | HardpointSlotType::MediumWeapon => {
-                    palette::HARDPOINT_WEAPON
-                }
+                HardpointSlotType::SmallWeapon
+                | HardpointSlotType::MediumWeapon
+                | HardpointSlotType::LargeWeapon
+                | HardpointSlotType::SpinalWeapon => palette::HARDPOINT_WEAPON,
                 HardpointSlotType::UtilityPod => palette::HARDPOINT_UTILITY,
             };
             (
@@ -332,6 +335,8 @@ pub fn submodule_visual_spec(sub: &Submodule) -> SubmoduleVisualSpec {
         SubmoduleCategory::Reactor => SubmoduleSilhouette::ReactorCore,
         SubmoduleCategory::LifeSupport => SubmoduleSilhouette::LifeSupportScrubber,
         SubmoduleCategory::Medbay => SubmoduleSilhouette::MedbayCross,
+        SubmoduleCategory::Helm => SubmoduleSilhouette::HelmConsole,
+        SubmoduleCategory::FireControl => SubmoduleSilhouette::FireControlConsole,
         SubmoduleCategory::Thruster => SubmoduleSilhouette::ThrusterNozzle,
         SubmoduleCategory::Shield => SubmoduleSilhouette::ShieldEmitter,
         SubmoduleCategory::Weapon => SubmoduleSilhouette::WeaponTurret,
@@ -345,6 +350,8 @@ pub fn submodule_visual_spec(sub: &Submodule) -> SubmoduleVisualSpec {
         SubmoduleCategory::Reactor => Color::srgb(0.34, 0.71, 0.91),
         SubmoduleCategory::LifeSupport => Color::srgb(0.00, 0.62, 0.45),
         SubmoduleCategory::Medbay => Color::srgb(0.95, 0.95, 0.95),
+        SubmoduleCategory::Helm => Color::srgb(0.34, 0.71, 0.91),
+        SubmoduleCategory::FireControl => Color::srgb(0.90, 0.62, 0.00),
         SubmoduleCategory::Thruster => Color::srgb(0.34, 0.71, 0.91),
         SubmoduleCategory::Shield => Color::srgb(0.34, 0.71, 0.91),
         SubmoduleCategory::Weapon => Color::srgb(0.90, 0.62, 0.00),
@@ -1158,12 +1165,17 @@ fn spawn_tile_visuals(
                             .with_scale(Vec3::new(24.0, 26.0, 1.0)),
                     ));
                 }
-                HardpointSlotType::SmallWeapon | HardpointSlotType::MediumWeapon => {
-                    // Turret ring + forward gun barrel.
-                    let barrel_len = if slot_type == HardpointSlotType::MediumWeapon {
-                        22.0
-                    } else {
-                        16.0
+                HardpointSlotType::SmallWeapon
+                | HardpointSlotType::MediumWeapon
+                | HardpointSlotType::LargeWeapon
+                | HardpointSlotType::SpinalWeapon => {
+                    // Turret ring + forward gun barrel scaled by weapon slot tier.
+                    let barrel_len = match slot_type {
+                        HardpointSlotType::SmallWeapon => 16.0,
+                        HardpointSlotType::MediumWeapon => 22.0,
+                        HardpointSlotType::LargeWeapon => 26.0,
+                        HardpointSlotType::SpinalWeapon => 30.0,
+                        _ => 16.0,
                     };
                     parent.spawn((
                         Mesh2d(assets.circle.clone()),
@@ -1741,6 +1753,46 @@ fn spawn_submodule_icon(
                 Transform::from_xyz(0.0, 0.0, 0.25).with_scale(Vec3::new(
                     icon_size * 0.26,
                     icon_size * 0.75,
+                    1.0,
+                )),
+            ));
+        }
+        SubmoduleSilhouette::HelmConsole => {
+            parent.spawn((
+                Mesh2d(assets.annulus.clone()),
+                MeshMaterial2d(icon_mat.clone()),
+                Transform::from_xyz(0.0, 0.0, 0.2).with_scale(Vec3::new(
+                    icon_size * 0.85,
+                    icon_size * 0.85,
+                    1.0,
+                )),
+            ));
+            parent.spawn((
+                Mesh2d(assets.triangle_right.clone()),
+                MeshMaterial2d(icon_mat),
+                Transform::from_xyz(icon_size * 0.08, 0.0, 0.25).with_scale(Vec3::new(
+                    icon_size * 0.42,
+                    icon_size * 0.42,
+                    1.0,
+                )),
+            ));
+        }
+        SubmoduleSilhouette::FireControlConsole => {
+            parent.spawn((
+                Mesh2d(assets.rhombus.clone()),
+                MeshMaterial2d(icon_mat.clone()),
+                Transform::from_xyz(0.0, 0.0, 0.2).with_scale(Vec3::new(
+                    icon_size * 0.75,
+                    icon_size * 0.75,
+                    1.0,
+                )),
+            ));
+            parent.spawn((
+                Mesh2d(assets.unit_square.clone()),
+                MeshMaterial2d(icon_mat),
+                Transform::from_xyz(0.0, 0.0, 0.25).with_scale(Vec3::new(
+                    icon_size * 0.9,
+                    2.5,
                     1.0,
                 )),
             ));

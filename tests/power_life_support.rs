@@ -63,6 +63,8 @@ fn make_reactor(ship_id: PersistentId, x: u16, y: u16, width: u16, height: u16) 
         power_draw_mw: 0.0,
         gas_generation: HashMap::new(),
         gas_scrubbing: HashMap::new(),
+        supports_automation: false,
+        hardpoint_id: None,
         active: true,
         health: 100.0,
     }
@@ -329,6 +331,8 @@ fn make_life_support(ship_id: PersistentId, x: u16, y: u16, o2_per_sec: f32) -> 
         power_draw_mw: 3.5,
         gas_generation,
         gas_scrubbing: HashMap::new(),
+        supports_automation: false,
+        hardpoint_id: None,
         active: true,
         health: 100.0,
     }

@@ -4,7 +4,7 @@
         display_name: "Aegis-Vanguard Industrial",
         description: "Core-system shipwright specializing in rugged courier and freighter hulls, standard reactors, life support, and cargo bays with open-rail conduit redundancy.",
         supported_hull_classes: [LightCourier, MediumFreighter, HeavyCruiser],
-        supported_categories: [Reactor, LifeSupport, CargoBay],
+        supported_categories: [Reactor, LifeSupport, Helm, FireControl, Thruster, Shield, Weapon, CargoBay],
         cross_brand_penalty_exempt: true,
     ),
     (
@@ -12,7 +12,7 @@
         display_name: "Helios Dynamics",
         description: "Frontier defense contractor specializing in gunships, high-output plasma reactors, thrusters, shields, and weapons with proprietary power buses.",
         supported_hull_classes: [Gunship],
-        supported_categories: [Reactor, Thruster, Shield, Weapon, JumpDrive],
+        supported_categories: [Reactor, Helm, FireControl, Thruster, Shield, Weapon, JumpDrive],
         cross_brand_penalty_exempt: false,
     ),
     (

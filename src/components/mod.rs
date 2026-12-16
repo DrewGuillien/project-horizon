@@ -37,12 +37,14 @@ pub enum HullClass {
     HeavyCruiser,
 }
 
-/// Functional categories for ship submodules (ADR-003).
+/// Functional categories for ship submodules (ADR-003, ADR-006).
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SubmoduleCategory {
     Reactor,
     LifeSupport,
     Medbay,
+    Helm,
+    FireControl,
     Thruster,
     Shield,
     Weapon,
@@ -56,8 +58,124 @@ pub enum SubmoduleCategory {
 pub enum HardpointSlotType {
     SmallWeapon,
     MediumWeapon,
+    LargeWeapon,
+    SpinalWeapon,
     MainThruster,
     UtilityPod,
+}
+
+impl HardpointSlotType {
+    /// Returns `true` if this hardpoint slot accepts exterior weapons.
+    #[inline]
+    pub const fn is_weapon_slot(self) -> bool {
+        matches!(
+            self,
+            Self::SmallWeapon | Self::MediumWeapon | Self::LargeWeapon | Self::SpinalWeapon
+        )
+    }
+
+    /// Returns `true` if a weapon built for `weapon_slot` fits inside this hardpoint slot.
+    #[inline]
+    pub const fn accepts_weapon_slot(self, weapon_slot: Self) -> bool {
+        matches!(
+            (self, weapon_slot),
+            (Self::SmallWeapon, Self::SmallWeapon)
+                | (Self::MediumWeapon, Self::SmallWeapon | Self::MediumWeapon)
+                | (
+                    Self::LargeWeapon,
+                    Self::SmallWeapon | Self::MediumWeapon | Self::LargeWeapon
+                )
+                | (Self::SpinalWeapon, Self::SpinalWeapon)
+        )
+    }
+}
+
+/// Mount compatibility constraint declared on a hull `HardpointDef` / `HardpointMount` (ADR-007).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AllowedMountKind {
+    Fixed,
+    Turret,
+    #[default]
+    Any,
+}
+
+impl AllowedMountKind {
+    /// Returns `true` if `mount_kind` is allowed on this hardpoint.
+    #[inline]
+    pub const fn allows(self, mount_kind: MountKind) -> bool {
+        match self {
+            Self::Fixed => matches!(mount_kind, MountKind::Fixed),
+            Self::Turret => matches!(mount_kind, MountKind::Turret),
+            Self::Any => true,
+        }
+    }
+}
+
+/// Physical mount architecture of an exterior weapon submodule (ADR-007).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MountKind {
+    Fixed,
+    Turret,
+}
+
+/// Tactical weapon specialization governing slewing and `FireAtWill` priority (ADR-007).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WeaponRole {
+    PointDefense,
+    AntiSmallCraft,
+    AntiLargeCraft,
+    AllPurpose,
+}
+
+/// Damage delivery archetype determining shield, armor, thermal, and interior effects (ADR-007).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DamageProfile {
+    Kinetic,
+    Thermal,
+}
+
+/// Behavioral AI profile for Phase 2 target & combat drones (`assets/data/drones.ron`, ADR-008).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DroneBehavior {
+    StationaryTarget,
+    PatrolTurret,
+    HostileGunship,
+}
+
+/// Directional flight-assist thruster capabilities (`SubmoduleCategory::Thruster`, ADR-006).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ThrusterSpec {
+    pub thrust_kn: f32,
+    pub angular_torque_knm: f32,
+}
+
+/// 4-arc directional shield generator capabilities (`SubmoduleCategory::Shield`, ADR-007).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ShieldSpec {
+    pub max_arc_capacity: f32,
+    pub recharge_per_sec: f32,
+    pub recharge_delay_secs: f32,
+}
+
+/// Exterior weapon mount, slewing, and ballistic/thermal performance spec (`SubmoduleCategory::Weapon`, ADR-007).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct WeaponSpec {
+    pub slot_type: HardpointSlotType,
+    pub mount_kind: MountKind,
+    pub weapon_role: WeaponRole,
+    pub swivel_arc_deg: f32,
+    pub slew_rate_deg_per_sec: f32,
+    pub alignment_tolerance_deg: f32,
+    pub damage_profile: DamageProfile,
+    pub range: f32,
+    pub projectile_speed: f32,
+    pub cooldown_secs: f32,
+    pub damage: f32,
+    pub armor_penetration: f32,
+    pub scar_impulse: f32,
+    pub shield_penetration_mult: f32,
+    pub shield_drain_mult: f32,
+    pub heat_per_shot: f32,
 }
 
 /// Unique persistent ID used across save files instead of ephemeral Bevy `Entity` IDs.
@@ -94,11 +212,17 @@ impl ShipInteriorGrid {
 }
 
 /// Hardpoint mount instance attached to a spawned ship hull.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct HardpointMount {
     pub id: String,
     pub slot_type: HardpointSlotType,
     pub grid_pos: GridPos,
+    #[serde(default)]
+    pub mount_facing_deg: f32,
+    #[serde(default)]
+    pub max_swivel_arc_deg: f32,
+    #[serde(default)]
+    pub allowed_mounts: AllowedMountKind,
 }
 
 /// Authoritative hull metadata component for a spawned ship entity.
@@ -134,6 +258,10 @@ pub struct Submodule {
     pub gas_generation: HashMap<String, f32>,
     #[serde(default)]
     pub gas_scrubbing: HashMap<String, f32>,
+    #[serde(default)]
+    pub supports_automation: bool,
+    #[serde(default)]
+    pub hardpoint_id: Option<String>,
     pub active: bool,
     #[serde(default = "default_submodule_health")]
     pub health: f32,

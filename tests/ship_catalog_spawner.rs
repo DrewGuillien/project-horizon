@@ -1,13 +1,15 @@
 use bevy::prelude::*;
 use project_horizon::components::{
-    CrewMember, CrewOrder, CrewRank, CrewStatModifiers, Department, PersistentId, ShipHull,
-    ShipInteriorGrid, ShipTile, Submodule, TileKind,
+    AllowedMountKind, CrewMember, CrewOrder, CrewRank, CrewStatModifiers, DamageProfile,
+    Department, DroneBehavior, GridPos, GridSize, HardpointMount, HardpointSlotType, MountKind,
+    PersistentId, ShipHull, ShipInteriorGrid, ShipTile, Submodule, TileKind, WeaponRole,
 };
 use project_horizon::resources::{
     BreathableGasSpec, DataLoadError, DataRegistry, GasByproductSpec, HullClass,
     PersistentIdGenerator, SpeciesDef, SubmoduleCategory, ToxicGasSpec, validate_asset_path,
 };
 use project_horizon::systems::{STARTER_HULL_ID, SimPlugin, SpawnShipError, spawn_ship};
+use project_horizon::ui::UiPlugin;
 use std::collections::{HashMap, HashSet};
 
 #[test]
@@ -290,6 +292,133 @@ fn crew_member_ron_and_bincode_round_trip_and_legacy_defaults() {
     assert_eq!(migrated.species_id, "human");
     assert_eq!(migrated.max_health, 100.0);
     assert_eq!(migrated.health, 80.0);
+}
+
+#[test]
+fn hardpoint_mount_and_submodule_ron_and_bincode_round_trip_and_legacy_defaults() {
+    let mount = HardpointMount {
+        id: "hp_dorsal_turret".to_string(),
+        slot_type: HardpointSlotType::MediumWeapon,
+        grid_pos: GridPos(4, 3),
+        mount_facing_deg: 90.0,
+        max_swivel_arc_deg: 270.0,
+        allowed_mounts: AllowedMountKind::Turret,
+    };
+
+    let encoded_mount_ron = ron::to_string(&mount).expect("serialize HardpointMount to RON");
+    let decoded_mount_ron: HardpointMount =
+        ron::from_str(&encoded_mount_ron).expect("deserialize HardpointMount from RON");
+    assert_eq!(decoded_mount_ron, mount);
+
+    let mount_bin = bincode::serde::encode_to_vec(&mount, bincode::config::standard())
+        .expect("serialize HardpointMount to bincode");
+    let (decoded_mount_bin, _): (HardpointMount, usize) =
+        bincode::serde::decode_from_slice(&mount_bin, bincode::config::standard())
+            .expect("deserialize HardpointMount from bincode");
+    assert_eq!(decoded_mount_bin, mount);
+
+    let legacy_mount_ron = r#"(
+        id: "hp_legacy",
+        slot_type: SmallWeapon,
+        grid_pos: (2, 1),
+    )"#;
+    let legacy_mount: HardpointMount =
+        ron::from_str(legacy_mount_ron).expect("legacy HardpointMount RON uses defaults");
+    assert_eq!(legacy_mount.id, "hp_legacy");
+    assert_eq!(legacy_mount.slot_type, HardpointSlotType::SmallWeapon);
+    assert_eq!(legacy_mount.grid_pos, GridPos(2, 1));
+    assert_eq!(legacy_mount.mount_facing_deg, 0.0);
+    assert_eq!(legacy_mount.max_swivel_arc_deg, 0.0);
+    assert_eq!(legacy_mount.allowed_mounts, AllowedMountKind::Any);
+
+    let mut gas_generation = HashMap::new();
+    gas_generation.insert("oxygen".to_string(), 0.5);
+    let mut gas_scrubbing = HashMap::new();
+    gas_scrubbing.insert("carbon_dioxide".to_string(), 0.25);
+    let submodule = Submodule {
+        def_id: "helios_autocannon_m".to_string(),
+        display_name: "Helios Medium Autocannon".to_string(),
+        manufacturer_id: "helios_dynamics".to_string(),
+        category: SubmoduleCategory::Weapon,
+        ship_id: PersistentId(101),
+        grid_pos: GridPos(3, 2),
+        footprint: GridSize {
+            width: 1,
+            height: 1,
+        },
+        power_output_mw: 0.0,
+        power_draw_mw: 4.5,
+        gas_generation,
+        gas_scrubbing,
+        supports_automation: true,
+        hardpoint_id: Some("hp_dorsal_turret".to_string()),
+        active: true,
+        health: 95.0,
+    };
+
+    let encoded_sub_ron = ron::to_string(&submodule).expect("serialize Submodule to RON");
+    let decoded_sub_ron: Submodule =
+        ron::from_str(&encoded_sub_ron).expect("deserialize Submodule from RON");
+    assert_eq!(decoded_sub_ron.def_id, "helios_autocannon_m");
+    assert_eq!(decoded_sub_ron.category, SubmoduleCategory::Weapon);
+    assert_eq!(decoded_sub_ron.ship_id, PersistentId(101));
+    assert_eq!(decoded_sub_ron.grid_pos, GridPos(3, 2));
+    assert_eq!(
+        decoded_sub_ron.footprint,
+        GridSize {
+            width: 1,
+            height: 1
+        }
+    );
+    assert_eq!(decoded_sub_ron.power_draw_mw, 4.5);
+    assert_eq!(decoded_sub_ron.gas_generation.get("oxygen"), Some(&0.5));
+    assert_eq!(
+        decoded_sub_ron.gas_scrubbing.get("carbon_dioxide"),
+        Some(&0.25)
+    );
+    assert!(decoded_sub_ron.supports_automation);
+    assert_eq!(
+        decoded_sub_ron.hardpoint_id,
+        Some("hp_dorsal_turret".to_string())
+    );
+    assert!(decoded_sub_ron.active);
+    assert_eq!(decoded_sub_ron.health, 95.0);
+
+    let sub_bin = bincode::serde::encode_to_vec(&submodule, bincode::config::standard())
+        .expect("serialize Submodule to bincode");
+    let (decoded_sub_bin, _): (Submodule, usize) =
+        bincode::serde::decode_from_slice(&sub_bin, bincode::config::standard())
+            .expect("deserialize Submodule from bincode");
+    assert_eq!(decoded_sub_bin.def_id, "helios_autocannon_m");
+    assert_eq!(decoded_sub_bin.ship_id, PersistentId(101));
+    assert!(decoded_sub_bin.supports_automation);
+    assert_eq!(
+        decoded_sub_bin.hardpoint_id,
+        Some("hp_dorsal_turret".to_string())
+    );
+    assert_eq!(decoded_sub_bin.health, 95.0);
+
+    let legacy_sub_ron = r#"(
+        def_id: "aegis_reactor_s1",
+        display_name: "Aegis S1 Reactor",
+        manufacturer_id: "aegis_shipworks",
+        category: Reactor,
+        ship_id: (1),
+        grid_pos: (1, 1),
+        footprint: (width: 2, height: 2),
+        power_output_mw: 20.0,
+        power_draw_mw: 0.0,
+        gas_generation: {},
+        gas_scrubbing: {},
+        active: true,
+        health: 100.0,
+    )"#;
+    let legacy_sub: Submodule =
+        ron::from_str(legacy_sub_ron).expect("legacy Submodule RON without Phase 2 fields");
+    assert_eq!(legacy_sub.def_id, "aegis_reactor_s1");
+    assert_eq!(legacy_sub.category, SubmoduleCategory::Reactor);
+    assert!(!legacy_sub.supports_automation);
+    assert!(legacy_sub.hardpoint_id.is_none());
 }
 
 #[test]
@@ -775,8 +904,8 @@ fn starter_ron_catalog_loads_and_validates_from_disk() {
     assert_eq!(mule.hull_class, HullClass::LightCourier);
     assert_eq!(mule.grid_size.width, 10);
     assert_eq!(mule.grid_size.height, 6);
-    assert_eq!(mule.hardpoints.len(), 3);
-    assert_eq!(mule.factory_loadout.len(), 4);
+    assert_eq!(mule.hardpoints.len(), 5);
+    assert_eq!(mule.factory_loadout.len(), 11);
 
     assert!(registry.submodule("aegis_reactor_s1").is_some());
     let ls = registry
@@ -858,6 +987,26 @@ fn load_from_dir_rejects_non_lowercase_dir_and_exact_casing_mismatch() {
         .expect_err("exact filename casing mismatch on Species.ron must fail");
     let _ = std::fs::remove_dir_all(&temp_dir_species);
     assert!(matches!(err, DataLoadError::IoError { .. }));
+
+    let temp_dir_drones = std::env::temp_dir().join(format!("horizon_drones_casing_{unique}"));
+    std::fs::create_dir_all(&temp_dir_drones).expect("create temp test dir");
+    std::fs::write(
+        temp_dir_drones.join("manufacturers.ron"),
+        VALID_MANUFACTURERS_RON,
+    )
+    .expect("write manufacturers.ron");
+    std::fs::write(temp_dir_drones.join("hulls.ron"), VALID_HULLS_RON).expect("write hulls.ron");
+    std::fs::write(temp_dir_drones.join("submodules.ron"), VALID_SUBMODULES_RON)
+        .expect("write submodules.ron");
+    std::fs::write(temp_dir_drones.join("gases.ron"), VALID_GASES_RON).expect("write gases.ron");
+    std::fs::write(temp_dir_drones.join("species.ron"), VALID_SPECIES_RON)
+        .expect("write species.ron");
+    std::fs::write(temp_dir_drones.join("Drones.ron"), "[]").expect("write Drones.ron");
+
+    let err = DataRegistry::load_from_dir_unvalidated_root(&temp_dir_drones)
+        .expect_err("exact filename casing mismatch on Drones.ron must fail");
+    let _ = std::fs::remove_dir_all(&temp_dir_drones);
+    assert!(matches!(err, DataLoadError::IoError { .. }));
 }
 
 #[test]
@@ -879,7 +1028,7 @@ fn spawn_aegis_mule_mk1_populates_grid_tiles_and_persistent_submodules() {
         .get::<ShipHull>(ship_entity)
         .expect("ship should have ShipHull");
     assert_eq!(hull.hull_id, "aegis_mule_mk1");
-    assert_eq!(hull.hardpoints.len(), 3);
+    assert_eq!(hull.hardpoints.len(), 5);
 
     let grid = world
         .get::<ShipInteriorGrid>(ship_entity)
@@ -907,7 +1056,7 @@ fn spawn_aegis_mule_mk1_populates_grid_tiles_and_persistent_submodules() {
             .iter()
             .filter(|t| t.kind == TileKind::Hardpoint)
             .count(),
-        3
+        5
     );
     for tile in &grid.tiles {
         if matches!(
@@ -925,7 +1074,7 @@ fn spawn_aegis_mule_mk1_populates_grid_tiles_and_persistent_submodules() {
         .iter(&world)
         .map(|(pid, sub)| (*pid, sub.clone()))
         .collect();
-    assert_eq!(spawned_subs.len(), 4);
+    assert_eq!(spawned_subs.len(), 11);
     let ls = spawned_subs
         .iter()
         .find(|(_, sub)| sub.def_id == "aegis_lifesupport_s1")
@@ -972,7 +1121,534 @@ fn sim_plugin_loads_catalog_and_spawns_starter_ship_headlessly() {
     assert_eq!(ships[0].0.hull_id, STARTER_HULL_ID);
 
     let mut sub_query = app.world_mut().query::<&Submodule>();
-    assert_eq!(sub_query.iter(app.world()).count(), 4);
+    assert_eq!(sub_query.iter(app.world()).count(), 11);
+}
+
+#[test]
+fn catalog_loads_and_validates_drones_with_three_distinct_behaviors() {
+    let registry = DataRegistry::load_default().expect("starter assets/data/*.ron should load");
+
+    assert_eq!(registry.drones.len(), 3);
+    let target = registry
+        .drone("drone_stationary_target")
+        .expect("drone_stationary_target");
+    assert_eq!(target.behavior, DroneBehavior::StationaryTarget);
+    assert!(target.hull_hp > 0.0);
+    assert!(target.radius > 0.0);
+    assert_eq!(target.max_speed, 0.0);
+    assert_eq!(
+        target.sprite_path.as_deref(),
+        Some("assets/sprites/drones/drone_stationary_target.png")
+    );
+
+    let patrol = registry
+        .drone("drone_patrol_turret")
+        .expect("drone_patrol_turret");
+    assert_eq!(patrol.behavior, DroneBehavior::PatrolTurret);
+    assert!(patrol.max_speed > 0.0);
+    assert!(!patrol.weapons.is_empty());
+    assert!(
+        patrol
+            .weapons
+            .iter()
+            .any(|w| w.mount_kind == MountKind::Turret)
+    );
+
+    let gunship = registry
+        .drone("drone_hostile_gunship")
+        .expect("drone_hostile_gunship");
+    assert_eq!(gunship.behavior, DroneBehavior::HostileGunship);
+    assert!(gunship.max_speed > 0.0);
+    assert!(
+        gunship
+            .weapons
+            .iter()
+            .any(|w| w.mount_kind == MountKind::Fixed)
+    );
+    assert!(
+        gunship
+            .weapons
+            .iter()
+            .any(|w| w.mount_kind == MountKind::Turret)
+    );
+
+    // Reject duplicate drone IDs
+    let dup_drones = r#"[
+        (
+            id: "dup_drone",
+            display_name: "Dup A",
+            behavior: StationaryTarget,
+            hull_hp: 100.0,
+            radius: 20.0,
+            max_speed: 0.0,
+        ),
+        (
+            id: "dup_drone",
+            display_name: "Dup B",
+            behavior: StationaryTarget,
+            hull_hp: 100.0,
+            radius: 20.0,
+            max_speed: 0.0,
+        ),
+    ]"#;
+    let err = DataRegistry::from_ron_strs_with_drones(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+        dup_drones,
+    )
+    .expect_err("duplicate drone id must fail");
+    assert!(matches!(
+        err,
+        DataLoadError::DuplicateId { kind: "drone", .. }
+    ));
+
+    // Reject non-positive hull_hp and bad sprite_path
+    let bad_hp_drone = r#"[
+        (
+            id: "bad_drone",
+            display_name: "Bad HP",
+            behavior: StationaryTarget,
+            hull_hp: 0.0,
+            radius: 20.0,
+            max_speed: 0.0,
+        ),
+    ]"#;
+    let err = DataRegistry::from_ron_strs_with_drones(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+        bad_hp_drone,
+    )
+    .expect_err("zero hull_hp drone must fail");
+    assert!(matches!(err, DataLoadError::InvalidDroneDefinition { .. }));
+
+    let bad_sprite_drone = r#"[
+        (
+            id: "bad_sprite_drone",
+            display_name: "Bad Sprite",
+            behavior: StationaryTarget,
+            hull_hp: 120.0,
+            radius: 20.0,
+            max_speed: 0.0,
+            sprite_path: Some("assets/data/wrong_dir.png"),
+        ),
+    ]"#;
+    let err = DataRegistry::from_ron_strs_with_drones(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+        bad_sprite_drone,
+    )
+    .expect_err("drone sprite outside assets/sprites/ must fail");
+    assert!(matches!(err, DataLoadError::InvalidAssetPath { .. }));
+}
+
+#[test]
+fn catalog_rejects_hardpoint_mount_and_slot_mismatches_and_phase2_automation() {
+    let mfgs = r#"[
+        (
+            id: "helios_dynamics",
+            display_name: "Helios Dynamics",
+            supported_hull_classes: [Gunship],
+            supported_categories: [Reactor, Helm, FireControl, Thruster, Shield, Weapon],
+            cross_brand_penalty_exempt: false,
+        ),
+    ]"#;
+
+    // 1. Phase 2 no-automation guard (`supports_automation: true` rejected).
+    let automated_sub = r#"[
+        (
+            id: "auto_helm",
+            display_name: "Auto Helm",
+            manufacturer_id: "helios_dynamics",
+            category: Helm,
+            footprint: (width: 1, height: 1),
+            power_draw_mw: 1.0,
+            supports_automation: true,
+        ),
+    ]"#;
+    let err = DataRegistry::from_ron_strs(
+        mfgs,
+        "[]",
+        automated_sub,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+    )
+    .expect_err("supports_automation: true must fail Phase 2 validation");
+    assert!(matches!(
+        err,
+        DataLoadError::InvalidSubmoduleDefinition { .. }
+    ));
+
+    // 2. Hardpoint allowed_mounts mismatch: Turret weapon in Fixed-only hardpoint.
+    let turret_weapon_sub = r#"[
+        (
+            id: "test_turret",
+            display_name: "Test Turret",
+            manufacturer_id: "helios_dynamics",
+            category: Weapon,
+            footprint: (width: 1, height: 1),
+            power_draw_mw: 3.0,
+            weapon_spec: Some((
+                slot_type: SmallWeapon,
+                mount_kind: Turret,
+                weapon_role: AllPurpose,
+                swivel_arc_deg: 180.0,
+                slew_rate_deg_per_sec: 90.0,
+                alignment_tolerance_deg: 8.0,
+                damage_profile: Kinetic,
+                range: 700.0,
+                projectile_speed: 600.0,
+                cooldown_secs: 0.8,
+                damage: 15.0,
+                armor_penetration: 0.4,
+                scar_impulse: 0.25,
+                shield_penetration_mult: 0.2,
+                shield_drain_mult: 1.0,
+                heat_per_shot: 2.0,
+            )),
+        ),
+    ]"#;
+    let fixed_only_hull = r######"[
+        (
+            id: "test_gunship",
+            display_name: "Test Gunship",
+            manufacturer_id: "helios_dynamics",
+            hull_class: Gunship,
+            recommended_crew: (min: 2, optimal: 4, max_life_support_rating: 6),
+            base_hull_hp: 500.0,
+            mass_tons: 250.0,
+            grid_size: (width: 4, height: 3),
+            layout: [
+                "####",
+                "#..H",
+                "####",
+            ],
+            hardpoints: [
+                (
+                    id: "hp_nose",
+                    slot_type: SmallWeapon,
+                    grid_pos: (3, 1),
+                    mount_facing_deg: 0.0,
+                    max_swivel_arc_deg: 10.0,
+                    allowed_mounts: Fixed,
+                ),
+            ],
+            factory_loadout: [
+                (submodule_id: "test_turret", grid_pos: (2, 1), hardpoint_id: Some("hp_nose")),
+            ],
+        ),
+    ]"######;
+    let err = DataRegistry::from_ron_strs(
+        mfgs,
+        fixed_only_hull,
+        turret_weapon_sub,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+    )
+    .expect_err("Turret weapon in Fixed-only hardpoint must fail");
+    assert!(matches!(err, DataLoadError::InvalidHullDefinition { .. }));
+
+    // 3. Slot type mismatch: MediumWeapon installed on SmallWeapon hardpoint.
+    let medium_fixed_sub = turret_weapon_sub
+        .replace("slot_type: SmallWeapon", "slot_type: MediumWeapon")
+        .replace("mount_kind: Turret", "mount_kind: Fixed")
+        .replace("swivel_arc_deg: 180.0", "swivel_arc_deg: 10.0");
+    let err = DataRegistry::from_ron_strs(
+        mfgs,
+        fixed_only_hull,
+        &medium_fixed_sub,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+    )
+    .expect_err("MediumWeapon in SmallWeapon hardpoint must fail");
+    assert!(matches!(err, DataLoadError::InvalidHullDefinition { .. }));
+
+    // 4. Fixed weapon in Turret-only hardpoint must fail.
+    let turret_only_hull = fixed_only_hull
+        .replace("allowed_mounts: Fixed", "allowed_mounts: Turret")
+        .replace(
+            r#"submodule_id: "test_turret""#,
+            r#"submodule_id: "test_fixed_s""#,
+        );
+    let small_fixed_sub = medium_fixed_sub
+        .replace("test_turret", "test_fixed_s")
+        .replace("slot_type: MediumWeapon", "slot_type: SmallWeapon");
+    let err = DataRegistry::from_ron_strs(
+        mfgs,
+        &turret_only_hull,
+        &small_fixed_sub,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+    )
+    .expect_err("Fixed weapon in Turret-only hardpoint must fail");
+    assert!(matches!(err, DataLoadError::InvalidHullDefinition { .. }));
+
+    // 5a. Weapon without hardpoint_id must fail.
+    let missing_hp_hull = fixed_only_hull.replace(
+        r#"(submodule_id: "test_turret", grid_pos: (2, 1), hardpoint_id: Some("hp_nose")),"#,
+        r#"(submodule_id: "test_fixed_s", grid_pos: (2, 1)),"#,
+    );
+    let err = DataRegistry::from_ron_strs(
+        mfgs,
+        &missing_hp_hull,
+        &small_fixed_sub,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+    )
+    .expect_err("Weapon factory_loadout without hardpoint_id must fail");
+    assert!(matches!(err, DataLoadError::InvalidHullDefinition { .. }));
+
+    // 5b. Weapon referencing an unknown hardpoint_id must fail.
+    let unknown_hp_hull = fixed_only_hull.replace(
+        r#"(submodule_id: "test_turret", grid_pos: (2, 1), hardpoint_id: Some("hp_nose")),"#,
+        r#"(submodule_id: "test_fixed_s", grid_pos: (2, 1), hardpoint_id: Some("hp_missing")),"#,
+    );
+    let err = DataRegistry::from_ron_strs(
+        mfgs,
+        &unknown_hp_hull,
+        &small_fixed_sub,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+    )
+    .expect_err("Weapon referencing unknown hardpoint_id must fail");
+    assert!(matches!(
+        err,
+        DataLoadError::InvalidHullDefinition { ref reason, .. }
+            if reason.contains("unknown hardpoint")
+    ));
+
+    // 5c. Duplicate hardpoint_id linking (two Weapons bound to the same hardpoint_id) must fail.
+    let duplicate_hp_hull = fixed_only_hull.replace(
+        r#"(submodule_id: "test_turret", grid_pos: (2, 1), hardpoint_id: Some("hp_nose")),"#,
+        r#"(submodule_id: "test_fixed_s", grid_pos: (1, 1), hardpoint_id: Some("hp_nose")),
+                (submodule_id: "test_fixed_s", grid_pos: (2, 1), hardpoint_id: Some("hp_nose")),"#,
+    );
+    let err = DataRegistry::from_ron_strs(
+        mfgs,
+        &duplicate_hp_hull,
+        &small_fixed_sub,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+    )
+    .expect_err("duplicate hardpoint_id linking must fail");
+    assert!(matches!(
+        err,
+        DataLoadError::InvalidHullDefinition { ref reason, .. }
+            if reason.contains("linked by multiple submodules")
+    ));
+
+    // 5d. Non-Weapon submodule specifying a hardpoint_id must fail.
+    let helm_sub = r#"[
+        (
+            id: "test_helm",
+            display_name: "Test Helm",
+            manufacturer_id: "helios_dynamics",
+            category: Helm,
+            footprint: (width: 1, height: 1),
+            power_draw_mw: 1.0,
+        ),
+    ]"#;
+    let non_weapon_hp_hull = fixed_only_hull.replace(
+        r#"(submodule_id: "test_turret", grid_pos: (2, 1), hardpoint_id: Some("hp_nose")),"#,
+        r#"(submodule_id: "test_helm", grid_pos: (2, 1), hardpoint_id: Some("hp_nose")),"#,
+    );
+    let err = DataRegistry::from_ron_strs(
+        mfgs,
+        &non_weapon_hp_hull,
+        helm_sub,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+    )
+    .expect_err("non-Weapon submodule specifying hardpoint_id must fail");
+    assert!(matches!(
+        err,
+        DataLoadError::InvalidHullDefinition { ref reason, .. }
+            if reason.contains("non-Weapon factory_loadout")
+    ));
+
+    // 5e. Weapon linked to a non-weapon hardpoint (MainThruster) must fail.
+    let thruster_hp_hull = fixed_only_hull
+        .replace("slot_type: SmallWeapon", "slot_type: MainThruster")
+        .replace("allowed_mounts: Fixed", "allowed_mounts: Any")
+        .replace(
+            r#"submodule_id: "test_turret""#,
+            r#"submodule_id: "test_fixed_s""#,
+        );
+    let err = DataRegistry::from_ron_strs(
+        mfgs,
+        &thruster_hp_hull,
+        &small_fixed_sub,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+    )
+    .expect_err("Weapon linked to MainThruster hardpoint must fail");
+    assert!(matches!(
+        err,
+        DataLoadError::InvalidHullDefinition { ref reason, .. }
+            if reason.contains("non-weapon hardpoint")
+    ));
+
+    // 6. Negative or > 360 swivel_arc_deg must fail.
+    let bad_swivel_sub =
+        turret_weapon_sub.replace("swivel_arc_deg: 180.0", "swivel_arc_deg: 400.0");
+    let err = DataRegistry::from_ron_strs(
+        mfgs,
+        "[]",
+        &bad_swivel_sub,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+    )
+    .expect_err("swivel_arc_deg > 360 must fail");
+    assert!(matches!(
+        err,
+        DataLoadError::InvalidSubmoduleDefinition { .. }
+    ));
+
+    // 7. LargeWeapon / SpinalWeapon slot sizing compatibility check.
+    assert!(HardpointSlotType::LargeWeapon.accepts_weapon_slot(HardpointSlotType::MediumWeapon));
+    assert!(!HardpointSlotType::LargeWeapon.accepts_weapon_slot(HardpointSlotType::SpinalWeapon));
+    assert!(HardpointSlotType::SpinalWeapon.accepts_weapon_slot(HardpointSlotType::SpinalWeapon));
+    assert!(!HardpointSlotType::SpinalWeapon.accepts_weapon_slot(HardpointSlotType::LargeWeapon));
+}
+
+#[test]
+fn aegis_mule_mk1_and_helios_gladius_mk1_spawn_with_phase2_loadouts_and_ui_renders_cleanly() {
+    let registry = DataRegistry::load_default().expect("load starter catalog");
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, UiPlugin));
+
+    let (mule_entity, gladius_entity) = {
+        let mut id_gen = PersistentIdGenerator::default();
+        let world = app.world_mut();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let (mule, gladius) = {
+            let mut commands = Commands::new(&mut queue, world);
+            let mule = spawn_ship(&mut commands, &registry, "aegis_mule_mk1", &mut id_gen)
+                .expect("aegis_mule_mk1 spawns");
+            let gladius = spawn_ship(&mut commands, &registry, "helios_gladius_mk1", &mut id_gen)
+                .expect("helios_gladius_mk1 spawns");
+            (mule, gladius)
+        };
+        queue.apply(world);
+        (mule, gladius)
+    };
+
+    // Exercise UiPlugin rendering of both hulls (including Helm, FireControl, and Large/Medium/Small hardpoints).
+    app.update();
+
+    let mule_pid = *app.world().get::<PersistentId>(mule_entity).unwrap();
+    let gladius_pid = *app.world().get::<PersistentId>(gladius_entity).unwrap();
+
+    let mule_hull = app.world().get::<ShipHull>(mule_entity).unwrap();
+    assert_eq!(mule_hull.hull_class, HullClass::LightCourier);
+    assert!(
+        mule_hull
+            .hardpoints
+            .iter()
+            .any(|hp| hp.id == "hp_port_cannon" && hp.allowed_mounts == AllowedMountKind::Fixed)
+    );
+    assert!(
+        mule_hull.hardpoints.iter().any(
+            |hp| hp.id == "hp_starboard_cannon" && hp.allowed_mounts == AllowedMountKind::Fixed
+        )
+    );
+    assert!(
+        mule_hull
+            .hardpoints
+            .iter()
+            .any(|hp| hp.id == "hp_dorsal_turret"
+                && hp.allowed_mounts == AllowedMountKind::Turret
+                && (hp.max_swivel_arc_deg - 360.0).abs() < f32::EPSILON)
+    );
+
+    let gladius_hull = app.world().get::<ShipHull>(gladius_entity).unwrap();
+    assert_eq!(gladius_hull.hull_class, HullClass::Gunship);
+    assert!(gladius_hull.mass_tons > mule_hull.mass_tons);
+
+    let mut sub_query = app.world_mut().query::<&Submodule>();
+    let all_subs: Vec<&Submodule> = sub_query.iter(app.world()).collect();
+    assert!(all_subs.iter().all(|s| !s.supports_automation));
+
+    let mule_subs: Vec<&Submodule> = all_subs
+        .iter()
+        .copied()
+        .filter(|s| s.ship_id == mule_pid)
+        .collect();
+    assert!(
+        mule_subs
+            .iter()
+            .any(|s| s.category == SubmoduleCategory::Helm)
+    );
+    assert!(
+        mule_subs
+            .iter()
+            .any(|s| s.category == SubmoduleCategory::FireControl)
+    );
+    assert!(
+        mule_subs
+            .iter()
+            .any(|s| s.category == SubmoduleCategory::Thruster)
+    );
+    assert!(
+        mule_subs
+            .iter()
+            .any(|s| s.category == SubmoduleCategory::Shield)
+    );
+    let mule_weapons: Vec<&Submodule> = mule_subs
+        .iter()
+        .copied()
+        .filter(|s| s.category == SubmoduleCategory::Weapon)
+        .collect();
+    assert_eq!(mule_weapons.len(), 3);
+    assert!(mule_weapons.iter().all(|w| w.hardpoint_id.is_some()));
+
+    let gladius_subs: Vec<&Submodule> = all_subs
+        .iter()
+        .copied()
+        .filter(|s| s.ship_id == gladius_pid)
+        .collect();
+    assert!(
+        gladius_subs
+            .iter()
+            .any(|s| s.category == SubmoduleCategory::Helm)
+    );
+    assert!(
+        gladius_subs
+            .iter()
+            .any(|s| s.category == SubmoduleCategory::FireControl)
+    );
+    let gladius_weapons: Vec<&Submodule> = gladius_subs
+        .iter()
+        .copied()
+        .filter(|s| s.category == SubmoduleCategory::Weapon)
+        .collect();
+    assert_eq!(gladius_weapons.len(), 4);
+    assert!(gladius_weapons.iter().any(|w| {
+        registry
+            .submodule(&w.def_id)
+            .and_then(|d| d.weapon_spec.as_ref())
+            .is_some_and(|spec| {
+                spec.mount_kind == MountKind::Fixed && spec.damage_profile == DamageProfile::Thermal
+            })
+    }));
+    assert!(gladius_weapons.iter().any(|w| {
+        registry
+            .submodule(&w.def_id)
+            .and_then(|d| d.weapon_spec.as_ref())
+            .is_some_and(|spec| spec.weapon_role == WeaponRole::PointDefense)
+    }));
+    let _ = (
+        HardpointSlotType::LargeWeapon,
+        HardpointSlotType::SpinalWeapon,
+    );
 }
 
 #[test]

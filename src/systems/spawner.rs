@@ -142,6 +142,8 @@ pub fn spawn_ship(
                 power_draw_mw: sub_def.power_draw_mw,
                 gas_generation: sub_def.gas_generation.clone(),
                 gas_scrubbing: sub_def.gas_scrubbing.clone(),
+                supports_automation: sub_def.supports_automation,
+                hardpoint_id: entry.hardpoint_id.clone(),
                 active: true,
                 health: 100.0,
             },
@@ -159,6 +161,9 @@ pub fn spawn_ship(
             id: hp.id.clone(),
             slot_type: hp.slot_type,
             grid_pos: hp.grid_pos,
+            mount_facing_deg: hp.mount_facing_deg,
+            max_swivel_arc_deg: hp.max_swivel_arc_deg,
+            allowed_mounts: hp.allowed_mounts,
         })
         .collect();
 

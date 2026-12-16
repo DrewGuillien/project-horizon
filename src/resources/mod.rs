@@ -2,11 +2,15 @@
 
 pub mod catalog;
 
-pub use crate::components::{CrewStatModifiers, HullClass, SubmoduleCategory};
+pub use crate::components::{
+    AllowedMountKind, CrewStatModifiers, DamageProfile, DroneBehavior, HullClass, MountKind,
+    ShieldSpec, SubmoduleCategory, ThrusterSpec, WeaponRole, WeaponSpec,
+};
 pub use catalog::{
-    BrandSynergy, BreathableGasSpec, CrewRecommendation, DataLoadError, DataRegistry,
-    FactoryLoadoutEntry, GasByproductSpec, GasDef, HardpointDef, HullDef, ManufacturerDef,
-    NonMatchingPenalty, SpeciesDef, SubmoduleDef, ToxicGasSpec, validate_asset_path,
+    BrandSynergy, BreathableGasSpec, CrewRecommendation, DataLoadError, DataRegistry, DroneDef,
+    DroneWeaponDef, FactoryLoadoutEntry, GasByproductSpec, GasDef, HardpointDef, HullDef,
+    ManufacturerDef, NonMatchingPenalty, SpeciesDef, SubmoduleDef, ToxicGasSpec,
+    validate_asset_path,
 };
 
 use crate::components::PersistentId;
