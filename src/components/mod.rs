@@ -400,6 +400,7 @@ pub enum CrewOrder {
         y: u16,
     },
     TreatPatient(PersistentId),
+    ManStation(PersistentId),
 }
 
 /// Physical exertion level of a crew member, scaling local O2 consumption.
@@ -543,4 +544,128 @@ pub struct CommodityStock {
     pub production_per_day: f32,
     pub consumption_per_day: f32,
     pub base_price: f32,
+}
+
+/// Authoritative 2D world pose for a ship or space entity (`ADR-006`).
+#[derive(Component, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+#[serde(default)]
+pub struct SpaceTransform {
+    pub x: f64,
+    pub y: f64,
+    pub rotation: f32,
+}
+
+/// Authoritative 2D linear and angular velocity for a ship or space entity (`ADR-006`).
+#[derive(Component, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+#[serde(default)]
+pub struct SpaceVelocity {
+    pub vx: f32,
+    pub vy: f32,
+    pub angular_vel: f32,
+}
+
+/// Attitude control mode during Bezier autopilot execution (`ADR-006`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FacingMode {
+    #[default]
+    FollowTangent,
+    LockTargetBearing(Option<PersistentId>),
+}
+
+/// Single cubic Bezier curve segment with a waypoint target speed (`ADR-006`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+#[serde(default)]
+pub struct BezierSegment {
+    pub p0: [f32; 2],
+    pub c1: [f32; 2],
+    pub c2: [f32; 2],
+    pub p1: [f32; 2],
+    pub target_speed: f32,
+}
+
+impl BezierSegment {
+    /// Evaluates the cubic Bezier curve position at `t` in `[0.0, 1.0]`.
+    pub fn evaluate(&self, t: f32) -> [f32; 2] {
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let u = 1.0 - t;
+        let u2 = u * u;
+        let t2 = t * t;
+        let b0 = u2 * u;
+        let b1 = 3.0 * u2 * t;
+        let b2 = 3.0 * u * t2;
+        let b3 = t2 * t;
+        [
+            b0 * self.p0[0] + b1 * self.c1[0] + b2 * self.c2[0] + b3 * self.p1[0],
+            b0 * self.p0[1] + b1 * self.c1[1] + b2 * self.c2[1] + b3 * self.p1[1],
+        ]
+    }
+
+    /// Evaluates the first derivative `B'(t)` of the cubic Bezier curve at `t` in `[0.0, 1.0]`.
+    pub fn derivative(&self, t: f32) -> [f32; 2] {
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let u = 1.0 - t;
+        let c0 = 3.0 * u * u;
+        let c1 = 6.0 * u * t;
+        let c2 = 3.0 * t * t;
+        [
+            c0 * (self.c1[0] - self.p0[0])
+                + c1 * (self.c2[0] - self.c1[0])
+                + c2 * (self.p1[0] - self.c2[0]),
+            c0 * (self.c1[1] - self.p0[1])
+                + c1 * (self.c2[1] - self.c1[1])
+                + c2 * (self.p1[1] - self.c2[1]),
+        ]
+    }
+
+    /// Approximates the arc length of the Bezier segment using `samples` chords.
+    pub fn approx_arc_length(&self, samples: u16) -> f32 {
+        let steps = samples.max(1);
+        let mut prev = self.p0;
+        let mut len = 0.0_f32;
+        for i in 1..=steps {
+            let t = f32::from(i) / f32::from(steps);
+            let cur = self.evaluate(t);
+            let dx = cur[0] - prev[0];
+            let dy = cur[1] - prev[1];
+            let seg = (dx * dx + dy * dy).sqrt();
+            if seg.is_finite() {
+                len += seg;
+            }
+            prev = cur;
+        }
+        len
+    }
+}
+
+/// Active chained cubic Bezier autopilot flight plan on a ship (`ADR-006`).
+#[derive(Component, Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(default)]
+pub struct BezierFlightPlan {
+    pub segments: Vec<BezierSegment>,
+    pub facing_mode: FacingMode,
+    pub active_segment: u16,
+    pub segment_t: f32,
+}
+
+impl BezierFlightPlan {
+    /// Returns `true` if the flight plan has an active segment remaining to fly.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        usize::from(self.active_segment) < self.segments.len()
+    }
+
+    /// Clears all route segments and resets progress cursors.
+    pub fn clear(&mut self) {
+        self.segments.clear();
+        self.active_segment = 0;
+        self.segment_t = 0.0;
+    }
 }

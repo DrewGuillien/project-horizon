@@ -247,6 +247,7 @@ pub fn format_crew_order_label(order: &CrewOrder) -> String {
         CrewOrder::RepairTile { x, y } => format!("[W] Repair ({x}, {y})"),
         CrewOrder::FightFire { x, y } => format!("[*] Fight Fire ({x}, {y})"),
         CrewOrder::TreatPatient(pid) => format!("[+] Treat Patient #{}", pid.0),
+        CrewOrder::ManStation(pid) => format!("[S] Man Station #{}", pid.0),
     }
 }
 
@@ -406,7 +407,9 @@ pub fn order_visual_spec(order: &CrewOrder) -> Option<OrderVisualSpec> {
             target: GridPos(x, y),
             color: crew_palette::ORDER_FIGHT_FIRE,
         }),
-        CrewOrder::FollowDepartmentStance | CrewOrder::TreatPatient(_) => None,
+        CrewOrder::FollowDepartmentStance
+        | CrewOrder::TreatPatient(_)
+        | CrewOrder::ManStation(_) => None,
     }
 }
 

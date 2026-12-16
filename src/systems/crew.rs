@@ -12,6 +12,9 @@ use crate::systems::atmosphere::{
     step_atmosphere_and_fire, valid_grid_dimensions,
 };
 use crate::systems::power::step_life_support;
+use crate::systems::space_physics::{
+    is_mannable_station, is_submodule_powered_and_intact, is_tile_on_submodule,
+};
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -459,7 +462,9 @@ pub fn compute_crew_order_path_for_species(
     species: Option<&SpeciesDef>,
 ) -> Option<Vec<GridPos>> {
     match *order {
-        CrewOrder::FollowDepartmentStance | CrewOrder::TreatPatient(_) => Some(Vec::new()),
+        CrewOrder::FollowDepartmentStance
+        | CrewOrder::TreatPatient(_)
+        | CrewOrder::ManStation(_) => Some(Vec::new()),
         CrewOrder::MoveToTile { x, y } => {
             grid.get(x, y)?;
             let target = GridPos(x, y);
@@ -481,6 +486,58 @@ pub fn compute_crew_order_path_for_species(
             }
         }
     }
+}
+
+/// Resolves the best walkable tile within `sub`'s footprint and the A* path from `start` to it.
+pub fn resolve_station_target_tile_for_species(
+    grid: &ShipInteriorGrid,
+    start: GridPos,
+    sub: &Submodule,
+    config: &CrewSimConfig,
+    species: Option<&SpeciesDef>,
+) -> Option<(GridPos, Vec<GridPos>)> {
+    valid_grid_dimensions(grid)?;
+    if is_tile_on_submodule(grid, sub, start) {
+        return Some((start, Vec::new()));
+    }
+
+    let end_x = sub
+        .grid_pos
+        .x()
+        .saturating_add(sub.footprint.width)
+        .min(grid.width);
+    let end_y = sub
+        .grid_pos
+        .y()
+        .saturating_add(sub.footprint.height)
+        .min(grid.height);
+
+    let mut best: Option<(u32, GridPos, Vec<GridPos>)> = None;
+    for ty in sub.grid_pos.y()..end_y {
+        for tx in sub.grid_pos.x()..end_x {
+            let candidate = GridPos(tx, ty);
+            if !grid.get(tx, ty).is_some_and(is_tile_walkable) {
+                continue;
+            }
+            let Some((path, cost)) =
+                find_crew_path_with_cost(grid, start, candidate, true, config, species)
+            else {
+                continue;
+            };
+            let replace = match &best {
+                None => true,
+                Some((best_cost, best_goal, _)) => {
+                    (cost, candidate.y(), candidate.x())
+                        < (*best_cost, best_goal.y(), best_goal.x())
+                }
+            };
+            if replace {
+                best = Some((cost, candidate, path));
+            }
+        }
+    }
+
+    best.map(|(_, goal, path)| (goal, path))
 }
 
 /// Computes the deterministic A* path for a `CrewOrder` from `start` on `grid`.
@@ -582,6 +639,7 @@ fn step_crew_order(
     config: &CrewSimConfig,
     species: Option<&SpeciesDef>,
     modifiers: CrewStatModifiers,
+    submodules: &[(&PersistentId, &Submodule)],
 ) {
     match member.current_order {
         CrewOrder::FollowDepartmentStance | CrewOrder::TreatPatient(_) => {
@@ -589,6 +647,44 @@ fn step_crew_order(
             loc.move_progress = 0.0;
             loc.work_progress = 0.0;
             *exertion = CrewExertion::Idle;
+        }
+        CrewOrder::ManStation(station_id) => {
+            loc.work_progress = 0.0;
+            let Some((_, sub)) = submodules
+                .iter()
+                .find(|(pid, s)| **pid == station_id && s.ship_id == loc.ship_id)
+            else {
+                reset_to_idle(member, loc, exertion);
+                return;
+            };
+            if !is_mannable_station(sub.category) || !sub.health.is_finite() || sub.health <= 0.0 {
+                reset_to_idle(member, loc, exertion);
+                return;
+            }
+
+            if !is_tile_on_submodule(grid, sub, loc.tile) {
+                let Some((target, _)) =
+                    resolve_station_target_tile_for_species(grid, loc.tile, sub, config, species)
+                else {
+                    loc.path.clear();
+                    loc.move_progress = 0.0;
+                    *exertion = CrewExertion::Idle;
+                    return;
+                };
+                advance_movement_toward(
+                    grid, loc, exertion, target, false, dt_secs, config, species, modifiers,
+                );
+            }
+
+            if is_tile_on_submodule(grid, sub, loc.tile) {
+                loc.path.clear();
+                loc.move_progress = 0.0;
+                *exertion = if is_submodule_powered_and_intact(grid, sub) {
+                    CrewExertion::Working
+                } else {
+                    CrewExertion::Idle
+                };
+            }
         }
         CrewOrder::MoveToTile { x, y } => {
             loc.work_progress = 0.0;
@@ -832,11 +928,13 @@ pub fn step_crew_o2_and_health(
 }
 
 /// Advances all crew simulation (respiration, byproduct emission, hazard health damage,
-/// and species/trait-scaled order execution) for one deterministic substep on a single ship.
-pub fn step_crew_on_ship(
+/// and species/trait-scaled order execution including station manning) for one deterministic
+/// substep on a single ship.
+pub fn step_crew_on_ship_with_stations(
     grid: &mut ShipInteriorGrid,
     ship_pid: Option<PersistentId>,
     crew: &mut [(&mut CrewMember, &mut CrewLocation, &mut CrewExertion)],
+    submodules: &[(&PersistentId, &Submodule)],
     dt_secs: f32,
     config: &CrewSimConfig,
     species_defs: Option<&HashMap<String, SpeciesDef>>,
@@ -871,12 +969,25 @@ pub fn step_crew_on_ship(
         member.health = member.health.clamp(0.0, max_hp);
 
         step_crew_order(
-            grid, member, loc, exertion, dt_secs, config, species, modifiers,
+            grid, member, loc, exertion, dt_secs, config, species, modifiers, submodules,
         );
         step_crew_respiration_and_health(
             grid, member, loc, **exertion, dt_secs, config, species, modifiers,
         );
     }
+}
+
+/// Advances all crew simulation (respiration, byproduct emission, hazard health damage,
+/// and species/trait-scaled order execution) for one deterministic substep on a single ship.
+pub fn step_crew_on_ship(
+    grid: &mut ShipInteriorGrid,
+    ship_pid: Option<PersistentId>,
+    crew: &mut [(&mut CrewMember, &mut CrewLocation, &mut CrewExertion)],
+    dt_secs: f32,
+    config: &CrewSimConfig,
+    species_defs: Option<&HashMap<String, SpeciesDef>>,
+) {
+    step_crew_on_ship_with_stations(grid, ship_pid, crew, &[], dt_secs, config, species_defs);
 }
 
 /// Unified `FixedUpdate` interior simulation system running Life Support, crew actions/respiration/health,
@@ -889,7 +1000,7 @@ pub fn interior_simulation_system(
     crew_config: Res<CrewSimConfig>,
     registry: Option<Res<DataRegistry>>,
     mut ships: Query<(Option<&PersistentId>, &mut ShipInteriorGrid)>,
-    submodules: Query<&Submodule>,
+    submodules: Query<(&PersistentId, &Submodule)>,
     mut crew_query: Query<(
         &PersistentId,
         &mut CrewMember,
@@ -903,8 +1014,14 @@ pub fn interior_simulation_system(
     let gas_defs = registry.as_deref().map(|r| &r.gases);
     let species_defs = registry.as_deref().map(|r| &r.species);
 
+    let mut subs_by_ship_stations: HashMap<PersistentId, Vec<(&PersistentId, &Submodule)>> =
+        HashMap::new();
     let mut subs_by_ship: HashMap<PersistentId, Vec<&Submodule>> = HashMap::new();
-    for sub in &submodules {
+    for (pid, sub) in &submodules {
+        subs_by_ship_stations
+            .entry(sub.ship_id)
+            .or_default()
+            .push((pid, sub));
         subs_by_ship.entry(sub.ship_id).or_default().push(sub);
     }
 
@@ -914,6 +1031,10 @@ pub fn interior_simulation_system(
     for (ship_pid, mut grid) in &mut ships {
         let ship_subs: &[&Submodule] = ship_pid
             .and_then(|pid| subs_by_ship.get(pid))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let ship_station_subs: &[(&PersistentId, &Submodule)] = ship_pid
+            .and_then(|pid| subs_by_ship_stations.get(pid))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
@@ -929,10 +1050,11 @@ pub fn interior_simulation_system(
 
             for _ in 0..total_steps {
                 step_life_support(&mut grid, Some(*pid), ship_subs, step_dt);
-                step_crew_on_ship(
+                step_crew_on_ship_with_stations(
                     &mut grid,
                     Some(*pid),
                     &mut ship_crew_refs,
+                    ship_station_subs,
                     step_dt,
                     &crew_config,
                     species_defs,
