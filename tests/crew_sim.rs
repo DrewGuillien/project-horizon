@@ -9,7 +9,7 @@ use project_horizon::resources::{
     BreathableGasSpec, DataRegistry, GasByproductSpec, SimClock, SpeciesDef, ToxicGasSpec,
 };
 use project_horizon::systems::{
-    CrewSimConfig, SimPlugin, compute_effective_crew_modifiers, find_crew_path,
+    AssignCrewOrder, CrewSimConfig, SimPlugin, compute_effective_crew_modifiers, find_crew_path,
     find_crew_path_for_species, is_tile_hazardous_for_species, step_crew_o2_and_health,
 };
 use std::collections::{HashMap, HashSet};
@@ -1589,5 +1589,230 @@ fn respiratory_byproduct_emits_gas_onto_occupied_tile_while_alive() {
     assert!(
         (plant_o2_after_death - plant_o2).abs() < 1e-4,
         "incapacitated crew must stop emitting byproduct"
+    );
+}
+
+#[test]
+fn unknown_species_with_max_health_trait_modifier_is_idempotent_across_ticks() {
+    let mut app = setup_headless_sim_app();
+
+    {
+        let mut config = app.world_mut().resource_mut::<CrewSimConfig>();
+        config.trait_modifiers.insert(
+            "robust".to_string(),
+            CrewStatModifiers {
+                max_health_mult: 1.5,
+                ..CrewStatModifiers::default()
+            },
+        );
+        config.trait_modifiers.insert(
+            "agile".to_string(),
+            CrewStatModifiers {
+                move_speed_mult: 1.25,
+                ..CrewStatModifiers::default()
+            },
+        );
+    }
+
+    let ship_pid = PersistentId(9401);
+    let grid = build_test_grid(3, 3, &["###", "#.#", "###"]);
+    app.world_mut().spawn((ship_pid, grid));
+
+    // Unknown species + active max_health_mult != 1.0 trait: must stay 150.0 across ticks, never compound.
+    let boosted = spawn_test_crew_with_species(
+        &mut app,
+        TestCrewSpec {
+            pid: 9402,
+            ship_id: ship_pid,
+            tile: GridPos(1, 1),
+            order: CrewOrder::FollowDepartmentStance,
+            species_id: "unknown_xeno",
+            max_health: 100.0,
+            traits: vec!["robust".to_string()],
+        },
+    );
+
+    // Unknown species + max_health_mult == 1.0: preserves existing member.max_health (140.0).
+    let preserved = spawn_test_crew_with_species(
+        &mut app,
+        TestCrewSpec {
+            pid: 9403,
+            ship_id: ship_pid,
+            tile: GridPos(1, 1),
+            order: CrewOrder::FollowDepartmentStance,
+            species_id: "unknown_xeno",
+            max_health: 140.0,
+            traits: vec!["agile".to_string()],
+        },
+    );
+
+    step_ticks(&mut app, 1);
+    let boosted_after_one = app
+        .world()
+        .get::<CrewMember>(boosted)
+        .expect("boosted crew")
+        .max_health;
+    assert!(
+        (boosted_after_one - 150.0).abs() < 1e-4,
+        "expected 150.0 max_health after 1 tick, got {boosted_after_one}"
+    );
+
+    step_ticks(&mut app, 63);
+    let boosted_after_many = app
+        .world()
+        .get::<CrewMember>(boosted)
+        .expect("boosted crew")
+        .max_health;
+    assert!(
+        (boosted_after_many - 150.0).abs() < 1e-4,
+        "expected idempotent 150.0 max_health after 64 ticks, got {boosted_after_many}"
+    );
+
+    let preserved_after_many = app
+        .world()
+        .get::<CrewMember>(preserved)
+        .expect("preserved crew")
+        .max_health;
+    assert!(
+        (preserved_after_many - 140.0).abs() < 1e-4,
+        "expected preserved 140.0 max_health when max_health_mult == 1.0, got {preserved_after_many}"
+    );
+}
+
+#[test]
+fn find_crew_path_for_species_and_assign_order_detour_around_toxic_gas() {
+    let mut app = setup_headless_sim_app();
+    app.world_mut().resource_mut::<SimClock>().paused = true;
+
+    let human_def = app
+        .world()
+        .resource::<DataRegistry>()
+        .species("human")
+        .expect("human species")
+        .clone();
+
+    {
+        let mut reg = app.world_mut().resource_mut::<DataRegistry>();
+        reg.species.insert(
+            "co2_tolerant".to_string(),
+            SpeciesDef {
+                id: "co2_tolerant".to_string(),
+                display_name: "CO2 Tolerant".to_string(),
+                silhouette_id: "humanoid_standard".to_string(),
+                breathable_gas: Some(BreathableGasSpec {
+                    gas_id: "oxygen".to_string(),
+                    min_safe_pct: 20.0,
+                }),
+                toxic_gases: Vec::new(),
+                respiratory_byproduct: None,
+                modifiers: CrewStatModifiers::default(),
+                default_traits: Vec::new(),
+            },
+        );
+    }
+
+    // 5x5 grid with 3x3 open floor: direct line (1,2)->(2,2)->(3,2) has toxic CO2 at (2,2),
+    // while rows y=1 and y=3 are clean oxygen detours.
+    let ship_pid = PersistentId(9501);
+    let mut grid = build_test_grid(5, 5, &["#####", "#...#", "#...#", "#...#", "#####"]);
+    grid.get_mut(2, 2)
+        .expect("center tile")
+        .set_gas_pct("carbon_dioxide", 25.0);
+
+    let config = CrewSimConfig::default();
+    assert!(is_tile_hazardous_for_species(
+        grid.get(2, 2).expect("center tile"),
+        &config,
+        Some(&human_def)
+    ));
+
+    // Direct pathfinding avoids (2, 2) both when hazards are disallowed and when penalized.
+    let strict_path = find_crew_path_for_species(
+        &grid,
+        GridPos(1, 2),
+        GridPos(3, 2),
+        false,
+        &config,
+        Some(&human_def),
+    )
+    .expect("detour path exists");
+    assert!(
+        !strict_path.contains(&GridPos(2, 2)),
+        "strict species path must avoid toxic CO2 tile (2,2): {strict_path:?}"
+    );
+    assert_eq!(strict_path.last().copied(), Some(GridPos(3, 2)));
+
+    let penalized_path = find_crew_path_for_species(
+        &grid,
+        GridPos(1, 2),
+        GridPos(3, 2),
+        true,
+        &config,
+        Some(&human_def),
+    )
+    .expect("detour path exists");
+    assert!(
+        !penalized_path.contains(&GridPos(2, 2)),
+        "penalized species path must detour around toxic CO2 tile (2,2): {penalized_path:?}"
+    );
+    assert_eq!(penalized_path.len(), 4);
+
+    // AssignCrewOrder on a Human crew member routes around (2,2), while CO2-tolerant goes straight.
+    app.world_mut().spawn((ship_pid, grid));
+    let human_crew = spawn_test_crew_with_species(
+        &mut app,
+        TestCrewSpec {
+            pid: 9502,
+            ship_id: ship_pid,
+            tile: GridPos(1, 2),
+            order: CrewOrder::FollowDepartmentStance,
+            species_id: "human",
+            max_health: 100.0,
+            traits: Vec::new(),
+        },
+    );
+    let tolerant_crew = spawn_test_crew_with_species(
+        &mut app,
+        TestCrewSpec {
+            pid: 9503,
+            ship_id: ship_pid,
+            tile: GridPos(1, 2),
+            order: CrewOrder::FollowDepartmentStance,
+            species_id: "co2_tolerant",
+            max_health: 100.0,
+            traits: Vec::new(),
+        },
+    );
+
+    app.world_mut().write_message(AssignCrewOrder {
+        crew_entity: human_crew,
+        order: CrewOrder::MoveToTile { x: 3, y: 2 },
+    });
+    app.world_mut().write_message(AssignCrewOrder {
+        crew_entity: tolerant_crew,
+        order: CrewOrder::MoveToTile { x: 3, y: 2 },
+    });
+    app.update();
+
+    let human_path = &app
+        .world()
+        .get::<CrewLocation>(human_crew)
+        .expect("human loc")
+        .path;
+    assert!(
+        !human_path.contains(&GridPos(2, 2)),
+        "AssignCrewOrder must detour human around toxic CO2 tile (2,2): {human_path:?}"
+    );
+    assert_eq!(human_path.last().copied(), Some(GridPos(3, 2)));
+
+    let tolerant_path = &app
+        .world()
+        .get::<CrewLocation>(tolerant_crew)
+        .expect("tolerant loc")
+        .path;
+    assert_eq!(
+        tolerant_path,
+        &vec![GridPos(2, 2), GridPos(3, 2)],
+        "CO2-tolerant species should take direct path through (2,2)"
     );
 }

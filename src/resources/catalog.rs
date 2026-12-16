@@ -2,7 +2,7 @@
 
 use crate::components::{
     CrewStatModifiers, GridPos, GridSize, HardpointSlotType, HullClass, MAX_CREW_STAT_MULT,
-    SubmoduleCategory, TileKind,
+    MIN_CREW_NONNEG_MULT, MIN_CREW_POSITIVE_MULT, SubmoduleCategory, TileKind,
 };
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -479,17 +479,16 @@ fn validate_species_modifiers(
         ("max_health_mult", modifiers.max_health_mult, false),
     ];
     for (field, value, allow_zero) in checks {
-        let valid_min = if allow_zero {
-            value >= 0.0
+        let min_bound = if allow_zero {
+            MIN_CREW_NONNEG_MULT
         } else {
-            value > 0.0
+            MIN_CREW_POSITIVE_MULT
         };
-        if !value.is_finite() || !valid_min || value > MAX_CREW_STAT_MULT {
-            let op = if allow_zero { ">=" } else { ">" };
+        if !value.is_finite() || value < min_bound || value > MAX_CREW_STAT_MULT {
             return Err(DataLoadError::InvalidSpeciesDefinition {
                 species_id: species_id.to_string(),
                 reason: format!(
-                    "modifier `{field}` must be finite, {op} 0.0, and <= {MAX_CREW_STAT_MULT}"
+                    "modifier `{field}` must be finite and in [{min_bound}, {MAX_CREW_STAT_MULT}]"
                 ),
             });
         }

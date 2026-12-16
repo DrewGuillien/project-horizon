@@ -615,6 +615,45 @@ fn catalog_validates_species_gas_references_duplicates_and_modifier_bounds() {
         DataLoadError::InvalidSpeciesDefinition { .. }
     ));
 
+    let below_min_pos_mod =
+        VALID_SPECIES_RON.replace("work_rate_mult: 1.0", "work_rate_mult: 0.01");
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+        &below_min_pos_mod,
+    )
+    .expect_err("positive modifier below MIN_CREW_POSITIVE_MULT (0.05) should fail");
+    assert!(matches!(
+        err,
+        DataLoadError::InvalidSpeciesDefinition { .. }
+    ));
+
+    let above_max_mod = VALID_SPECIES_RON.replace("max_health_mult: 1.0", "max_health_mult: 12.0");
+    let err = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+        &above_max_mod,
+    )
+    .expect_err("modifier above MAX_CREW_STAT_MULT should fail");
+    assert!(matches!(
+        err,
+        DataLoadError::InvalidSpeciesDefinition { .. }
+    ));
+
+    let boundary_pos_mod = VALID_SPECIES_RON.replace("work_rate_mult: 1.0", "work_rate_mult: 0.05");
+    DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+        &boundary_pos_mod,
+    )
+    .expect("exact MIN_CREW_POSITIVE_MULT (0.05) should be valid");
+
     let bad_hazard_mod =
         VALID_SPECIES_RON.replace("hazard_damage_mult: 1.0", "hazard_damage_mult: -0.1");
     let err = DataRegistry::from_ron_strs(

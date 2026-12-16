@@ -14,7 +14,7 @@ use project_horizon::ui::{
     CrewHudStatsText, CrewOrderPathSegment, CrewOrderTargetGlyph, CrewSelectionRing,
     CrewStatusHudRoot, DepartmentBadgeShape, HudInputBlocker, MainCamera, OrderGlyphKind,
     SelectedCrewState, TILE_SIZE, UiPlugin, Z_CREW_BADGE, Z_CREW_SELECTION, Z_CREW_TOKEN,
-    Z_ORDER_PATH, Z_ORDER_TARGET, crew_visual_spec, crew_world_position,
+    Z_ORDER_PATH, Z_ORDER_TARGET, crew_palette, crew_visual_spec, crew_world_position,
     format_crew_status_summary, grid_to_local_center, order_for_tile, order_visual_spec,
 };
 use std::collections::HashMap;
@@ -928,4 +928,69 @@ fn order_mode_and_right_click_enforce_living_crew_and_same_ship_guards() {
             order: CrewOrder::MoveToTile { x: 0, y: 0 },
         }]
     );
+}
+
+#[test]
+fn crew_health_ui_normalizes_against_non_100_max_health_and_falls_back_safely() {
+    let mut member = make_crew_member(
+        "Dr. Lira Sato",
+        Department::Medbay,
+        CrewRank::Specialist,
+        75.0,
+    );
+    member.max_health = 150.0;
+
+    let spec = crew_visual_spec(&member);
+    assert!((spec.health_norm - 0.5).abs() < 1e-6);
+    assert_eq!(spec.health_color, crew_palette::HEALTH_WARN);
+    assert!(!spec.downed);
+    let summary = format_crew_status_summary(&member, None);
+    assert!(
+        summary.contains("50% [!] INJURED"),
+        "expected 50% [!] INJURED in summary, got:\n{summary}"
+    );
+
+    // Above 100 HP on a high-health species still computes <100% normalized against max_health.
+    member.health = 120.0;
+    let spec_ok = crew_visual_spec(&member);
+    assert!((spec_ok.health_norm - 0.8).abs() < 1e-6);
+    assert_eq!(spec_ok.health_color, crew_palette::HEALTH_OK);
+    let summary_ok = format_crew_status_summary(&member, None);
+    assert!(
+        summary_ok.contains("80% [OK]"),
+        "expected 80% [OK] in summary, got:\n{summary_ok}"
+    );
+
+    // Non-positive max_health falls back safely to BASE_CREW_MAX_HEALTH (100.0).
+    member.max_health = 0.0;
+    member.health = 50.0;
+    let spec_zero_max = crew_visual_spec(&member);
+    assert!((spec_zero_max.health_norm - 0.5).abs() < 1e-6);
+    assert_eq!(spec_zero_max.health_color, crew_palette::HEALTH_WARN);
+    assert!(!spec_zero_max.downed);
+    assert!(format_crew_status_summary(&member, None).contains("50% [!] INJURED"));
+
+    // Negative / NaN max_health falls back safely to 100.0 without NaN propagation.
+    member.max_health = -10.0;
+    member.health = 20.0;
+    let spec_neg_max = crew_visual_spec(&member);
+    assert!((spec_neg_max.health_norm - 0.2).abs() < 1e-6);
+    assert_eq!(spec_neg_max.health_color, crew_palette::HEALTH_CRIT);
+    assert!(format_crew_status_summary(&member, None).contains("20% [!] CRIT"));
+
+    member.max_health = f32::NAN;
+    member.health = 20.0;
+    let spec_nan_max = crew_visual_spec(&member);
+    assert!((spec_nan_max.health_norm - 0.2).abs() < 1e-6);
+    assert_eq!(spec_nan_max.health_color, crew_palette::HEALTH_CRIT);
+    assert!(format_crew_status_summary(&member, None).contains("20% [!] CRIT"));
+
+    // NaN health clamps safely to 0% DOWN.
+    member.max_health = 150.0;
+    member.health = f32::NAN;
+    let spec_nan_hp = crew_visual_spec(&member);
+    assert_eq!(spec_nan_hp.health_norm, 0.0);
+    assert!(spec_nan_hp.downed);
+    assert_eq!(spec_nan_hp.health_color, crew_palette::HEALTH_CRIT);
+    assert!(format_crew_status_summary(&member, None).contains("0% [X] DOWN"));
 }

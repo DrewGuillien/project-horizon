@@ -148,9 +148,10 @@ pub fn effective_crew_max_health(
     modifiers: CrewStatModifiers,
 ) -> f32 {
     let mods = modifiers.clamped();
-    let base = if species.is_some() {
-        BASE_CREW_MAX_HEALTH
-    } else if member.max_health.is_finite() && member.max_health > 0.0 {
+    let preserve_existing_max =
+        species.is_none() && (mods.max_health_mult - 1.0).abs() <= f32::EPSILON;
+    let base = if preserve_existing_max && member.max_health.is_finite() && member.max_health > 0.0
+    {
         member.max_health
     } else {
         BASE_CREW_MAX_HEALTH
@@ -183,31 +184,25 @@ pub fn is_tile_hazardous_for_species(
         return true;
     }
 
+    let has_nonfinite_gas = |gas_id: &str| tile.gases.get(gas_id).is_some_and(|v| !v.is_finite());
+
     if let Some(spec) = species {
-        if let Some(breathable) = &spec.breathable_gas {
-            let raw_nonfinite = tile
-                .gases
-                .get(&breathable.gas_id)
-                .is_some_and(|v| !v.is_finite());
-            if raw_nonfinite
-                || tile.gas_pct(&breathable.gas_id) < sanitize_pct(breathable.min_safe_pct)
-            {
-                return true;
-            }
+        if let Some(breathable) = &spec.breathable_gas
+            && (has_nonfinite_gas(&breathable.gas_id)
+                || tile.gas_pct(&breathable.gas_id) < sanitize_pct(breathable.min_safe_pct))
+        {
+            return true;
         }
         for toxic in &spec.toxic_gases {
-            let raw_nonfinite = tile
-                .gases
-                .get(&toxic.gas_id)
-                .is_some_and(|v| !v.is_finite());
-            if raw_nonfinite || tile.gas_pct(&toxic.gas_id) > sanitize_pct(toxic.max_safe_pct) {
+            if has_nonfinite_gas(&toxic.gas_id)
+                || tile.gas_pct(&toxic.gas_id) > sanitize_pct(toxic.max_safe_pct)
+            {
                 return true;
             }
         }
         false
     } else {
-        let o2_raw_nonfinite = tile.gases.get("oxygen").is_some_and(|v| !v.is_finite());
-        o2_raw_nonfinite || tile.gas_pct("oxygen") < config.low_o2_threshold_pct
+        has_nonfinite_gas("oxygen") || tile.gas_pct("oxygen") < config.low_o2_threshold_pct
     }
 }
 
