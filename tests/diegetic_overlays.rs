@@ -1,9 +1,10 @@
 use bevy::prelude::*;
+use bevy::time::TimeUpdateStrategy;
 use project_horizon::components::{
     HullClass, PersistentId, ShipHull, ShipInteriorGrid, ShipTile, TileKind,
 };
 use project_horizon::resources::{DataRegistry, GasDef, SimClock, SpeciesDef, ToxicGasSpec};
-use project_horizon::systems::SimPlugin;
+use project_horizon::systems::{SetSimClock, SimPlugin};
 use project_horizon::ui::{
     ConduitState, DiegeticOverlayState, FireIntensityTier, GasHazardTier, OxygenVisualTier,
     RenderedShipRegistry, ShipRenderAssets, ShipVisualRoot, TileVisualSlot, UiPlugin,
@@ -11,6 +12,7 @@ use project_horizon::ui::{
     tile_visual_spec, tile_visual_spec_for_context, venting_chevron_pose,
 };
 use std::collections::HashMap;
+use std::time::Duration;
 
 fn sample_tile(kind: TileKind) -> ShipTile {
     let is_pressurized = matches!(
@@ -583,6 +585,11 @@ fn ui_plugin_overlays_strictly_read_sim_state_without_mutating_tiles_or_clock() 
 fn sim_plugin_and_ui_plugin_end_to_end_reflect_atmosphere_and_power_changes() {
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+        1.0 / 60.0,
+    )));
+    app.update();
+    app.world_mut().write_message(SetSimClock::SetPaused(true));
     app.update();
 
     let (ship_entity, target_idx) = {
