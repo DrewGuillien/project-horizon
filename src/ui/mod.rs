@@ -46,12 +46,13 @@ pub use flight_planner::{
     BezierDragTarget, CameraFollowToggleButton, CameraFollowToggleText, CameraZoomBadgeText,
     ClearFlightPlanButton, FacingModeToggleButton, FacingModeToggleText, FireControlStatusPill,
     FireControlStatusText, FlightPlannerHudRoot, FlightPlannerModeButton, FlightPlannerModeText,
-    FlightPlannerState, FlightSplineContainer, FlightTelemetryText, FlightVisualsRoot,
-    HelmStationStatusPill, HelmStationStatusText, VelocityGhostRoot, WaypointSpeedButton,
-    WaypointSpeedText, adjust_waypoint_speed_command, append_waypoint_command,
-    drag_bezier_handle_command, flight_palette, flight_planner_input_system, next_facing_mode,
-    pick_bezier_handle, remove_waypoint_command, spawn_flight_planner_hud_system, speed_pip_count,
-    sync_flight_planner_hud_system, sync_flight_planner_visuals_system, velocity_ghost_spec,
+    FlightPlannerState, FlightRenderAssets, FlightSplineContainer, FlightTelemetryText,
+    FlightVisualsRoot, HelmStationStatusPill, HelmStationStatusText, VelocityGhostRoot,
+    WaypointSpeedButton, WaypointSpeedText, active_trimmed_segments, adjust_waypoint_speed_command,
+    append_waypoint_command, drag_bezier_handle_command, flight_palette,
+    flight_planner_input_system, next_facing_mode, pick_bezier_handle, remove_waypoint_command,
+    spawn_flight_planner_hud_system, speed_pip_count, sync_flight_planner_hud_system,
+    sync_flight_planner_visuals_system, trim_bezier_segment_from_t, velocity_ghost_spec,
 };
 pub use hud::{
     ClockButtonKind, SimClockBadgeSpec, SimClockButton, SimClockButtonLabel, SimClockElapsedText,
@@ -91,8 +92,8 @@ pub use tile_picker::{
     HudInputBlocker, HudPointerBlockers, SelectedTileState, TileHoverReticle,
     TileInspectorHeaderText, TileInspectorHudRoot, TileInspectorTelemetryText,
     TileSelectionReticle, TileTarget, logical_cursor_to_world_2d, pick_tile_at_world_pos,
-    spawn_tile_inspector_hud_system, sync_tile_inspector_hud_system, sync_tile_reticles_system,
-    tile_pointer_picking_system, world_to_ship_grid_pos,
+    primary_cursor_world_2d, spawn_tile_inspector_hud_system, sync_tile_inspector_hud_system,
+    sync_tile_reticles_system, tile_pointer_picking_system, world_to_ship_grid_pos,
 };
 
 use crate::systems::{
@@ -190,6 +191,7 @@ impl Plugin for UiPlugin {
             .init_resource::<DiegeticOverlayState>()
             .init_resource::<RenderedShipRegistry>()
             .init_resource::<ShipRenderAssets>()
+            .init_resource::<FlightRenderAssets>()
             .init_resource::<CrewRenderAssets>()
             .init_resource::<RenderedCrewRegistry>()
             .init_resource::<SelectedCrewState>()

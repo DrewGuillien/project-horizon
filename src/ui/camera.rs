@@ -130,6 +130,19 @@ impl CameraRig {
     pub fn zoom_mode(&self) -> CameraZoomMode {
         camera_zoom_mode(self.cutaway_alpha)
     }
+
+    /// Toggles `follow_ship`, snapping `target_position` to `ship_pos` when enabled
+    /// or clearing `last_followed_ship_pos` when disabled.
+    pub fn toggle_follow_ship(&mut self, ship_pos: Option<Vec2>) {
+        self.follow_ship = !self.follow_ship;
+        if self.follow_ship {
+            let pos = ship_pos.unwrap_or(Vec2::ZERO);
+            self.target_position = pos;
+            self.last_followed_ship_pos = Some(pos);
+        } else {
+            self.last_followed_ship_pos = None;
+        }
+    }
 }
 
 /// Clamps orthographic zoom scale safely within `[min_scale, max_scale]`, guarding non-finite input.
@@ -354,14 +367,7 @@ pub fn camera_input_system(
     let dev_tile_active = false;
 
     if keys.just_pressed(KeyCode::KeyF) && !dev_tile_active {
-        rig.follow_ship = !rig.follow_ship;
-        if rig.follow_ship {
-            let ship_pos = active_ship_pos.unwrap_or(Vec2::ZERO);
-            rig.target_position = ship_pos;
-            rig.last_followed_ship_pos = Some(ship_pos);
-        } else {
-            rig.last_followed_ship_pos = None;
-        }
+        rig.toggle_follow_ship(active_ship_pos);
     }
 
     if keys.just_pressed(KeyCode::KeyC) || keys.just_pressed(KeyCode::Home) {

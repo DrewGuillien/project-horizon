@@ -20,8 +20,8 @@ use crate::ui::ship_view::{
     resolve_ship_world_transform,
 };
 use crate::ui::tile_picker::{
-    HudInputBlocker, HudPointerBlockers, SelectedTileState, TileTarget, logical_cursor_to_world_2d,
-    pick_tile_at_world_pos,
+    HudInputBlocker, HudPointerBlockers, SelectedTileState, TileTarget, pick_tile_at_world_pos,
+    primary_cursor_world_2d,
 };
 use bevy::ecs::entity::Entities;
 use bevy::picking::hover::Hovered;
@@ -826,6 +826,14 @@ pub fn crew_pointer_picking_system(
         selected_crew.order_mode = false;
     }
 
+    if planner_state
+        .as_deref()
+        .is_some_and(|p| p.planner_mode || p.consumed_escape)
+    {
+        selected_crew.hovered = None;
+        return;
+    }
+
     if keys.just_pressed(KeyCode::Escape) {
         if selected_crew.order_mode {
             selected_crew.order_mode = false;
@@ -858,36 +866,12 @@ pub fn crew_pointer_picking_system(
         }
     }
 
-    if hud_blockers.is_blocked() || planner_state.is_some_and(|p| p.planner_mode) {
+    if hud_blockers.is_blocked() {
         selected_crew.hovered = None;
         return;
     }
 
-    let Ok(window) = windows.single() else {
-        selected_crew.hovered = None;
-        return;
-    };
-    let Some(cursor_logical) = window.cursor_position() else {
-        selected_crew.hovered = None;
-        return;
-    };
-    let Ok((camera, cam_transform, cam_global)) = cameras.single() else {
-        selected_crew.hovered = None;
-        return;
-    };
-
-    let world_pos = camera
-        .viewport_to_world_2d(cam_global, cursor_logical)
-        .ok()
-        .or_else(|| {
-            logical_cursor_to_world_2d(
-                cursor_logical,
-                Vec2::new(window.width(), window.height()),
-                cam_transform.translation.truncate(),
-                rig.current_scale,
-            )
-        });
-    let Some(world_pos) = world_pos else {
+    let Some(world_pos) = primary_cursor_world_2d(&windows, &cameras, &rig) else {
         selected_crew.hovered = None;
         return;
     };

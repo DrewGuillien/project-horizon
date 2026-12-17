@@ -23,15 +23,15 @@ use project_horizon::ui::{
     FlightSplineContainer, HelmStationStatusText, HullExteriorSprite, MainCamera,
     RenderedShipRegistry, SelectedCrewState, SelectedTileState, StationAlertKind,
     SubmoduleVisualRoot, TILE_SIZE, UiPlugin, VelocityGhostRoot, WaypointSpeedButton,
-    adjust_waypoint_speed_command, append_waypoint_command, bevy_asset_path,
-    classify_station_alert, crew_world_position, deterministic_star_spec,
+    active_trimmed_segments, adjust_waypoint_speed_command, append_waypoint_command,
+    bevy_asset_path, classify_station_alert, crew_world_position, deterministic_star_spec,
     drag_bezier_handle_command, grid_to_local_center, hull_sprite_size, next_facing_mode,
     order_for_tile_with_stations, order_visual_spec_with_target, pick_bezier_handle,
     remove_waypoint_command, snap_grid_origin, speed_pip_count, velocity_ghost_spec,
     world_to_ship_grid_pos, wrap_backdrop_coord,
 };
 #[cfg(feature = "dev-tools")]
-use project_horizon::ui::{DevHullSwitchButton, DevHullSwitchButtonText};
+use project_horizon::ui::{DevHullSwitchButton, DevHullSwitchButtonText, TileTarget};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
@@ -1006,11 +1006,12 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
     let vel = *app.world().get::<SpaceVelocity>(ship_entity).unwrap();
     assert!((vel.vx * vel.vx + vel.vy * vel.vy).sqrt() > 10.0);
 
-    let ghost_root = *app
+    let ghost_root = app
         .world_mut()
         .query::<&VelocityGhostRoot>()
         .single(app.world())
-        .unwrap();
+        .unwrap()
+        .clone();
     assert_eq!(
         *app.world().get::<Visibility>(ghost_root.shaft).unwrap(),
         Visibility::Inherited
@@ -1018,6 +1019,16 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
     assert_eq!(
         *app.world().get::<Visibility>(ghost_root.arrowhead).unwrap(),
         Visibility::Inherited
+    );
+
+    // Escape while planner_mode == true closes planner mode without deselecting active crew.
+    app.world_mut().resource_mut::<SelectedCrewState>().selected = Some(helm_crew);
+    assert!(app.world().resource::<FlightPlannerState>().planner_mode);
+    tap_key(&mut app, KeyCode::Escape);
+    assert!(!app.world().resource::<FlightPlannerState>().planner_mode);
+    assert_eq!(
+        app.world().resource::<SelectedCrewState>().selected,
+        Some(helm_crew)
     );
 
     // Clear route via ClearFlightPlanButton -> emits ClearBezierFlightPlan and clears plan cleanly.
@@ -1035,6 +1046,194 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
             .unwrap()
             .is_active()
     );
+
+    // 3. Multi-segment editing during active 16x flight when active_segment > 0 && segment_t > 0.4:
+    //    multi-frame drag stays locked, append rebases selection, speed adjustment & trim preserve
+    //    forward curve progress without snapping the ship backward.
+    app.world_mut().write_message(SetSimClock::SetPaused(true));
+    app.update();
+    tap_key(&mut app, KeyCode::KeyN);
+    assert!(app.world().resource::<FlightPlannerState>().planner_mode);
+
+    let tf_now = *app.world().get::<SpaceTransform>(ship_entity).unwrap();
+    let base = Vec2::new(tf_now.x as f32, tf_now.y as f32);
+    for offset in [
+        Vec2::new(220.0, 0.0),
+        Vec2::new(520.0, 0.0),
+        Vec2::new(840.0, 0.0),
+        Vec2::new(1180.0, 40.0),
+    ] {
+        move_camera_and_cursor_to_world(&mut app, base + offset);
+        click_mouse_button(&mut app, MouseButton::Left);
+    }
+    assert_eq!(
+        app.world()
+            .get::<BezierFlightPlan>(ship_entity)
+            .unwrap()
+            .segments
+            .len(),
+        4
+    );
+
+    app.world_mut().write_message(SetSimClock::SetSpeed {
+        multiplier: 16,
+        unpause: true,
+    });
+    let advance_until_mid_next_seg = |app: &mut App| {
+        for _ in 0..240 {
+            app.update();
+            let p = app.world().get::<BezierFlightPlan>(ship_entity).unwrap();
+            if p.active_segment >= 1 && p.segment_t > 0.4 {
+                return true;
+            }
+        }
+        false
+    };
+    // Unfollow camera so cursor-pinned world edits stay steady while the ship keeps moving at 16x.
+    app.world_mut().resource_mut::<CameraRig>().follow_ship = false;
+    assert!(
+        advance_until_mid_next_seg(&mut app),
+        "ship should advance into active_segment >= 1 && segment_t > 0.4"
+    );
+
+    // 3a. Multi-frame drag while active_segment > 0 && segment_t > 0.4.
+    let plan_before_drag = app
+        .world()
+        .get::<BezierFlightPlan>(ship_entity)
+        .unwrap()
+        .clone();
+    let start_pos = *app.world().get::<SpaceTransform>(ship_entity).unwrap();
+    let trimmed_before_drag = active_trimmed_segments(&plan_before_drag);
+    let active_seg_idx = usize::from(plan_before_drag.active_segment);
+    let orig_c2 = Vec2::from_array(plan_before_drag.segments[active_seg_idx].c2);
+    let drag_mid = orig_c2 + Vec2::new(0.0, 40.0);
+    let drag_end = orig_c2 + Vec2::new(0.0, 80.0);
+
+    move_camera_and_cursor_to_world(&mut app, orig_c2);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Left);
+    app.update();
+    assert_eq!(
+        app.world().resource::<FlightPlannerState>().active_drag,
+        Some(BezierDragTarget::Control2(0))
+    );
+    assert_eq!(
+        app.world()
+            .resource::<FlightPlannerState>()
+            .selected_waypoint,
+        Some(0)
+    );
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear_just_pressed(MouseButton::Left);
+
+    // Frame 2 & 3 of active drag while simulation continues advancing.
+    move_camera_and_cursor_to_world(&mut app, drag_mid);
+    app.update();
+    assert_eq!(
+        app.world().resource::<FlightPlannerState>().active_drag,
+        Some(BezierDragTarget::Control2(0)),
+        "drag must stay locked on frame 2 after active_segment resets to 0"
+    );
+    move_camera_and_cursor_to_world(&mut app, drag_end);
+    app.update();
+    assert_eq!(
+        app.world().resource::<FlightPlannerState>().active_drag,
+        Some(BezierDragTarget::Control2(0))
+    );
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .release(MouseButton::Left);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear();
+    assert!(
+        app.world()
+            .resource::<FlightPlannerState>()
+            .active_drag
+            .is_none()
+    );
+
+    let plan_after_drag = app
+        .world()
+        .get::<BezierFlightPlan>(ship_entity)
+        .unwrap()
+        .clone();
+    let pos_after_drag = *app.world().get::<SpaceTransform>(ship_entity).unwrap();
+    assert!(pos_after_drag.x > start_pos.x);
+    assert!(
+        plan_after_drag.segments[0].p0[0] >= trimmed_before_drag[0].p0[0] - 1.0,
+        "trimmed p0 should preserve forward curve progress instead of snapping back"
+    );
+    assert!((Vec2::from_array(plan_after_drag.segments[0].c2) - drag_end).length() < 1e-2);
+
+    // 3b. Append a waypoint while active_segment >= 1 && segment_t > 0.4.
+    assert!(advance_until_mid_next_seg(&mut app));
+    let plan_before_append = app
+        .world()
+        .get::<BezierFlightPlan>(ship_entity)
+        .unwrap()
+        .clone();
+    let trimmed_before_append = active_trimmed_segments(&plan_before_append);
+    let pos_before_append = *app.world().get::<SpaceTransform>(ship_entity).unwrap();
+
+    move_camera_and_cursor_to_world(&mut app, base + Vec2::new(1520.0, 90.0));
+    click_mouse_button(&mut app, MouseButton::Left);
+
+    let plan_after_append = app
+        .world()
+        .get::<BezierFlightPlan>(ship_entity)
+        .unwrap()
+        .clone();
+    let pos_after_append = *app.world().get::<SpaceTransform>(ship_entity).unwrap();
+    assert_eq!(
+        plan_after_append.segments.len(),
+        trimmed_before_append.len() + 1
+    );
+    assert_eq!(
+        app.world()
+            .resource::<FlightPlannerState>()
+            .selected_waypoint,
+        Some(plan_after_append.segments.len() - 1)
+    );
+    assert!(pos_after_append.x > pos_before_append.x);
+    assert!(plan_after_append.segments[0].p0[0] >= trimmed_before_append[0].p0[0] - 1.0);
+
+    // 3c. Adjust waypoint speed while active_segment >= 1 && segment_t > 0.4.
+    assert!(advance_until_mid_next_seg(&mut app));
+    let plan_before_speed = app
+        .world()
+        .get::<BezierFlightPlan>(ship_entity)
+        .unwrap()
+        .clone();
+    let trimmed_before_speed = active_trimmed_segments(&plan_before_speed);
+    let pos_before_speed = *app.world().get::<SpaceTransform>(ship_entity).unwrap();
+    let expected_speed = trimmed_before_speed.last().unwrap().target_speed + 20.0;
+    app.world_mut()
+        .resource_mut::<FlightPlannerState>()
+        .selected_waypoint = Some(trimmed_before_speed.len() - 1);
+
+    let spd_plus = app
+        .world_mut()
+        .query::<(Entity, &WaypointSpeedButton)>()
+        .iter(app.world())
+        .find_map(|(e, b)| (b.delta > 0.0).then_some(e))
+        .unwrap();
+    app.world_mut().trigger(Activate { entity: spd_plus });
+    app.update();
+
+    let plan_after_speed = app
+        .world()
+        .get::<BezierFlightPlan>(ship_entity)
+        .unwrap()
+        .clone();
+    let pos_after_speed = *app.world().get::<SpaceTransform>(ship_entity).unwrap();
+    assert!(pos_after_speed.x > pos_before_speed.x);
+    assert!(plan_after_speed.segments[0].p0[0] >= trimmed_before_speed[0].p0[0] - 1.0);
+    assert!((plan_after_speed.segments.last().unwrap().target_speed - expected_speed).abs() < 1e-3);
     let _ = grid;
 }
 
@@ -1043,14 +1242,31 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
 fn dev_tools_hull_switcher_swaps_between_mule_and_gladius_cleanly() {
     let mut app = setup_paused_sim_ui_app();
 
-    let initial_hull = app
-        .world_mut()
-        .query::<&ShipHull>()
-        .single(app.world())
-        .unwrap()
-        .hull_id
-        .clone();
+    let (initial_ship, initial_hull) = {
+        let mut q = app.world_mut().query::<(Entity, &ShipHull)>();
+        let (e, h) = q.single(app.world()).unwrap();
+        (e, h.hull_id.clone())
+    };
     assert_eq!(initial_hull, "aegis_mule_mk1");
+
+    // Seed stale tile selection and flight planner state before switching hulls.
+    let valid_tile = TileTarget {
+        ship_entity: initial_ship,
+        pos: GridPos(2, 2),
+    };
+    {
+        let mut tile_state = app.world_mut().resource_mut::<SelectedTileState>();
+        tile_state.selected = Some(valid_tile);
+        tile_state.hovered = Some(valid_tile);
+    }
+    {
+        let mut planner = app.world_mut().resource_mut::<FlightPlannerState>();
+        planner.planner_mode = true;
+        planner.tracked_ship = Some(initial_ship);
+        planner.selected_waypoint = Some(0);
+        planner.hovered_handle = Some(BezierDragTarget::Endpoint(0));
+        planner.active_drag = Some(BezierDragTarget::Control2(0));
+    }
 
     let gladius_btn = app
         .world_mut()
@@ -1071,13 +1287,26 @@ fn dev_tools_hull_switcher_swaps_between_mule_and_gladius_cleanly() {
     );
 
     // Ship and visuals updated to Helios Gladius Mk.I (12x7).
-    let (new_hull, new_grid) = {
-        let mut q = app.world_mut().query::<(&ShipHull, &ShipInteriorGrid)>();
-        let (h, g) = q.single(app.world()).unwrap();
-        (h.hull_id.clone(), (g.width, g.height))
+    let (new_ship, new_hull, new_grid) = {
+        let mut q = app
+            .world_mut()
+            .query::<(Entity, &ShipHull, &ShipInteriorGrid)>();
+        let (e, h, g) = q.single(app.world()).unwrap();
+        (e, h.hull_id.clone(), (g.width, g.height))
     };
+    assert_ne!(new_ship, initial_ship);
     assert_eq!(new_hull, "helios_gladius_mk1");
     assert_eq!(new_grid, (12, 7));
+
+    // Stale tile selection and flight planner handles/waypoints cleaned up cleanly on hull swap.
+    let tile_state = app.world().resource::<SelectedTileState>();
+    assert!(tile_state.selected.is_none());
+    assert!(tile_state.hovered.is_none());
+    let planner = app.world().resource::<FlightPlannerState>();
+    assert_eq!(planner.tracked_ship, Some(new_ship));
+    assert!(planner.selected_waypoint.is_none());
+    assert!(planner.hovered_handle.is_none());
+    assert!(planner.active_drag.is_none());
 
     let sprite_path = app
         .world_mut()

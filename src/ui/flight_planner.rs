@@ -20,7 +20,7 @@ use crate::ui::ship_view::{
     ShipRenderAssets, StationAlertKind, StationBadgeSpec, classify_station_alert,
     resolve_ship_world_transform,
 };
-use crate::ui::tile_picker::{HudInputBlocker, HudPointerBlockers, logical_cursor_to_world_2d};
+use crate::ui::tile_picker::{HudInputBlocker, HudPointerBlockers, primary_cursor_world_2d};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::text::{FontSize, FontWeight};
@@ -74,6 +74,24 @@ impl BezierDragTarget {
             Self::Endpoint(i) | Self::Control1(i) | Self::Control2(i) => i,
         }
     }
+
+    /// Rebases a `plan.segments` index into `0..remaining` relative to `start_idx`.
+    pub const fn rebase(self, start_idx: usize) -> Self {
+        match self {
+            Self::Endpoint(i) => Self::Endpoint(i.saturating_sub(start_idx)),
+            Self::Control1(i) => Self::Control1(i.saturating_sub(start_idx)),
+            Self::Control2(i) => Self::Control2(i.saturating_sub(start_idx)),
+        }
+    }
+
+    /// Offsets a rebased index back into `plan.segments` by `start_idx`.
+    pub const fn offset(self, start_idx: usize) -> Self {
+        match self {
+            Self::Endpoint(i) => Self::Endpoint(i.saturating_add(start_idx)),
+            Self::Control1(i) => Self::Control1(i.saturating_add(start_idx)),
+            Self::Control2(i) => Self::Control2(i.saturating_add(start_idx)),
+        }
+    }
 }
 
 /// Presentation-only state for the interactive Bezier Flight Planner.
@@ -81,11 +99,16 @@ impl BezierDragTarget {
 pub struct FlightPlannerState {
     pub planner_mode: bool,
     pub default_target_speed: f32,
+    /// Selected waypoint index rebased to `0..remaining_segments` (relative to `plan.active_segment`).
     pub selected_waypoint: Option<usize>,
+    /// Hovered handle rebased to `0..remaining_segments` (relative to `plan.active_segment`).
     pub hovered_handle: Option<BezierDragTarget>,
+    /// Active drag handle rebased to `0..remaining_segments` (relative to `plan.active_segment`).
     pub active_drag: Option<BezierDragTarget>,
     pub desired_facing_mode: FacingMode,
     pub tracked_ship: Option<Entity>,
+    /// Set for one frame when `Escape` exits/cancels flight planner mode so crew picking skips it.
+    pub consumed_escape: bool,
 }
 
 impl Default for FlightPlannerState {
@@ -98,6 +121,19 @@ impl Default for FlightPlannerState {
             active_drag: None,
             desired_facing_mode: FacingMode::FollowTangent,
             tracked_ship: None,
+            consumed_escape: false,
+        }
+    }
+}
+
+impl FlightPlannerState {
+    /// Updates `tracked_ship` and resets stale waypoint/handle references when the active ship changes.
+    pub fn sync_tracked_ship(&mut self, ship: Option<Entity>) {
+        if self.tracked_ship != ship {
+            self.tracked_ship = ship;
+            self.active_drag = None;
+            self.hovered_handle = None;
+            self.selected_waypoint = None;
         }
     }
 }
@@ -234,8 +270,53 @@ fn sanitize_speed(speed: f32) -> f32 {
     }
 }
 
+#[inline]
+fn lerp_pt(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+/// Subdivides a cubic `BezierSegment` at `t` via de Casteljau's algorithm, returning the
+/// exact forward tail `[t..1]` so mid-segment edits never snap the route start behind the ship.
+pub fn trim_bezier_segment_from_t(seg: &BezierSegment, t: f32) -> BezierSegment {
+    let t = if t.is_finite() {
+        t.clamp(0.0, 0.95)
+    } else {
+        0.0
+    };
+    if t <= 0.01 {
+        return *seg;
+    }
+    let q0 = lerp_pt(seg.p0, seg.c1, t);
+    let q1 = lerp_pt(seg.c1, seg.c2, t);
+    let q2 = lerp_pt(seg.c2, seg.p1, t);
+    let r0 = lerp_pt(q0, q1, t);
+    let r1 = lerp_pt(q1, q2, t);
+    let s0 = lerp_pt(r0, r1, t);
+    BezierSegment {
+        p0: s0,
+        c1: r1,
+        c2: q2,
+        p1: seg.p1,
+        target_speed: seg.target_speed,
+    }
+}
+
+/// Extracts `plan.segments[active_segment..]` and trims `segs[0]` at `plan.segment_t`
+/// so editing during `1x`–`16x` flight preserves forward progress along the active segment.
+pub fn active_trimmed_segments(plan: &BezierFlightPlan) -> Vec<BezierSegment> {
+    let start_idx = usize::from(plan.active_segment);
+    if start_idx >= plan.segments.len() {
+        return Vec::new();
+    }
+    let mut segs = plan.segments[start_idx..].to_vec();
+    if plan.segment_t.is_finite() && plan.segment_t > 0.01 {
+        segs[0] = trim_bezier_segment_from_t(&segs[0], plan.segment_t);
+    }
+    segs
+}
+
 /// Builds a `SetBezierFlightPlan` command appending `waypoint_pos` while preserving existing
-/// dragged control handles on active segments.
+/// dragged control handles and mid-segment forward progress on active segments.
 pub fn append_waypoint_command(
     ship_entity: Entity,
     ship_tf: &SpaceTransform,
@@ -248,7 +329,8 @@ pub fn append_waypoint_command(
     let clamped_speed = sanitize_speed(target_speed);
     let wp = [waypoint_pos.x, waypoint_pos.y];
 
-    if !plan.is_active() {
+    let mut segs = active_trimmed_segments(plan);
+    if segs.is_empty() {
         return SetBezierFlightPlan::from_waypoints(
             ship_entity,
             vec![BezierWaypoint {
@@ -259,8 +341,6 @@ pub fn append_waypoint_command(
         );
     }
 
-    let start_idx = usize::from(plan.active_segment);
-    let mut segs: Vec<BezierSegment> = plan.segments[start_idx..].to_vec();
     if let Some(last) = segs.last() {
         let p0 = last.p1;
         let chord = Vec2::new(wp[0] - p0[0], wp[1] - p0[1]);
@@ -290,7 +370,7 @@ pub fn append_waypoint_command(
 }
 
 /// Builds a `SetBezierFlightPlan` command reflecting a dragged Bezier endpoint or control handle,
-/// preserving `C1` velocity-tangent entry and joint continuity.
+/// preserving `C1` velocity-tangent entry, joint continuity, and mid-segment forward progress.
 pub fn drag_bezier_handle_command(
     ship_entity: Entity,
     ship_tf: &SpaceTransform,
@@ -311,7 +391,7 @@ pub fn drag_bezier_handle_command(
     }
 
     let rel = target_idx - start_idx;
-    let mut segs = plan.segments[start_idx..].to_vec();
+    let mut segs = active_trimmed_segments(plan);
     let new_pt = [new_world_pos.x, new_world_pos.y];
 
     match target {
@@ -331,7 +411,7 @@ pub fn drag_bezier_handle_command(
         }
         BezierDragTarget::Control1(_) => {
             if rel == 0 {
-                // Keep C1 velocity-tangent entry direction locked; adjust handle length cleanly.
+                // Keep C1 velocity-tangent entry direction locked from trimmed p0; adjust handle length.
                 let vel = Vec2::new(ship_vel.vx, ship_vel.vy);
                 let dir = if vel.length_squared() > 1e-4 {
                     vel.normalize()
@@ -361,8 +441,8 @@ pub fn drag_bezier_handle_command(
     ))
 }
 
-/// Removes the waypoint at `seg_idx`, returning either an updated `SetBezierFlightPlan` or
-/// `ClearBezierFlightPlan` if no segments remain.
+/// Removes the waypoint at `seg_idx`, returning either an updated `SetBezierFlightPlan`
+/// (preserving forward progress) or `ClearBezierFlightPlan` if no segments remain.
 pub fn remove_waypoint_command(
     ship_entity: Entity,
     plan: &BezierFlightPlan,
@@ -377,7 +457,7 @@ pub fn remove_waypoint_command(
         return None;
     }
     let rel = seg_idx - start_idx;
-    let mut segs = plan.segments[start_idx..].to_vec();
+    let mut segs = active_trimmed_segments(plan);
     if segs.len() <= 1 {
         return Some(Err(ClearBezierFlightPlan { ship_entity }));
     }
@@ -392,7 +472,7 @@ pub fn remove_waypoint_command(
     )))
 }
 
-/// Adjusts the target speed of `seg_idx` (or the last active segment) and emits `SetBezierFlightPlan`.
+/// Adjusts the target speed of `seg_idx` and emits `SetBezierFlightPlan` preserving forward progress.
 pub fn adjust_waypoint_speed_command(
     ship_entity: Entity,
     plan: &BezierFlightPlan,
@@ -408,7 +488,7 @@ pub fn adjust_waypoint_speed_command(
         return None;
     }
     let rel = seg_idx - start_idx;
-    let mut segs = plan.segments[start_idx..].to_vec();
+    let mut segs = active_trimmed_segments(plan);
     segs[rel].target_speed = sanitize_speed(segs[rel].target_speed + delta_speed);
     Some(SetBezierFlightPlan::from_segments(
         ship_entity,
@@ -417,17 +497,64 @@ pub fn adjust_waypoint_speed_command(
     ))
 }
 
+/// Shared procedural `ColorMaterial` cache for Bezier splines, handles, glyphs, and velocity ghost.
+#[derive(Resource, Clone)]
+pub struct FlightRenderAssets {
+    pub spline_active_mat: Handle<ColorMaterial>,
+    pub spline_next_mat: Handle<ColorMaterial>,
+    pub handle_arm_mat: Handle<ColorMaterial>,
+    pub control_handle_mat: Handle<ColorMaterial>,
+    pub handle_highlight_mat: Handle<ColorMaterial>,
+    pub waypoint_node_mat: Handle<ColorMaterial>,
+    pub facing_tangent_mat: Handle<ColorMaterial>,
+    pub facing_lock_mat: Handle<ColorMaterial>,
+    pub speed_pip_track_mat: Handle<ColorMaterial>,
+    pub velocity_ghost_normal_mat: Handle<ColorMaterial>,
+    pub velocity_ghost_drift_mat: Handle<ColorMaterial>,
+}
+
+impl FromWorld for FlightRenderAssets {
+    fn from_world(world: &mut World) -> Self {
+        let mut materials = world.resource_mut::<Assets<ColorMaterial>>();
+        Self {
+            spline_active_mat: materials
+                .add(ColorMaterial::from_color(flight_palette::SPLINE_ACTIVE)),
+            spline_next_mat: materials.add(ColorMaterial::from_color(flight_palette::SPLINE_NEXT)),
+            handle_arm_mat: materials.add(ColorMaterial::from_color(flight_palette::HANDLE_ARM)),
+            control_handle_mat: materials
+                .add(ColorMaterial::from_color(flight_palette::CONTROL_HANDLE)),
+            handle_highlight_mat: materials
+                .add(ColorMaterial::from_color(flight_palette::HANDLE_HIGHLIGHT)),
+            waypoint_node_mat: materials
+                .add(ColorMaterial::from_color(flight_palette::WAYPOINT_NODE)),
+            facing_tangent_mat: materials
+                .add(ColorMaterial::from_color(flight_palette::FACING_TANGENT)),
+            facing_lock_mat: materials.add(ColorMaterial::from_color(flight_palette::FACING_LOCK)),
+            speed_pip_track_mat: materials
+                .add(ColorMaterial::from_color(flight_palette::SPEED_PIP_TRACK)),
+            velocity_ghost_normal_mat: materials
+                .add(ColorMaterial::from_color(flight_palette::VELOCITY_GHOST)),
+            velocity_ghost_drift_mat: materials.add(ColorMaterial::from_color(
+                flight_palette::VELOCITY_GHOST_DRIFT,
+            )),
+        }
+    }
+}
+
 #[derive(Component, Debug, Clone, Copy)]
 pub struct FlightVisualsRoot;
 
 #[derive(Component, Debug, Clone, Copy)]
 pub struct FlightSplineContainer;
 
-#[derive(Component, Debug, Clone, Copy)]
+#[derive(Component, Debug, Clone)]
 pub struct VelocityGhostRoot {
     pub shaft: Entity,
     pub arrowhead: Entity,
     pub drift_marker: Entity,
+    pub normal_mat: Handle<ColorMaterial>,
+    pub drift_mat: Handle<ColorMaterial>,
+    pub is_drifting: bool,
 }
 
 #[derive(Resource, Default, Debug)]
@@ -533,28 +660,24 @@ pub fn flight_planner_input_system(
     mut set_writer: MessageWriter<SetBezierFlightPlan>,
     mut clear_writer: MessageWriter<ClearBezierFlightPlan>,
 ) {
+    planner_state.consumed_escape = false;
+
     let active_ship = ships.iter().next();
     let Some((ship_entity, ship_tf, ship_vel, plan, target_state)) = active_ship else {
-        planner_state.tracked_ship = None;
-        planner_state.active_drag = None;
-        planner_state.hovered_handle = None;
-        planner_state.selected_waypoint = None;
+        planner_state.sync_tracked_ship(None);
         return;
     };
 
-    if planner_state.tracked_ship != Some(ship_entity) {
-        planner_state.tracked_ship = Some(ship_entity);
-        planner_state.active_drag = None;
-        planner_state.hovered_handle = None;
-        planner_state.selected_waypoint = None;
-    }
+    planner_state.sync_tracked_ship(Some(ship_entity));
 
+    let start_idx = usize::from(plan.active_segment);
+    let remaining_len = plan.segments.len().saturating_sub(start_idx);
     if plan.is_active() {
         planner_state.desired_facing_mode = plan.facing_mode;
         if let Some(sel) = planner_state.selected_waypoint
-            && (sel < usize::from(plan.active_segment) || sel >= plan.segments.len())
+            && sel >= remaining_len
         {
-            planner_state.selected_waypoint = Some(plan.segments.len() - 1);
+            planner_state.selected_waypoint = Some(remaining_len.saturating_sub(1));
         }
     } else {
         planner_state.selected_waypoint = None;
@@ -570,6 +693,7 @@ pub fn flight_planner_input_system(
     }
 
     if keys.just_pressed(KeyCode::Escape) && planner_state.planner_mode {
+        planner_state.consumed_escape = true;
         if planner_state.active_drag.is_some() {
             planner_state.active_drag = None;
         } else {
@@ -593,38 +717,14 @@ pub fn flight_planner_input_system(
         return;
     }
 
-    let Ok(window) = windows.single() else {
-        planner_state.hovered_handle = None;
-        return;
-    };
-    let Some(cursor_logical) = window.cursor_position() else {
-        planner_state.hovered_handle = None;
-        return;
-    };
-    let Ok((camera, cam_transform, cam_global)) = cameras.single() else {
-        planner_state.hovered_handle = None;
-        return;
-    };
-
-    let Some(world_pos) = camera
-        .viewport_to_world_2d(cam_global, cursor_logical)
-        .ok()
-        .or_else(|| {
-            logical_cursor_to_world_2d(
-                cursor_logical,
-                Vec2::new(window.width(), window.height()),
-                cam_transform.translation.truncate(),
-                rig.current_scale,
-            )
-        })
-    else {
+    let Some(world_pos) = primary_cursor_world_2d(&windows, &cameras, &rig) else {
         planner_state.hovered_handle = None;
         return;
     };
 
     let pick_radius = 18.0 * rig.current_scale.clamp(0.65, 3.5);
-    let hovered = pick_bezier_handle(world_pos, plan, pick_radius);
-    planner_state.hovered_handle = hovered;
+    let raw_hovered = pick_bezier_handle(world_pos, plan, pick_radius);
+    planner_state.hovered_handle = raw_hovered.map(|h| h.rebase(start_idx));
 
     let selected_target = target_state.and_then(|t| t.selected_target);
     let effective_facing = match planner_state.desired_facing_mode {
@@ -633,9 +733,20 @@ pub fn flight_planner_input_system(
     };
 
     if mouse_buttons.just_pressed(MouseButton::Left) {
-        if let Some(handle) = hovered {
-            planner_state.active_drag = Some(handle);
-            planner_state.selected_waypoint = Some(handle.segment_index());
+        if let Some(raw_handle) = raw_hovered {
+            let rebased = raw_handle.rebase(start_idx);
+            planner_state.active_drag = Some(rebased);
+            planner_state.selected_waypoint = Some(rebased.segment_index());
+            if start_idx > 0 || (plan.segment_t.is_finite() && plan.segment_t > 0.01) {
+                let trimmed = active_trimmed_segments(plan);
+                if !trimmed.is_empty() {
+                    set_writer.write(SetBezierFlightPlan::from_segments(
+                        ship_entity,
+                        trimmed,
+                        effective_facing,
+                    ));
+                }
+            }
         } else {
             let cmd = append_waypoint_command(
                 ship_entity,
@@ -646,12 +757,7 @@ pub fn flight_planner_input_system(
                 planner_state.default_target_speed,
                 effective_facing,
             );
-            let next_wp_idx = if plan.is_active() {
-                plan.segments.len()
-            } else {
-                0
-            };
-            planner_state.selected_waypoint = Some(next_wp_idx);
+            planner_state.selected_waypoint = Some(remaining_len);
             set_writer.write(cmd);
         }
     } else if mouse_buttons.pressed(MouseButton::Left)
@@ -661,7 +767,7 @@ pub fn flight_planner_input_system(
             ship_tf,
             ship_vel,
             plan,
-            drag_target,
+            drag_target.offset(start_idx),
             world_pos,
             effective_facing,
         )
@@ -670,7 +776,7 @@ pub fn flight_planner_input_system(
     }
 
     if rig.right_click_released
-        && let Some(BezierDragTarget::Endpoint(seg_idx)) = hovered
+        && let Some(BezierDragTarget::Endpoint(seg_idx)) = raw_hovered
         && let Some(outcome) = remove_waypoint_command(ship_entity, plan, seg_idx, effective_facing)
     {
         match outcome {
@@ -691,9 +797,9 @@ pub fn flight_planner_input_system(
 pub fn sync_flight_planner_visuals_system(
     mut commands: Commands,
     assets: Res<ShipRenderAssets>,
-    mut materials: ResMut<Assets<ColorMaterial>>,
+    flight_assets: Res<FlightRenderAssets>,
     rig: Res<CameraRig>,
-    planner_state: Res<FlightPlannerState>,
+    mut planner_state: ResMut<FlightPlannerState>,
     mut cache: Local<FlightSplineCache>,
     ships: Query<(
         Entity,
@@ -703,19 +809,20 @@ pub fn sync_flight_planner_visuals_system(
         Option<&CombatTargetState>,
     )>,
     targets: Query<(&PersistentId, &SpaceTransform)>,
-    mut vis_roots: Query<&VelocityGhostRoot, With<FlightVisualsRoot>>,
+    mut vis_roots: Query<&mut VelocityGhostRoot, With<FlightVisualsRoot>>,
     spline_containers: Query<Entity, With<FlightSplineContainer>>,
     mut part_transforms: Query<&mut Transform>,
     mut part_visibilities: Query<&mut Visibility>,
     mut part_materials: Query<&mut MeshMaterial2d<ColorMaterial>>,
 ) {
     if vis_roots.is_empty() {
-        spawn_flight_visuals_root(&mut commands, &assets, &mut materials);
+        spawn_flight_visuals_root(&mut commands, &assets, &flight_assets);
         return;
     }
 
     let Some((ship_entity, ship_tf, ship_vel, plan, combat_target)) = ships.iter().next() else {
-        for ghost in &mut vis_roots {
+        planner_state.sync_tracked_ship(None);
+        for ghost in &vis_roots {
             set_ghost_visibility(ghost, &mut part_visibilities, false);
         }
         if cache.signature.is_some() {
@@ -726,18 +833,18 @@ pub fn sync_flight_planner_visuals_system(
         }
         return;
     };
+    planner_state.sync_tracked_ship(Some(ship_entity));
 
-    // 1. Sync semi-transparent actual-velocity ghost vector in-place.
-    if let Some(ghost_root) = vis_roots.iter().next() {
+    // 1. Sync semi-transparent actual-velocity ghost vector in-place (zero material allocation).
+    if let Some(mut ghost_root) = vis_roots.iter_mut().next() {
         sync_velocity_ghost(
-            ghost_root,
+            &mut ghost_root,
             ship_tf,
             ship_vel,
             rig.current_scale,
             &mut part_transforms,
             &mut part_visibilities,
             &mut part_materials,
-            &mut materials,
         );
     }
 
@@ -771,7 +878,7 @@ pub fn sync_flight_planner_visuals_system(
         &mut commands,
         container,
         &assets,
-        &mut materials,
+        &flight_assets,
         plan,
         target_world,
         &planner_state,
@@ -782,9 +889,10 @@ pub fn sync_flight_planner_visuals_system(
 fn spawn_flight_visuals_root(
     commands: &mut Commands,
     assets: &ShipRenderAssets,
-    materials: &mut Assets<ColorMaterial>,
+    flight_assets: &FlightRenderAssets,
 ) {
-    let ghost_mat = materials.add(ColorMaterial::from_color(flight_palette::VELOCITY_GHOST));
+    let normal_mat = flight_assets.velocity_ghost_normal_mat.clone();
+    let drift_mat = flight_assets.velocity_ghost_drift_mat.clone();
     let mut shaft = Entity::PLACEHOLDER;
     let mut arrowhead = Entity::PLACEHOLDER;
     let mut drift_marker = Entity::PLACEHOLDER;
@@ -805,7 +913,7 @@ fn spawn_flight_visuals_root(
             shaft = parent
                 .spawn((
                     Mesh2d(assets.unit_square.clone()),
-                    MeshMaterial2d(ghost_mat.clone()),
+                    MeshMaterial2d(normal_mat.clone()),
                     Transform::from_xyz(0.0, 0.0, Z_VELOCITY_GHOST),
                     Visibility::Hidden,
                 ))
@@ -813,7 +921,7 @@ fn spawn_flight_visuals_root(
             arrowhead = parent
                 .spawn((
                     Mesh2d(assets.triangle_right.clone()),
-                    MeshMaterial2d(ghost_mat.clone()),
+                    MeshMaterial2d(normal_mat.clone()),
                     Transform::from_xyz(0.0, 0.0, Z_VELOCITY_GHOST + 0.05),
                     Visibility::Hidden,
                 ))
@@ -821,7 +929,7 @@ fn spawn_flight_visuals_root(
             drift_marker = parent
                 .spawn((
                     Mesh2d(assets.rhombus.clone()),
-                    MeshMaterial2d(ghost_mat),
+                    MeshMaterial2d(normal_mat.clone()),
                     Transform::from_xyz(0.0, 0.0, Z_VELOCITY_GHOST + 0.04),
                     Visibility::Hidden,
                 ))
@@ -833,6 +941,9 @@ fn spawn_flight_visuals_root(
         shaft,
         arrowhead,
         drift_marker,
+        normal_mat,
+        drift_mat,
+        is_drifting: false,
     });
 }
 
@@ -855,14 +966,13 @@ fn set_ghost_visibility(
 
 #[allow(clippy::too_many_arguments)]
 fn sync_velocity_ghost(
-    ghost: &VelocityGhostRoot,
+    ghost: &mut VelocityGhostRoot,
     ship_tf: &SpaceTransform,
     ship_vel: &SpaceVelocity,
     camera_scale: f32,
     tf_q: &mut Query<&mut Transform>,
     vis_q: &mut Query<&mut Visibility>,
     mat_q: &mut Query<&mut MeshMaterial2d<ColorMaterial>>,
-    materials: &mut Assets<ColorMaterial>,
 ) {
     let Some(spec) = velocity_ghost_spec(ship_tf, ship_vel) else {
         set_ghost_visibility(ghost, vis_q, false);
@@ -893,15 +1003,17 @@ fn sync_velocity_ghost(
         tf.scale = Vec3::new(marker_s, marker_s, 1.0);
     }
 
-    let color = if spec.drifting {
-        flight_palette::VELOCITY_GHOST_DRIFT
-    } else {
-        flight_palette::VELOCITY_GHOST
-    };
-    let mat = materials.add(ColorMaterial::from_color(color));
-    for e in [ghost.shaft, ghost.arrowhead, ghost.drift_marker] {
-        if let Ok(mut m) = mat_q.get_mut(e) {
-            m.0 = mat.clone();
+    if spec.drifting != ghost.is_drifting {
+        ghost.is_drifting = spec.drifting;
+        let mat = if spec.drifting {
+            ghost.drift_mat.clone()
+        } else {
+            ghost.normal_mat.clone()
+        };
+        for e in [ghost.shaft, ghost.arrowhead, ghost.drift_marker] {
+            if let Ok(mut m) = mat_q.get_mut(e) {
+                m.0 = mat.clone();
+            }
         }
     }
 }
@@ -950,7 +1062,7 @@ fn rebuild_spline_visuals(
     commands: &mut Commands,
     container: Entity,
     assets: &ShipRenderAssets,
-    materials: &mut Assets<ColorMaterial>,
+    flight_assets: &FlightRenderAssets,
     plan: &BezierFlightPlan,
     target_world: Option<Vec2>,
     planner_state: &FlightPlannerState,
@@ -962,27 +1074,24 @@ fn rebuild_spline_visuals(
     let node_sz = (14.0 * scale).clamp(10.0, 38.0);
     let handle_sz = (10.0 * scale).clamp(8.0, 28.0);
 
-    let active_mat = materials.add(ColorMaterial::from_color(flight_palette::SPLINE_ACTIVE));
-    let next_mat = materials.add(ColorMaterial::from_color(flight_palette::SPLINE_NEXT));
-    let arm_mat = materials.add(ColorMaterial::from_color(flight_palette::HANDLE_ARM));
-    let handle_mat = materials.add(ColorMaterial::from_color(flight_palette::CONTROL_HANDLE));
-    let hi_mat = materials.add(ColorMaterial::from_color(flight_palette::HANDLE_HIGHLIGHT));
-    let wp_mat = materials.add(ColorMaterial::from_color(flight_palette::WAYPOINT_NODE));
-    let facing_mat = materials.add(ColorMaterial::from_color(match plan.facing_mode {
-        FacingMode::FollowTangent => flight_palette::FACING_TANGENT,
-        FacingMode::LockTargetBearing(_) => flight_palette::FACING_LOCK,
-    }));
-    let pip_track_mat = materials.add(ColorMaterial::from_color(flight_palette::SPEED_PIP_TRACK));
+    let active_mat = &flight_assets.spline_active_mat;
+    let next_mat = &flight_assets.spline_next_mat;
+    let arm_mat = &flight_assets.handle_arm_mat;
+    let handle_mat = &flight_assets.control_handle_mat;
+    let hi_mat = &flight_assets.handle_highlight_mat;
+    let wp_mat = &flight_assets.waypoint_node_mat;
+    let facing_mat = match plan.facing_mode {
+        FacingMode::FollowTangent => &flight_assets.facing_tangent_mat,
+        FacingMode::LockTargetBearing(_) => &flight_assets.facing_lock_mat,
+    };
+    let pip_track_mat = &flight_assets.speed_pip_track_mat;
 
     let start_idx = usize::from(plan.active_segment);
     commands.entity(container).with_children(|parent| {
         for (idx, seg) in plan.segments.iter().enumerate().skip(start_idx) {
+            let rel_idx = idx - start_idx;
             let is_current = idx == start_idx;
-            let seg_mat = if is_current {
-                active_mat.clone()
-            } else {
-                next_mat.clone()
-            };
+            let seg_mat = if is_current { active_mat } else { next_mat };
             let t_start = if is_current {
                 plan.segment_t.clamp(0.0, 0.95)
             } else {
@@ -1047,8 +1156,8 @@ fn rebuild_spline_visuals(
                 );
 
                 for (target, pt) in [
-                    (BezierDragTarget::Control1(idx), c1),
-                    (BezierDragTarget::Control2(idx), c2),
+                    (BezierDragTarget::Control1(rel_idx), c1),
+                    (BezierDragTarget::Control2(rel_idx), c2),
                 ] {
                     let highlighted = planner_state.active_drag == Some(target)
                         || planner_state.hovered_handle == Some(target);
@@ -1067,8 +1176,8 @@ fn rebuild_spline_visuals(
 
             // Waypoint endpoint node, speed pips, and compact speed readout.
             let wp_pos = Vec2::from_array(seg.p1);
-            let wp_target = BezierDragTarget::Endpoint(idx);
-            let wp_selected = planner_state.selected_waypoint == Some(idx)
+            let wp_target = BezierDragTarget::Endpoint(rel_idx);
+            let wp_selected = planner_state.selected_waypoint == Some(rel_idx)
                 || planner_state.active_drag == Some(wp_target)
                 || planner_state.hovered_handle == Some(wp_target);
             parent.spawn((
@@ -1358,18 +1467,11 @@ fn spawn_follow_button(row: &mut ChildSpawnerCommands<'_>) {
                 (Option<&SpaceTransform>, Option<&Transform>),
                 With<ShipInteriorGrid>,
             >| {
-                rig.follow_ship = !rig.follow_ship;
-                if rig.follow_ship {
-                    let ship_pos = ships
-                        .iter()
-                        .next()
-                        .map(|(st, bt)| resolve_ship_world_transform(st, bt).translation.truncate())
-                        .unwrap_or(Vec2::ZERO);
-                    rig.target_position = ship_pos;
-                    rig.last_followed_ship_pos = Some(ship_pos);
-                } else {
-                    rig.last_followed_ship_pos = None;
-                }
+                let ship_pos = ships
+                    .iter()
+                    .next()
+                    .map(|(st, bt)| resolve_ship_world_transform(st, bt).translation.truncate());
+                rig.toggle_follow_ship(ship_pos);
             },
         ),
     ))
@@ -1455,11 +1557,11 @@ fn spawn_facing_button(row: &mut ChildSpawnerCommands<'_>) {
                 let next = next_facing_mode(current, selected_target);
                 state.desired_facing_mode = next;
                 if plan.is_active() {
-                    let start = usize::from(plan.active_segment);
-                    if start < plan.segments.len() {
+                    let trimmed = active_trimmed_segments(plan);
+                    if !trimmed.is_empty() {
                         writer.write(SetBezierFlightPlan::from_segments(
                             ship_entity,
-                            plan.segments[start..].to_vec(),
+                            trimmed,
                             next,
                         ));
                     }
@@ -1507,8 +1609,10 @@ fn spawn_speed_controls(row: &mut ChildSpawnerCommands<'_>) {
                     if let Some((ship_entity, plan)) = ships.iter().next()
                         && plan.is_active()
                     {
+                        let start = usize::from(plan.active_segment);
                         let idx = state
                             .selected_waypoint
+                            .map(|rel| (start + rel).min(plan.segments.len().saturating_sub(1)))
                             .unwrap_or_else(|| plan.segments.len().saturating_sub(1));
                         if let Some(cmd) = adjust_waypoint_speed_command(
                             ship_entity,
@@ -1870,8 +1974,10 @@ pub fn sync_flight_planner_hud_system(
     let display_speed = active_plan
         .filter(|p| p.is_active())
         .and_then(|p| {
+            let start = usize::from(p.active_segment);
             let idx = planner_state
                 .selected_waypoint
+                .map(|rel| (start + rel).min(p.segments.len().saturating_sub(1)))
                 .unwrap_or_else(|| p.segments.len().saturating_sub(1));
             p.segments.get(idx).map(|s| s.target_speed)
         })
