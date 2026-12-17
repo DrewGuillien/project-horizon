@@ -3,14 +3,17 @@
 //! Reads authoritative `ShipInteriorGrid` and `Transform` immutably and emits
 //! `ToggleDoor` commands without mutating simulation state directly.
 
-use crate::components::{GridPos, ShipInteriorGrid};
+use crate::components::{GridPos, ShipInteriorGrid, SpaceTransform};
 use crate::resources::DataRegistry;
 use crate::systems::{ToggleDoor, tile_has_door};
 use crate::ui::camera::{CameraRig, MainCamera};
 use crate::ui::crew_ui::SelectedCrewState;
+use crate::ui::flight_planner::FlightPlannerState;
 use crate::ui::hud::hud_palette;
 use crate::ui::overlays::format_tile_telemetry_with_context;
-use crate::ui::ship_view::{ShipRenderAssets, TILE_SIZE, grid_to_local_center};
+use crate::ui::ship_view::{
+    ShipRenderAssets, TILE_SIZE, grid_to_local_center, resolve_ship_world_transform,
+};
 use bevy::ecs::system::SystemParam;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
@@ -157,8 +160,14 @@ pub fn tile_pointer_picking_system(
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &Transform, &GlobalTransform), With<MainCamera>>,
     rig: Res<CameraRig>,
-    ships: Query<(Entity, &ShipInteriorGrid, Option<&Transform>)>,
+    ships: Query<(
+        Entity,
+        &ShipInteriorGrid,
+        Option<&SpaceTransform>,
+        Option<&Transform>,
+    )>,
     hud_blockers: HudPointerBlockers,
+    planner_state: Option<Res<FlightPlannerState>>,
     selected_crew: Option<Res<SelectedCrewState>>,
     mut selected_state: ResMut<SelectedTileState>,
     mut door_writer: MessageWriter<ToggleDoor>,
@@ -168,14 +177,14 @@ pub fn tile_pointer_picking_system(
         let valid = ships
             .get(current.ship_entity)
             .ok()
-            .and_then(|(_, grid, _)| grid.get(current.pos.x(), current.pos.y()))
+            .and_then(|(_, grid, _, _)| grid.get(current.pos.x(), current.pos.y()))
             .is_some();
         if !valid {
             selected_state.selected = None;
         }
     }
 
-    if hud_blockers.is_blocked() {
+    if hud_blockers.is_blocked() || planner_state.is_some_and(|p| p.planner_mode) {
         selected_state.hovered = None;
         return;
     }
@@ -211,7 +220,16 @@ pub fn tile_pointer_picking_system(
         return;
     };
 
-    let hovered_target = pick_tile_at_world_pos(world_pos, ships.iter());
+    let resolved_ships: Vec<(Entity, &ShipInteriorGrid, Transform)> = ships
+        .iter()
+        .map(|(e, grid, st, bt)| (e, grid, resolve_ship_world_transform(st, bt)))
+        .collect();
+    let hovered_target = pick_tile_at_world_pos(
+        world_pos,
+        resolved_ships
+            .iter()
+            .map(|(e, grid, tf)| (*e, *grid, Some(tf))),
+    );
     selected_state.hovered = hovered_target;
 
     let left_click_consumed = selected_crew.is_some_and(|c| c.consumed_left_click);
@@ -221,7 +239,7 @@ pub fn tile_pointer_picking_system(
             selected_state.selected = Some(target);
 
             if already_selected
-                && let Ok((_, grid, _)) = ships.get(target.ship_entity)
+                && let Ok((_, grid, _, _)) = ships.get(target.ship_entity)
                 && let Some(tile) = grid.get(target.pos.x(), target.pos.y())
                 && tile_has_door(tile.kind)
             {
@@ -239,7 +257,11 @@ pub fn tile_pointer_picking_system(
 type ShipGridTransformQuery<'w, 's> = Query<
     'w,
     's,
-    (&'static ShipInteriorGrid, Option<&'static Transform>),
+    (
+        &'static ShipInteriorGrid,
+        Option<&'static SpaceTransform>,
+        Option<&'static Transform>,
+    ),
     (Without<TileHoverReticle>, Without<TileSelectionReticle>),
 >;
 
@@ -350,7 +372,7 @@ fn update_reticle_transform<M: Component, Other: Component>(
         return;
     };
 
-    let Ok((grid, maybe_ship_transform)) = ships.get(target.ship_entity) else {
+    let Ok((grid, maybe_space_tf, maybe_ship_transform)) = ships.get(target.ship_entity) else {
         for (_, mut vis) in reticle_query.iter_mut() {
             *vis = Visibility::Hidden;
         }
@@ -371,7 +393,7 @@ fn update_reticle_transform<M: Component, Other: Component>(
         grid.height,
         TILE_SIZE,
     );
-    let ship_transform = maybe_ship_transform.copied().unwrap_or_default();
+    let ship_transform = resolve_ship_world_transform(maybe_space_tf, maybe_ship_transform);
     let world_center = ship_transform
         .to_matrix()
         .transform_point3(local.extend(0.0));

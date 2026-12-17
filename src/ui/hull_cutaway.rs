@@ -66,6 +66,31 @@ pub struct HullRoofLayer {
     pub ship_entity: Entity,
 }
 
+/// Marker and metadata component attached to the exterior `.png` hull silhouette sprite entity.
+#[derive(Component, Debug, Clone)]
+pub struct HullExteriorSprite {
+    pub ship_entity: Entity,
+    pub sprite_path: Option<String>,
+    pub loaded_via_asset_server: bool,
+}
+
+/// Strips an optional leading `"assets/"` prefix so RON `sprite_path` entries load cleanly via `AssetServer`.
+pub fn bevy_asset_path(registry_path: &str) -> &str {
+    registry_path
+        .strip_prefix("assets/")
+        .unwrap_or(registry_path)
+}
+
+/// Computes world-space display dimensions for a hull's exterior placeholder `.png` sprite
+/// so Courier and Gunship silhouettes frame their interior grids cleanly without distortion.
+pub fn hull_sprite_size(hull_id: &str, total_w: f32, total_h: f32) -> Vec2 {
+    match hull_id {
+        "aegis_mule_mk1" => Vec2::new(total_w * 1.15, total_h * 1.25),
+        "helios_gladius_mk1" => Vec2::new(total_w * 1.12, total_h * 1.30),
+        _ => Vec2::new(total_w * 1.14, total_h * 1.24),
+    }
+}
+
 /// Returns `(base_hull_color, livery_stripe_color)` per `docs/ART_BIBLE.md` corporate identities.
 pub fn hull_livery_colors(manufacturer_id: &str) -> (Color, Color) {
     match manufacturer_id {
@@ -141,12 +166,17 @@ pub fn build_hull_roof_mesh(grid: &ShipInteriorGrid, tile_size: f32) -> Mesh {
     mesh
 }
 
-/// Synchronizes `HullCutawayMaterial` alpha and roof visibility with `CameraRig.cutaway_alpha`.
+/// Synchronizes `HullCutawayMaterial` alpha, exterior `.png` sprite alpha, and visibility with `CameraRig.cutaway_alpha`.
+#[allow(clippy::type_complexity)]
 pub fn sync_hull_cutaway_system(
     rig: Res<CameraRig>,
     mut roof_query: Query<
         (&MeshMaterial2d<HullCutawayMaterial>, &mut Visibility),
-        With<HullRoofLayer>,
+        (With<HullRoofLayer>, Without<HullExteriorSprite>),
+    >,
+    mut sprite_query: Query<
+        (Option<&mut Sprite>, &mut Visibility),
+        (With<HullExteriorSprite>, Without<HullRoofLayer>),
     >,
     mut materials: ResMut<Assets<HullCutawayMaterial>>,
 ) {
@@ -165,6 +195,15 @@ pub fn sync_hull_cutaway_system(
             && (material.uniform.params.z - alpha).abs() > f32::EPSILON
         {
             material.uniform.params.z = alpha;
+        }
+    }
+
+    for (sprite_opt, mut visibility) in &mut sprite_query {
+        if *visibility != desired_visibility {
+            *visibility = desired_visibility;
+        }
+        if let Some(mut sprite) = sprite_opt {
+            sprite.color.set_alpha(alpha);
         }
     }
 }

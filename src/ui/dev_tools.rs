@@ -3,10 +3,11 @@
 //! Strictly decoupled from simulation mutation: reads `ShipInteriorGrid` and
 //! `SelectedTileState` immutably and emits `ToggleDoor` / `DevHazardCommand` messages.
 
-use crate::components::{ShipInteriorGrid, ShipTile};
+use crate::components::{ShipHull, ShipInteriorGrid, ShipTile};
 use crate::resources::{DataRegistry, GasDef};
 use crate::systems::{
-    DevHazardAction, DevHazardCommand, ToggleDoor, tile_has_conduit, tile_has_door,
+    DevHazardAction, DevHazardCommand, DevSwitchShipHullCommand, ToggleDoor, tile_has_conduit,
+    tile_has_door,
 };
 use crate::ui::hud::hud_palette;
 use crate::ui::overlays::{format_tile_telemetry_with_context, gas_abbreviation};
@@ -152,6 +153,25 @@ pub struct DevGasAdjustButton {
 /// Marker component for the text inside a `DevGasAdjustButton`.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct DevGasAdjustButtonText;
+
+/// Selectable hull options in the `dev-tools` Hull Switcher.
+pub const DEV_HULL_SWITCH_OPTIONS: [(&str, &str); 2] = [
+    ("aegis_mule_mk1", "Mule Mk.I (Aegis)"),
+    ("helios_gladius_mk1", "Gladius Mk.I (Helios)"),
+];
+
+/// Marker component identifying a clickable hull switcher button in `dev-tools`.
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub struct DevHullSwitchButton {
+    pub hull_id: String,
+}
+
+/// Marker component for the text label inside a `DevHullSwitchButton`.
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub struct DevHullSwitchButtonText {
+    pub hull_id: String,
+    pub label: &'static str,
+}
 
 /// Spawns the top-right `dev-tools` playtester control palette on `Startup`.
 pub fn spawn_dev_tools_palette_system(
@@ -353,6 +373,72 @@ pub fn spawn_dev_tools_palette_system(
                         ..default()
                     },
                 ));
+
+                body.spawn((
+                    Text::new("Hull Switcher (Phase 2):"),
+                    TextFont {
+                        font_size: FontSize::Px(11.0),
+                        weight: FontWeight::BOLD,
+                        ..default()
+                    },
+                    TextColor(hud_palette::TEXT_MUTED),
+                ));
+
+                body.spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(4.0),
+                    ..default()
+                })
+                .with_children(|row| {
+                    for (hull_id, label) in DEV_HULL_SWITCH_OPTIONS {
+                        let hull_for_obs = hull_id.to_string();
+                        row
+                            .spawn(
+                                (
+                                    Button,
+                                    Hovered::default(),
+                                    DevHullSwitchButton {
+                                        hull_id: hull_id.to_string(),
+                                    },
+                                    Node {
+                                        flex_grow: 1.0,
+                                        padding: UiRect::axes(Val::Px(6.0), Val::Px(4.0)),
+                                        border: UiRect::all(Val::Px(1.0)),
+                                        border_radius: BorderRadius::all(Val::Px(4.0)),
+                                        justify_content: JustifyContent::Center,
+                                        ..default()
+                                    },
+                                    BackgroundColor(hud_palette::BTN_IDLE_BG),
+                                    BorderColor::all(hud_palette::BTN_IDLE_BORDER),
+                                    observe(
+                                        move |_activate: On<Activate>,
+                                              mut writer: MessageWriter<
+                                            DevSwitchShipHullCommand,
+                                        >| {
+                                            writer.write(DevSwitchShipHullCommand {
+                                                hull_id: hull_for_obs.clone(),
+                                            });
+                                        },
+                                    ),
+                                ),
+                            )
+                            .with_children(|btn| {
+                                btn.spawn((
+                                    DevHullSwitchButtonText {
+                                        hull_id: hull_id.to_string(),
+                                        label,
+                                    },
+                                    Text::new(label),
+                                    TextFont {
+                                        font_size: FontSize::Px(11.0),
+                                        weight: FontWeight::MEDIUM,
+                                        ..default()
+                                    },
+                                    TextColor(hud_palette::TEXT_PRIMARY),
+                                ));
+                            });
+                    }
+                });
             });
         });
 }
@@ -536,14 +622,15 @@ fn populate_dev_gas_rows(
     });
 }
 
-/// Synchronizes the `dev-tools` drawer visibility, live tile telemetry, gas controls, and button states.
+/// Synchronizes the `dev-tools` drawer visibility, live tile telemetry, gas controls, hull switcher,
+/// and button states.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sync_dev_tools_palette_system(
     mut commands: Commands,
     dev_state: Res<DevToolsState>,
     selected: Res<SelectedTileState>,
     catalog: Option<Res<DataRegistry>>,
-    ships: Query<&ShipInteriorGrid>,
+    ships: Query<(&ShipInteriorGrid, Option<&ShipHull>)>,
     mut drawer_query: Query<&mut Node, With<DevToolsDrawerBody>>,
     mut gas_container_query: Query<(Entity, &mut DevToolsGasContainer)>,
     mut toggle_text_query: Query<
@@ -553,6 +640,7 @@ pub fn sync_dev_tools_palette_system(
             Without<DevToolsTelemetryText>,
             Without<DevActionButtonText>,
             Without<DevGasAdjustButtonText>,
+            Without<DevHullSwitchButtonText>,
         ),
     >,
     mut telemetry_text_query: Query<
@@ -562,6 +650,7 @@ pub fn sync_dev_tools_palette_system(
             Without<DevToolsToggleText>,
             Without<DevActionButtonText>,
             Without<DevGasAdjustButtonText>,
+            Without<DevHullSwitchButtonText>,
         ),
     >,
     mut action_btn_query: Query<
@@ -572,7 +661,11 @@ pub fn sync_dev_tools_palette_system(
             &mut BackgroundColor,
             &mut BorderColor,
         ),
-        (Without<DevToolsToggleButton>, Without<DevGasAdjustButton>),
+        (
+            Without<DevToolsToggleButton>,
+            Without<DevGasAdjustButton>,
+            Without<DevHullSwitchButton>,
+        ),
     >,
     mut gas_btn_query: Query<
         (
@@ -582,7 +675,25 @@ pub fn sync_dev_tools_palette_system(
             &mut BackgroundColor,
             &mut BorderColor,
         ),
-        (Without<DevToolsToggleButton>, Without<DevActionButton>),
+        (
+            Without<DevToolsToggleButton>,
+            Without<DevActionButton>,
+            Without<DevHullSwitchButton>,
+        ),
+    >,
+    mut hull_btn_query: Query<
+        (
+            &DevHullSwitchButton,
+            &Hovered,
+            Has<Pressed>,
+            &mut BackgroundColor,
+            &mut BorderColor,
+        ),
+        (
+            Without<DevToolsToggleButton>,
+            Without<DevActionButton>,
+            Without<DevGasAdjustButton>,
+        ),
     >,
     mut action_label_query: Query<
         (&DevActionButtonText, &mut Text, &mut TextColor),
@@ -590,6 +701,7 @@ pub fn sync_dev_tools_palette_system(
             Without<DevToolsToggleText>,
             Without<DevToolsTelemetryText>,
             Without<DevGasAdjustButtonText>,
+            Without<DevHullSwitchButtonText>,
         ),
     >,
     mut gas_label_query: Query<
@@ -599,6 +711,16 @@ pub fn sync_dev_tools_palette_system(
             Without<DevActionButtonText>,
             Without<DevToolsToggleText>,
             Without<DevToolsTelemetryText>,
+            Without<DevHullSwitchButtonText>,
+        ),
+    >,
+    mut hull_label_query: Query<
+        (&DevHullSwitchButtonText, &mut Text, &mut TextColor),
+        (
+            Without<DevActionButtonText>,
+            Without<DevToolsToggleText>,
+            Without<DevToolsTelemetryText>,
+            Without<DevGasAdjustButtonText>,
         ),
     >,
 ) {
@@ -641,7 +763,7 @@ pub fn sync_dev_tools_palette_system(
         ships
             .get(t.ship_entity)
             .ok()
-            .and_then(|grid| grid.get(t.pos.x(), t.pos.y()).map(|tile| (t.pos, tile)))
+            .and_then(|(grid, _)| grid.get(t.pos.x(), t.pos.y()).map(|tile| (t.pos, tile)))
     });
 
     let telemetry_str = match selected_tile {
@@ -689,6 +811,31 @@ pub fn sync_dev_tools_palette_system(
         } else {
             hud_palette::TEXT_MUTED
         };
+    }
+
+    let active_hull_id = ships
+        .iter()
+        .next()
+        .and_then(|(_, hull_opt)| hull_opt.map(|h| h.hull_id.as_str()));
+    for (btn, hovered, pressed, mut bg, mut border) in &mut hull_btn_query {
+        let is_active = active_hull_id == Some(btn.hull_id.as_str());
+        if is_active {
+            bg.0 = hud_palette::SPEED_1X_BG;
+            *border = BorderColor::all(hud_palette::SPEED_1X_BORDER);
+        } else {
+            let (next_bg, next_border) = dev_button_colors(true, false, hovered.get(), pressed);
+            bg.0 = next_bg;
+            *border = BorderColor::all(next_border);
+        }
+    }
+    for (label, mut text, mut color) in &mut hull_label_query {
+        let is_active = active_hull_id == Some(label.hull_id.as_str());
+        text.0 = if is_active {
+            format!("* {}", label.label)
+        } else {
+            label.label.to_string()
+        };
+        color.0 = hud_palette::TEXT_PRIMARY;
     }
 }
 
