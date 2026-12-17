@@ -69,7 +69,9 @@ A long-form ("marathon, not a sprint") spacefaring ship and crew management RPG 
 ### 2.5 Space Flight, Bezier Navigation & RTwP Combat
 
 - **Bezier Flight Planner & Semi-Newtonian Physics:**
-  - Players plot **chained cubic Bezier flight plans** directly in the 2D tactical plane (`C1`-continuous entry tangent derived from ship velocity, draggable control handles, per-waypoint speed targets, and Facing Mode: *Follow Tangent* or *Lock Target Bearing*). Routes can be created or adjusted while paused (`0x`) or in real time (`1x`–`16x`), freeing attention for interior crisis management while the route executes.
+  - Players steer fluidly without a separate planner mode toggle: **Right-clicking and dragging outside the ship** plots cubic Bezier flight vectors in the 2D tactical plane (while **Right-clicking inside the ship** continues to issue `CrewOrder`s to selected crewmates, and **Middle-drag / WASD / Arrow keys** pan the camera).
+  - **Pen-Tool Pivot & Speed-Coupled Anchor:** Pressing Right-click in open space sets the waypoint **pivot** (`p3`), and dragging sets the forward travel **anchor** (`D - P`, mirroring incoming `p2 = P - (D - P)` and any chained outgoing `p1 = P + (D - P)`). Drag distance `|D - P|` maps directly to intended `target_speed` (via tunable parameters in `assets/data/flight_controls.ron`), naturally widening turn radii at high speeds. A quick Right-click within the drag deadzone plots an arrival/stop waypoint (`target_speed = 0`).
+  - **Replace vs. Chain & Editing:** Right-click/drag replaces the active `BezierFlightPlan` by default (`Shift + Right-click/drag` chains an additional waypoint), with `C1`-continuous entry tangent derived from ship velocity, draggable Left-click handles on existing curves, Right-click on an existing waypoint handle to remove it, and Facing Mode (*Follow Tangent* or *Lock Target Bearing*). Routes can be created or adjusted while paused (`0x`) or in real time (`1x`–`16x`), freeing attention for interior crisis management while the route executes.
   - Ships move under **Flight-Assist Semi-Newtonian Physics**: real mass, linear/angular inertia, directional thruster vectors (`MainThruster` / maneuvering thrust), and auto-damping when idle. Autopilot steers thrusters to track the Bezier curve and speed profile—losing thruster power, taking thruster damage, or pulling crew off Helm causes realistic physical drift off the plotted line.
 - **4-Arc Directional Shields & Exterior Armor:**
   - `Shield` submodules power four independent directional shield arcs (**Fore**, **Aft**, **Port**, **Starboard**) wrapping the vessel. Incoming shots resolve against the struck arc first; excess or penetrating damage hits per-tile exterior armor before breaching into `ShipInteriorGrid`.
@@ -123,6 +125,7 @@ horizon_game/
 │   │   ├── hulls.ron
 │   │   ├── submodules.ron
 │   │   ├── drones.ron          # Phase 2 target & combat drone presets
+│   │   ├── flight_controls.ron # Tunable Bezier Pen-tool drag-to-speed & deadzone config
 │   │   ├── gases.ron
 │   │   ├── species.ron
 │   │   ├── commodities.ron
