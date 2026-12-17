@@ -7,19 +7,23 @@
 
 use crate::components::{
     BASE_CREW_MAX_HEALTH, CrewExertion, CrewLocation, CrewMember, CrewOrder, CrewRank, Department,
-    GridPos, PersistentId, ShipInteriorGrid, ShipTile, TileKind,
+    GridPos, PersistentId, ShipInteriorGrid, ShipTile, SpaceTransform, Submodule,
+    SubmoduleCategory, TileKind,
 };
 use crate::resources::{DataRegistry, SpeciesDef};
-use crate::systems::{AssignCrewOrder, tile_has_conduit};
+use crate::systems::{AssignCrewOrder, is_mannable_station, tile_has_conduit};
 use crate::ui::camera::{CameraRig, MainCamera};
+use crate::ui::flight_planner::FlightPlannerState;
 use crate::ui::hud::hud_palette;
 use crate::ui::ship_view::{
     RenderedShipRegistry, ShipRenderAssets, TILE_SIZE, grid_to_local_center,
+    resolve_ship_world_transform,
 };
 use crate::ui::tile_picker::{
-    HudInputBlocker, HudPointerBlockers, TileTarget, logical_cursor_to_world_2d,
-    pick_tile_at_world_pos,
+    HudInputBlocker, HudPointerBlockers, SelectedTileState, TileTarget, pick_tile_at_world_pos,
+    primary_cursor_world_2d,
 };
+use bevy::ecs::entity::Entities;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::text::{FontSize, FontWeight};
@@ -67,6 +71,7 @@ pub mod crew_palette {
     pub const ORDER_MOVE: Color = Color::srgb(0.34, 0.71, 0.91);
     pub const ORDER_REPAIR: Color = Color::srgb(0.94, 0.89, 0.26);
     pub const ORDER_FIGHT_FIRE: Color = Color::srgb(0.84, 0.37, 0.00);
+    pub const ORDER_MAN_STATION: Color = Color::srgb(0.00, 0.62, 0.45);
 }
 
 /// Presentation-only state tracking hovered/selected `CrewMember` and order-mode toggle.
@@ -173,6 +178,7 @@ pub enum OrderGlyphKind {
     Move,
     Repair,
     FightFire,
+    ManStation,
 }
 
 /// Pure, testable visual specification for an active `CrewOrder` path and target glyph.
@@ -181,6 +187,52 @@ pub struct OrderVisualSpec {
     pub kind: OrderGlyphKind,
     pub target: GridPos,
     pub color: Color,
+}
+
+/// Automatically selects the appropriate `CrewOrder` when right-clicking (or order-mode clicking)
+/// a `ShipTile` at `pos`, upgrading walkable station tiles (`Helm`, `FireControl`, `Weapon`) to
+/// `CrewOrder::ManStation(submodule_id)` when intact.
+pub fn order_for_tile_with_stations(
+    pos: GridPos,
+    tile: &ShipTile,
+    submodules: &[(&PersistentId, &Submodule)],
+    ship_pid: PersistentId,
+) -> Option<CrewOrder> {
+    let base = order_for_tile(pos, tile)?;
+    if !matches!(base, CrewOrder::MoveToTile { .. }) {
+        return Some(base);
+    }
+
+    let station = tile
+        .submodule_id
+        .and_then(|pid| {
+            submodules
+                .iter()
+                .find(|(id, sub)| **id == pid && sub.ship_id == ship_pid)
+                .copied()
+        })
+        .or_else(|| {
+            submodules
+                .iter()
+                .find(|(_, sub)| {
+                    sub.ship_id == ship_pid
+                        && pos.x() >= sub.grid_pos.x()
+                        && pos.x() < sub.grid_pos.x().saturating_add(sub.footprint.width)
+                        && pos.y() >= sub.grid_pos.y()
+                        && pos.y() < sub.grid_pos.y().saturating_add(sub.footprint.height)
+                })
+                .copied()
+        });
+
+    if let Some((station_pid, sub)) = station
+        && is_mannable_station(sub.category)
+        && sub.health.is_finite()
+        && sub.health > 0.0
+    {
+        return Some(CrewOrder::ManStation(*station_pid));
+    }
+
+    Some(base)
 }
 
 /// Automatically selects the appropriate `CrewOrder` when right-clicking (or order-mode clicking)
@@ -247,7 +299,7 @@ pub fn format_crew_order_label(order: &CrewOrder) -> String {
         CrewOrder::RepairTile { x, y } => format!("[W] Repair ({x}, {y})"),
         CrewOrder::FightFire { x, y } => format!("[*] Fight Fire ({x}, {y})"),
         CrewOrder::TreatPatient(pid) => format!("[+] Treat Patient #{}", pid.0),
-        CrewOrder::ManStation(pid) => format!("[S] Man Station #{}", pid.0),
+        CrewOrder::ManStation(pid) => format!("[H] Man Station #{}", pid.0),
     }
 }
 
@@ -391,6 +443,15 @@ pub fn crew_visual_spec(member: &CrewMember) -> CrewVisualSpec {
 
 /// Derives the visual specification for an active tile-targeted `CrewOrder`, or `None` when idle.
 pub fn order_visual_spec(order: &CrewOrder) -> Option<OrderVisualSpec> {
+    order_visual_spec_with_target(order, None)
+}
+
+/// Derives the visual specification for an active `CrewOrder`, resolving `CrewOrder::ManStation`
+/// when `station_target` tile coordinates are provided.
+pub fn order_visual_spec_with_target(
+    order: &CrewOrder,
+    station_target: Option<GridPos>,
+) -> Option<OrderVisualSpec> {
     match *order {
         CrewOrder::MoveToTile { x, y } => Some(OrderVisualSpec {
             kind: OrderGlyphKind::Move,
@@ -407,9 +468,12 @@ pub fn order_visual_spec(order: &CrewOrder) -> Option<OrderVisualSpec> {
             target: GridPos(x, y),
             color: crew_palette::ORDER_FIGHT_FIRE,
         }),
-        CrewOrder::FollowDepartmentStance
-        | CrewOrder::TreatPatient(_)
-        | CrewOrder::ManStation(_) => None,
+        CrewOrder::ManStation(_) => station_target.map(|target| OrderVisualSpec {
+            kind: OrderGlyphKind::ManStation,
+            target,
+            color: crew_palette::ORDER_MAN_STATION,
+        }),
+        CrewOrder::FollowDepartmentStance | CrewOrder::TreatPatient(_) => None,
     }
 }
 
@@ -508,6 +572,7 @@ pub struct CrewRenderAssets {
     pub order_move_mat: Handle<ColorMaterial>,
     pub order_repair_mat: Handle<ColorMaterial>,
     pub order_fire_mat: Handle<ColorMaterial>,
+    pub order_station_mat: Handle<ColorMaterial>,
 }
 
 impl FromWorld for CrewRenderAssets {
@@ -550,6 +615,8 @@ impl FromWorld for CrewRenderAssets {
             order_repair_mat: materials.add(ColorMaterial::from_color(crew_palette::ORDER_REPAIR)),
             order_fire_mat: materials
                 .add(ColorMaterial::from_color(crew_palette::ORDER_FIGHT_FIRE)),
+            order_station_mat: materials
+                .add(ColorMaterial::from_color(crew_palette::ORDER_MAN_STATION)),
         }
     }
 }
@@ -575,6 +642,7 @@ pub struct CrewVisualRoot {
     pub target_move_parts: Vec<Entity>,
     pub target_repair_parts: Vec<Entity>,
     pub target_fire_parts: Vec<Entity>,
+    pub target_station_parts: Vec<Entity>,
     pub path_container: Entity,
     pub last_rendered_tile: GridPos,
     pub last_rendered_path: Vec<GridPos>,
@@ -639,14 +707,21 @@ pub struct CrewDeselectButton;
 fn try_emit_tile_order(
     crew_entity: Entity,
     target: Option<TileTarget>,
-    ships: &Query<(Entity, &PersistentId, &ShipInteriorGrid, Option<&Transform>)>,
+    ships: &Query<(
+        Entity,
+        &PersistentId,
+        &ShipInteriorGrid,
+        Option<&SpaceTransform>,
+        Option<&Transform>,
+    )>,
+    submodules: &[(&PersistentId, &Submodule)],
     crew: &Query<(Entity, &CrewMember, &CrewLocation)>,
     order_writer: &mut MessageWriter<AssignCrewOrder>,
 ) -> bool {
     let Some(target) = target else {
         return false;
     };
-    let Ok((_, ship_pid, grid, _)) = ships.get(target.ship_entity) else {
+    let Ok((_, ship_pid, grid, _, _)) = ships.get(target.ship_entity) else {
         return false;
     };
     let Ok((_, member, loc)) = crew.get(crew_entity) else {
@@ -658,15 +733,67 @@ fn try_emit_tile_order(
     let Some(tile) = grid.get(target.pos.x(), target.pos.y()) else {
         return false;
     };
-    let Some(order) = order_for_tile(target.pos, tile) else {
+    let Some(order) = order_for_tile_with_stations(target.pos, tile, submodules, *ship_pid) else {
         return false;
     };
     order_writer.write(AssignCrewOrder { crew_entity, order });
     true
 }
 
-/// Handles crew selection (left-click), Order Mode (`M` / `Escape`), and micro-order emission
-/// (right-click without drag or Order Mode left-click) without mutating `CrewMember` directly.
+#[allow(clippy::type_complexity)]
+fn try_emit_man_station_hotkey(
+    crew_entity: Entity,
+    tile_target: Option<TileTarget>,
+    ships: &Query<(
+        Entity,
+        &PersistentId,
+        &ShipInteriorGrid,
+        Option<&SpaceTransform>,
+        Option<&Transform>,
+    )>,
+    submodules: &[(&PersistentId, &Submodule)],
+    crew: &Query<(Entity, &CrewMember, &CrewLocation)>,
+    order_writer: &mut MessageWriter<AssignCrewOrder>,
+) -> bool {
+    let Ok((_, member, loc)) = crew.get(crew_entity) else {
+        return false;
+    };
+    if !member.health.is_finite() || member.health <= 0.0 {
+        return false;
+    }
+
+    if let Some(target) = tile_target
+        && let Ok((_, ship_pid, grid, _, _)) = ships.get(target.ship_entity)
+        && *ship_pid == loc.ship_id
+        && let Some(tile) = grid.get(target.pos.x(), target.pos.y())
+        && let Some(CrewOrder::ManStation(station_pid)) =
+            order_for_tile_with_stations(target.pos, tile, submodules, *ship_pid)
+    {
+        order_writer.write(AssignCrewOrder {
+            crew_entity,
+            order: CrewOrder::ManStation(station_pid),
+        });
+        return true;
+    }
+
+    if let Some((helm_pid, _)) = submodules.iter().find(|(_, sub)| {
+        sub.ship_id == loc.ship_id
+            && sub.category == SubmoduleCategory::Helm
+            && sub.health.is_finite()
+            && sub.health > 0.0
+    }) {
+        order_writer.write(AssignCrewOrder {
+            crew_entity,
+            order: CrewOrder::ManStation(**helm_pid),
+        });
+        return true;
+    }
+    false
+}
+
+/// Handles crew selection (left-click), Order Mode (`M` / `Escape`), `[H]` Man Station hotkey,
+/// and micro-order emission (right-click without drag or Order Mode left-click) without mutating
+/// `CrewMember` directly.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn crew_pointer_picking_system(
     keys: Res<ButtonInput<KeyCode>>,
@@ -674,9 +801,18 @@ pub fn crew_pointer_picking_system(
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &Transform, &GlobalTransform), With<MainCamera>>,
     rig: Res<CameraRig>,
-    ships: Query<(Entity, &PersistentId, &ShipInteriorGrid, Option<&Transform>)>,
+    ships: Query<(
+        Entity,
+        &PersistentId,
+        &ShipInteriorGrid,
+        Option<&SpaceTransform>,
+        Option<&Transform>,
+    )>,
+    submodules: Query<(&PersistentId, &Submodule)>,
     crew: Query<(Entity, &CrewMember, &CrewLocation)>,
     hud_blockers: HudPointerBlockers,
+    planner_state: Option<Res<FlightPlannerState>>,
+    selected_tile: Option<Res<SelectedTileState>>,
     mut selected_crew: ResMut<SelectedCrewState>,
     mut order_writer: MessageWriter<AssignCrewOrder>,
 ) {
@@ -688,6 +824,14 @@ pub fn crew_pointer_picking_system(
     {
         selected_crew.selected = None;
         selected_crew.order_mode = false;
+    }
+
+    if planner_state
+        .as_deref()
+        .is_some_and(|p| p.planner_mode || p.consumed_escape)
+    {
+        selected_crew.hovered = None;
+        return;
     }
 
     if keys.just_pressed(KeyCode::Escape) {
@@ -702,43 +846,42 @@ pub fn crew_pointer_picking_system(
         selected_crew.order_mode = !selected_crew.order_mode;
     }
 
+    let all_subs: Vec<(&PersistentId, &Submodule)> = submodules.iter().collect();
+
+    if keys.just_pressed(KeyCode::KeyH)
+        && let Some(crew_entity) = selected_crew.selected
+    {
+        let tile_hint = selected_tile
+            .as_deref()
+            .and_then(|s| s.hovered.or(s.selected));
+        if try_emit_man_station_hotkey(
+            crew_entity,
+            tile_hint,
+            &ships,
+            &all_subs,
+            &crew,
+            &mut order_writer,
+        ) {
+            selected_crew.order_mode = false;
+        }
+    }
+
     if hud_blockers.is_blocked() {
         selected_crew.hovered = None;
         return;
     }
 
-    let Ok(window) = windows.single() else {
-        selected_crew.hovered = None;
-        return;
-    };
-    let Some(cursor_logical) = window.cursor_position() else {
-        selected_crew.hovered = None;
-        return;
-    };
-    let Ok((camera, cam_transform, cam_global)) = cameras.single() else {
-        selected_crew.hovered = None;
-        return;
-    };
-
-    let world_pos = camera
-        .viewport_to_world_2d(cam_global, cursor_logical)
-        .ok()
-        .or_else(|| {
-            logical_cursor_to_world_2d(
-                cursor_logical,
-                Vec2::new(window.width(), window.height()),
-                cam_transform.translation.truncate(),
-                rig.current_scale,
-            )
-        });
-    let Some(world_pos) = world_pos else {
+    let Some(world_pos) = primary_cursor_world_2d(&windows, &cameras, &rig) else {
         selected_crew.hovered = None;
         return;
     };
 
     let mut ship_map: HashMap<PersistentId, (&ShipInteriorGrid, Transform)> = HashMap::new();
-    for (_, pid, grid, tf) in &ships {
-        ship_map.insert(*pid, (grid, tf.copied().unwrap_or_default()));
+    let mut resolved_ships: Vec<(Entity, &ShipInteriorGrid, Transform)> = Vec::new();
+    for (e, pid, grid, st, bt) in &ships {
+        let tf = resolve_ship_world_transform(st, bt);
+        ship_map.insert(*pid, (grid, tf));
+        resolved_ships.push((e, grid, tf));
     }
 
     let hovered_crew = pick_crew_at_world_pos(
@@ -750,14 +893,23 @@ pub fn crew_pointer_picking_system(
 
     let hovered_tile = pick_tile_at_world_pos(
         world_pos,
-        ships.iter().map(|(e, _, grid, tf)| (e, grid, tf)),
+        resolved_ships
+            .iter()
+            .map(|(e, grid, tf)| (*e, *grid, Some(tf))),
     );
 
     if mouse_buttons.just_pressed(MouseButton::Left) {
         if selected_crew.order_mode
             && let Some(crew_entity) = selected_crew.selected
         {
-            try_emit_tile_order(crew_entity, hovered_tile, &ships, &crew, &mut order_writer);
+            try_emit_tile_order(
+                crew_entity,
+                hovered_tile,
+                &ships,
+                &all_subs,
+                &crew,
+                &mut order_writer,
+            );
             selected_crew.order_mode = false;
             selected_crew.consumed_left_click = true;
             return;
@@ -774,7 +926,14 @@ pub fn crew_pointer_picking_system(
 
     if rig.right_click_released
         && let Some(crew_entity) = selected_crew.selected
-        && try_emit_tile_order(crew_entity, hovered_tile, &ships, &crew, &mut order_writer)
+        && try_emit_tile_order(
+            crew_entity,
+            hovered_tile,
+            &ships,
+            &all_subs,
+            &crew,
+            &mut order_writer,
+        )
     {
         selected_crew.order_mode = false;
     }
@@ -785,6 +944,7 @@ pub fn crew_pointer_picking_system(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sync_crew_visuals_system(
     mut commands: Commands,
+    entities: &Entities,
     ship_assets: Res<ShipRenderAssets>,
     crew_assets: Res<CrewRenderAssets>,
     catalog: Option<Res<DataRegistry>>,
@@ -792,6 +952,7 @@ pub fn sync_crew_visuals_system(
     mut crew_registry: ResMut<RenderedCrewRegistry>,
     selected_crew: Res<SelectedCrewState>,
     ships: Query<(&PersistentId, &ShipInteriorGrid)>,
+    submodules: Query<(&PersistentId, &Submodule)>,
     crew_query: Query<(Entity, &CrewMember, &CrewLocation)>,
     mut visual_roots: Query<(&mut CrewVisualRoot, &mut Transform)>,
     mut part_transforms: Query<
@@ -806,10 +967,16 @@ pub fn sync_crew_visuals_system(
     for removed_entity in removed_crew.read() {
         if let Some(root_entity) = crew_registry.crew_roots.remove(&removed_entity) {
             if let Ok((root, _)) = visual_roots.get(root_entity) {
-                commands.entity(root.target_glyph_root).despawn();
-                commands.entity(root.path_container).despawn();
+                if entities.contains(root.target_glyph_root) {
+                    commands.entity(root.target_glyph_root).despawn();
+                }
+                if entities.contains(root.path_container) {
+                    commands.entity(root.path_container).despawn();
+                }
             }
-            commands.entity(root_entity).despawn();
+            if entities.contains(root_entity) {
+                commands.entity(root_entity).despawn();
+            }
         }
     }
 
@@ -934,6 +1101,15 @@ pub fn sync_crew_visuals_system(
             || root.last_rendered_path != loc.path
             || root.last_rendered_order != member.current_order
         {
+            let station_target = match member.current_order {
+                CrewOrder::ManStation(station_pid) => loc.path.last().copied().or_else(|| {
+                    submodules
+                        .iter()
+                        .find(|(pid, sub)| **pid == station_pid && sub.ship_id == loc.ship_id)
+                        .map(|(_, sub)| sub.grid_pos)
+                }),
+                _ => None,
+            };
             sync_crew_order_visuals(
                 &mut commands,
                 &ship_assets,
@@ -942,6 +1118,7 @@ pub fn sync_crew_visuals_system(
                 crew_entity,
                 loc,
                 &member.current_order,
+                station_target,
                 &root,
                 &mut part_transforms,
                 &mut visibility_query,
@@ -1188,6 +1365,7 @@ fn spawn_crew_visual_hierarchy(
     let mut target_move_parts = Vec::with_capacity(2);
     let mut target_repair_parts = Vec::with_capacity(2);
     let mut target_fire_parts = Vec::with_capacity(2);
+    let mut target_station_parts = Vec::with_capacity(2);
 
     let target_glyph_root = commands
         .spawn((
@@ -1264,6 +1442,28 @@ fn spawn_crew_visual_hierarchy(
                     ))
                     .id(),
             );
+
+            // ManStation glyph: octagon frame + forward station helm chevron.
+            target_station_parts.push(
+                parent
+                    .spawn((
+                        Mesh2d(ship_assets.octagon.clone()),
+                        MeshMaterial2d(crew_assets.order_station_mat.clone()),
+                        Transform::from_xyz(0.0, 0.0, 0.0).with_scale(Vec3::new(28.0, 28.0, 1.0)),
+                        Visibility::Hidden,
+                    ))
+                    .id(),
+            );
+            target_station_parts.push(
+                parent
+                    .spawn((
+                        Mesh2d(ship_assets.triangle_right.clone()),
+                        MeshMaterial2d(crew_assets.chassis_dark_mat.clone()),
+                        Transform::from_xyz(1.5, 0.0, 0.05).with_scale(Vec3::new(13.0, 13.0, 1.0)),
+                        Visibility::Hidden,
+                    ))
+                    .id(),
+            );
         })
         .id();
 
@@ -1288,6 +1488,7 @@ fn spawn_crew_visual_hierarchy(
         target_move_parts,
         target_repair_parts,
         target_fire_parts,
+        target_station_parts,
         path_container,
         // Sentinel values force initial order visual sync on first update if active.
         last_rendered_tile: GridPos(u16::MAX, u16::MAX),
@@ -1308,6 +1509,7 @@ fn sync_crew_order_visuals(
     crew_entity: Entity,
     loc: &CrewLocation,
     order: &CrewOrder,
+    station_target: Option<GridPos>,
     root: &CrewVisualRoot,
     part_transforms: &mut Query<
         &mut Transform,
@@ -1318,7 +1520,7 @@ fn sync_crew_order_visuals(
     // Clear existing path segment children before rebuilding for the updated path.
     commands.entity(root.path_container).despawn_children();
 
-    let Some(order_spec) = order_visual_spec(order) else {
+    let Some(order_spec) = order_visual_spec_with_target(order, station_target) else {
         if let Ok(mut vis) = visibility_query.get_mut(root.target_glyph_root) {
             *vis = Visibility::Hidden;
         }
@@ -1345,14 +1547,17 @@ fn sync_crew_order_visuals(
     let show_move = order_spec.kind == OrderGlyphKind::Move;
     let show_repair = order_spec.kind == OrderGlyphKind::Repair;
     let show_fire = order_spec.kind == OrderGlyphKind::FightFire;
+    let show_station = order_spec.kind == OrderGlyphKind::ManStation;
     set_parts_vis(visibility_query, &root.target_move_parts, show_move);
     set_parts_vis(visibility_query, &root.target_repair_parts, show_repair);
     set_parts_vis(visibility_query, &root.target_fire_parts, show_fire);
+    set_parts_vis(visibility_query, &root.target_station_parts, show_station);
 
     let line_mat = match order_spec.kind {
         OrderGlyphKind::Move => crew_assets.order_move_mat.clone(),
         OrderGlyphKind::Repair => crew_assets.order_repair_mat.clone(),
         OrderGlyphKind::FightFire => crew_assets.order_fire_mat.clone(),
+        OrderGlyphKind::ManStation => crew_assets.order_station_mat.clone(),
     };
 
     // Build path chain from current tile through every waypoint, plus final target connector if adjacent.
@@ -1651,7 +1856,7 @@ pub fn spawn_crew_status_hud_system(
             });
 
             root.spawn((
-                Text::new("R-Click tile: Move / Repair / Fight Fire | Esc: Deselect"),
+                Text::new("R-Click tile/station: Move / Repair / [H] Man Station | Esc: Deselect"),
                 TextFont {
                     font_size: FontSize::Px(11.0),
                     ..default()
@@ -1667,7 +1872,8 @@ pub fn spawn_crew_status_hud_system(
 pub fn sync_crew_status_hud_system(
     selected_crew: Res<SelectedCrewState>,
     catalog: Option<Res<DataRegistry>>,
-    crew: Query<(&CrewMember, Option<&CrewExertion>)>,
+    crew: Query<(&CrewMember, Option<&CrewExertion>, &CrewLocation)>,
+    submodules: Query<(&PersistentId, &Submodule)>,
     mut root_query: Query<(&mut Node, &mut BorderColor), With<CrewStatusHudRoot>>,
     mut header_query: Query<
         &mut Text,
@@ -1740,7 +1946,7 @@ pub fn sync_crew_status_hud_system(
 ) {
     let selected_data = selected_crew.selected.and_then(|e| crew.get(e).ok());
 
-    let Some((member, exertion)) = selected_data else {
+    let Some((member, exertion, loc)) = selected_data else {
         for (mut node, _) in &mut root_query {
             node.display = Display::None;
         }
@@ -1783,7 +1989,15 @@ pub fn sync_crew_status_hud_system(
         bg.0 = spec.health_color;
     }
     for mut text in &mut order_query {
-        text.0 = format!("Order: {}", format_crew_order_label(&member.current_order));
+        let order_label = match member.current_order {
+            CrewOrder::ManStation(station_pid) => submodules
+                .iter()
+                .find(|(pid, sub)| **pid == station_pid && sub.ship_id == loc.ship_id)
+                .map(|(_, sub)| format!("[H] Man Station: {}", sub.display_name))
+                .unwrap_or_else(|| format_crew_order_label(&member.current_order)),
+            _ => format_crew_order_label(&member.current_order),
+        };
+        text.0 = format!("Order: {order_label}");
     }
 
     for (hovered, pressed, mut bg, mut border) in &mut order_mode_btn_query {

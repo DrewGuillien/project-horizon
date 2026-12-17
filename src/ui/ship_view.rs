@@ -4,14 +4,19 @@
 //! and `Submodule` components immutably without mutating simulation state.
 
 use crate::components::{
-    GridPos, GridSize, HardpointMount, HardpointSlotType, PersistentId, ShipHull, ShipInteriorGrid,
-    ShipTile, Submodule, SubmoduleCategory, TileKind,
+    CrewLocation, CrewMember, GridPos, GridSize, HardpointMount, HardpointSlotType, MountKind,
+    PersistentId, ShipHull, ShipInteriorGrid, ShipTile, SpaceTransform, Submodule,
+    SubmoduleCategory, TileKind,
 };
-use crate::resources::{DataRegistry, GasDef, SpeciesDef};
+use crate::resources::{DataRegistry, GasDef, HullDef, SpeciesDef};
+use crate::systems::{
+    ShipStationManning, is_mannable_station, is_submodule_powered_and_intact,
+    resolve_station_manning,
+};
 use crate::ui::camera::CameraRig;
 use crate::ui::hull_cutaway::{
-    CUTAWAY_HIDE_THRESHOLD, HullCutawayMaterial, HullRoofLayer, build_hull_roof_mesh,
-    hull_livery_colors,
+    CUTAWAY_HIDE_THRESHOLD, HullCutawayMaterial, HullExteriorSprite, HullRoofLayer,
+    bevy_asset_path, build_hull_roof_mesh, hull_livery_colors, hull_sprite_size,
 };
 use crate::ui::overlays::{
     BREACH_EPICENTER_OFFSET, CRITICAL_O2_THRESHOLD_PCT, FIRE_GLYPH_OFFSET, FireIntensityTier,
@@ -19,6 +24,8 @@ use crate::ui::overlays::{
     classify_gas_hazard, classify_oxygen_tier, fire_glyph_scales, normalized_fire_intensity,
     normalized_o2_fill, venting_chevron_pose,
 };
+use bevy::ecs::entity::Entities;
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::text::{FontSize, FontWeight};
 use std::collections::HashMap;
@@ -40,11 +47,139 @@ const Z_OVERLAY_GAUGE: f32 = 3.90;
 const Z_HAZARD_OVERLAY: f32 = 4.0;
 const Z_CONDUIT_BREAK: f32 = 4.08;
 const Z_HULL_ROOF: f32 = 10.0;
+const Z_HULL_SPRITE: f32 = 10.2;
 
 const O2_BAR_CENTER_X: f32 = -16.5;
 const O2_BAR_BOTTOM_Y: f32 = -8.0;
 const O2_BAR_TRACK_CENTER_Y: f32 = -1.0;
 const O2_BAR_MAX_HEIGHT: f32 = 14.0;
+
+/// Converts authoritative `SpaceTransform` into a Bevy 2D `Transform`, falling back to `bevy_tf`
+/// for minimal UI tests that spawn ships with only `Transform`.
+pub fn resolve_ship_world_transform(
+    space_tf: Option<&SpaceTransform>,
+    bevy_tf: Option<&Transform>,
+) -> Transform {
+    if let Some(st) = space_tf {
+        let x = if st.x.is_finite() { st.x as f32 } else { 0.0 };
+        let y = if st.y.is_finite() { st.y as f32 } else { 0.0 };
+        let rot = if st.rotation.is_finite() {
+            st.rotation
+        } else {
+            0.0
+        };
+        Transform::from_xyz(x, y, 0.0).with_rotation(Quat::from_rotation_z(rot))
+    } else {
+        bevy_tf.copied().unwrap_or_default()
+    }
+}
+
+/// Alert classification for a mannable bridge or weapon station (`Helm`, `FireControl`, `Weapon`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StationAlertKind {
+    Operational,
+    Unmanned,
+    NoPower,
+}
+
+/// Pure, colorblind-safe visual badge specification for a mannable station.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StationBadgeSpec {
+    pub alert: StationAlertKind,
+    pub tag: &'static str,
+    pub icon_label: &'static str,
+    pub border_color: Color,
+}
+
+/// Classifies whether a `Helm`, `FireControl`, or `Weapon` station is `Operational`, `Unmanned`,
+/// or `NoPower` (returning `None` for non-station submodules).
+pub fn classify_station_alert(
+    sub_pid: PersistentId,
+    sub: &Submodule,
+    grid: &ShipInteriorGrid,
+    manning: &ShipStationManning,
+    registry: Option<&DataRegistry>,
+) -> Option<StationBadgeSpec> {
+    if !is_mannable_station(sub.category) {
+        return None;
+    }
+
+    let powered_and_intact = sub.active
+        && sub.health.is_finite()
+        && sub.health > 0.0
+        && is_submodule_powered_and_intact(grid, sub);
+    if !powered_and_intact {
+        return Some(StationBadgeSpec {
+            alert: StationAlertKind::NoPower,
+            tag: "NO POWER",
+            icon_label: "[X]",
+            border_color: palette::DOOR_CLOSED_LEAF,
+        });
+    }
+
+    let alert = match sub.category {
+        SubmoduleCategory::Helm => {
+            if manning.helm_manned {
+                StationAlertKind::Operational
+            } else {
+                StationAlertKind::Unmanned
+            }
+        }
+        SubmoduleCategory::FireControl => {
+            if manning.fire_control_manned {
+                StationAlertKind::Operational
+            } else {
+                StationAlertKind::Unmanned
+            }
+        }
+        SubmoduleCategory::Weapon => {
+            let mount_kind = registry
+                .and_then(|r| r.submodule(&sub.def_id))
+                .and_then(|d| d.weapon_spec.as_ref())
+                .map(|w| w.mount_kind);
+            match mount_kind {
+                Some(MountKind::Fixed) => {
+                    if !manning.fire_control_manned {
+                        StationAlertKind::Unmanned
+                    } else if !manning.fire_control_operational {
+                        StationAlertKind::NoPower
+                    } else {
+                        StationAlertKind::Operational
+                    }
+                }
+                Some(MountKind::Turret) | None => {
+                    if manning.manned_weapon_stations.contains_key(&sub_pid) {
+                        StationAlertKind::Operational
+                    } else {
+                        StationAlertKind::Unmanned
+                    }
+                }
+            }
+        }
+        _ => return None,
+    };
+
+    Some(match alert {
+        StationAlertKind::Operational => StationBadgeSpec {
+            alert,
+            tag: "MANNED",
+            icon_label: "[OK]",
+            border_color: palette::DOOR_OPEN_SEAL,
+        },
+        StationAlertKind::Unmanned => StationBadgeSpec {
+            alert,
+            tag: "UNMANNED",
+            icon_label: "[!]",
+            border_color: palette::DOOR_LOCK_BAR,
+        },
+        StationAlertKind::NoPower => StationBadgeSpec {
+            alert,
+            tag: "NO POWER",
+            icon_label: "[X]",
+            border_color: palette::DOOR_CLOSED_LEAF,
+        },
+    })
+}
 
 /// Sanitizes an arbitrary float into `[0.0, 1.0]`, mapping non-finite values to `0.0`.
 #[inline]
@@ -609,10 +744,16 @@ pub struct TileVisualSlot {
     pub scar_badge: Entity,
 }
 
-/// Marker component for an installed `Submodule`'s visual root entity.
-#[derive(Component, Debug, Clone, Copy)]
+/// Marker component and status badge handles for an installed `Submodule`'s visual root entity.
+#[derive(Component, Debug, Clone)]
 pub struct SubmoduleVisualRoot {
     pub submodule_entity: Entity,
+    pub ship_id: PersistentId,
+    pub station_badge_root: Option<Entity>,
+    pub station_badge_border: Option<Entity>,
+    pub station_badge_text: Option<Entity>,
+    pub station_unmanned_icon_parts: Vec<Entity>,
+    pub station_nopower_icon_parts: Vec<Entity>,
 }
 
 /// Read-only query item for syncing ship visuals from authoritative simulation state.
@@ -621,38 +762,58 @@ type ShipVisualQueryItem<'a> = (
     &'a PersistentId,
     &'a ShipHull,
     &'a ShipInteriorGrid,
+    Option<&'a SpaceTransform>,
     Option<&'a Transform>,
 );
 
-/// Spawns or updates ship interior, hardpoint, hazard, and cutaway roof visuals (read-only on sim).
+type OverlayTransformQuery<'w, 's> = Query<
+    'w,
+    's,
+    &'static mut Transform,
+    (
+        With<TileOverlayVisual>,
+        Without<ShipVisualRoot>,
+        Without<ShipInteriorGrid>,
+    ),
+>;
+
+/// Bundled child-overlay queries for `sync_ship_visuals_system`.
+#[derive(SystemParam)]
+pub struct ShipVisualOverlayQueries<'w, 's> {
+    pub transforms: OverlayTransformQuery<'w, 's>,
+    pub materials: Query<'w, 's, &'static mut MeshMaterial2d<ColorMaterial>>,
+    pub text2d: Query<'w, 's, &'static mut Text2d>,
+}
+
+/// Spawns or updates ship interior, hardpoint, hazard, placeholder `.png` sprite,
+/// and cutaway roof visuals (read-only on sim).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sync_ship_visuals_system(
     mut commands: Commands,
     assets: Res<ShipRenderAssets>,
     rig: Res<CameraRig>,
     catalog: Option<Res<DataRegistry>>,
+    asset_server: Option<Res<AssetServer>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut cutaway_materials: ResMut<Assets<HullCutawayMaterial>>,
     mut registry: ResMut<RenderedShipRegistry>,
     new_or_untracked_ships: Query<ShipVisualQueryItem<'_>, Without<ShipVisualRoot>>,
+    all_ship_poses: Query<
+        (Entity, Option<&SpaceTransform>, Option<&Transform>),
+        With<ShipInteriorGrid>,
+    >,
     changed_ships: Query<(Entity, &ShipHull, &ShipInteriorGrid), Changed<ShipInteriorGrid>>,
     mut root_queries: Query<
         (&mut ShipVisualRoot, &mut Transform),
         (Without<ShipInteriorGrid>, Without<TileOverlayVisual>),
     >,
-    mut overlay_transforms: Query<
-        &mut Transform,
-        (
-            With<TileOverlayVisual>,
-            Without<ShipVisualRoot>,
-            Without<ShipInteriorGrid>,
-        ),
-    >,
+    mut overlays: ShipVisualOverlayQueries,
     mut visibility_query: Query<&mut Visibility>,
-    mut material_query: Query<&mut MeshMaterial2d<ColorMaterial>>,
-    mut text2d_query: Query<&mut Text2d>,
     mut removed_ships: RemovedComponents<ShipInteriorGrid>,
 ) {
+    let material_query = &mut overlays.materials;
+    let overlay_transforms = &mut overlays.transforms;
+    let text2d_query = &mut overlays.text2d;
     let gas_defs = catalog.as_deref().map(|r| &r.gases);
     let default_species = catalog.as_deref().and_then(|r| r.species("human"));
     // 1. Clean up visuals for despawned ships.
@@ -666,31 +827,43 @@ pub fn sync_ship_visuals_system(
     }
 
     // 2. Spawn visual hierarchies for any ship entity not yet tracked.
-    for (ship_entity, ship_pid, hull, grid, ship_transform) in &new_or_untracked_ships {
+    for (ship_entity, ship_pid, hull, grid, space_tf, bevy_tf) in &new_or_untracked_ships {
+        let initial_tf = resolve_ship_world_transform(space_tf, bevy_tf);
         if let Some(&root_entity) = registry.ships.get(&ship_entity) {
-            if let Some(transform) = ship_transform
-                && let Ok((_, mut root_transform)) = root_queries.get_mut(root_entity)
-            {
-                *root_transform = *transform;
+            if let Ok((_, mut root_transform)) = root_queries.get_mut(root_entity) {
+                *root_transform = initial_tf;
             }
             continue;
         }
+        let hull_def = catalog.as_deref().and_then(|r| r.hull(&hull.hull_id));
         let root_entity = spawn_ship_visual_hierarchy(
             &mut commands,
             &assets,
+            asset_server.as_deref(),
             &mut meshes,
             &mut cutaway_materials,
             ship_entity,
             *ship_pid,
             hull,
+            hull_def,
             grid,
-            ship_transform.copied().unwrap_or_default(),
+            initial_tf,
             rig.cutaway_alpha,
             default_species,
             gas_defs,
         );
         registry.ships.insert(ship_entity, root_entity);
         registry.ship_pid_to_root.insert(*ship_pid, root_entity);
+    }
+
+    // 2b. Continuously sync `ShipVisualRoot` world Transform (translation & rotation) from `SpaceTransform`.
+    for (ship_entity, space_tf, bevy_tf) in &all_ship_poses {
+        let Some(&root_entity) = registry.ships.get(&ship_entity) else {
+            continue;
+        };
+        if let Ok((_, mut root_transform)) = root_queries.get_mut(root_entity) {
+            *root_transform = resolve_ship_world_transform(space_tf, bevy_tf);
+        }
     }
 
     // 3. Incrementally update reactive tile slots when `ShipInteriorGrid` changes.
@@ -942,11 +1115,13 @@ fn set_badge_visibility(
 fn spawn_ship_visual_hierarchy(
     commands: &mut Commands,
     assets: &ShipRenderAssets,
+    asset_server: Option<&AssetServer>,
     meshes: &mut Assets<Mesh>,
     cutaway_materials: &mut Assets<HullCutawayMaterial>,
     ship_entity: Entity,
     ship_pid: PersistentId,
     hull: &ShipHull,
+    hull_def: Option<&HullDef>,
     grid: &ShipInteriorGrid,
     initial_transform: Transform,
     cutaway_alpha: f32,
@@ -963,6 +1138,8 @@ fn spawn_ship_visual_hierarchy(
     } else {
         Visibility::Inherited
     };
+    let sprite_path = hull_def.and_then(|def| def.sprite_path.clone());
+    let sprite_size = hull_sprite_size(&hull.hull_id, total_w, total_h);
 
     let mut tile_slots = Vec::with_capacity(grid.tiles.len());
 
@@ -988,6 +1165,37 @@ fn spawn_ship_visual_hierarchy(
                 Transform::from_xyz(0.0, 0.0, Z_HULL_ROOF),
                 roof_visibility,
             ));
+
+            // Placeholder exterior hull `.png` sprite layered cleanly with `hull_cutaway.wgsl`
+            // (or lightweight metadata fallback when `AssetServer` is absent in minimal tests).
+            if let (Some(server), Some(path)) = (asset_server, sprite_path.as_deref()) {
+                let image: Handle<Image> = server.load(bevy_asset_path(path).to_string());
+                parent.spawn((
+                    HullExteriorSprite {
+                        ship_entity,
+                        sprite_path: Some(path.to_string()),
+                        loaded_via_asset_server: true,
+                    },
+                    Sprite {
+                        image,
+                        custom_size: Some(sprite_size),
+                        color: Color::srgba(1.0, 1.0, 1.0, cutaway_alpha.clamp(0.0, 1.0)),
+                        ..default()
+                    },
+                    Transform::from_xyz(0.0, 0.0, Z_HULL_SPRITE),
+                    roof_visibility,
+                ));
+            } else {
+                parent.spawn((
+                    HullExteriorSprite {
+                        ship_entity,
+                        sprite_path: sprite_path.clone(),
+                        loaded_via_asset_server: false,
+                    },
+                    Transform::from_xyz(0.0, 0.0, Z_HULL_SPRITE),
+                    roof_visibility,
+                ));
+            }
 
             // Individual interior tiles + distinct procedural silhouettes + hazard badges.
             for y in 0..grid.height {
@@ -1830,37 +2038,166 @@ fn spawn_tile_visuals(
     }
 }
 
-/// Spawns and maintains `Submodule` footprint overlays linked to their parent ship via `PersistentId`.
+struct StationBadgeEntities {
+    root: Option<Entity>,
+    border: Option<Entity>,
+    text: Option<Entity>,
+    unmanned_icon_parts: Vec<Entity>,
+    nopower_icon_parts: Vec<Entity>,
+}
+
+fn spawn_station_alert_badge(
+    parent: &mut ChildSpawnerCommands<'_>,
+    assets: &ShipRenderAssets,
+    is_station: bool,
+) -> StationBadgeEntities {
+    if !is_station {
+        return StationBadgeEntities {
+            root: None,
+            border: None,
+            text: None,
+            unmanned_icon_parts: Vec::new(),
+            nopower_icon_parts: Vec::new(),
+        };
+    }
+
+    let badge_y = -15.5_f32;
+    let badge_z = 0.90_f32;
+    let mut border = Entity::PLACEHOLDER;
+    let mut text = Entity::PLACEHOLDER;
+    let mut unmanned_icon_parts = Vec::with_capacity(2);
+    let mut nopower_icon_parts = Vec::with_capacity(2);
+
+    let root = parent
+        .spawn((
+            Transform::from_xyz(0.0, badge_y, badge_z),
+            Visibility::Hidden,
+        ))
+        .with_children(|badge| {
+            border = badge
+                .spawn((
+                    Mesh2d(assets.unit_square.clone()),
+                    MeshMaterial2d(assets.door_lock_bar_mat.clone()),
+                    Transform::from_xyz(0.0, 0.0, 0.0).with_scale(Vec3::new(44.0, 12.0, 1.0)),
+                ))
+                .id();
+            badge.spawn((
+                Mesh2d(assets.unit_square.clone()),
+                MeshMaterial2d(assets.gas_badge_bg_mat.clone()),
+                Transform::from_xyz(0.0, 0.0, 0.02).with_scale(Vec3::new(41.5, 9.5, 1.0)),
+            ));
+
+            // Distinct UNMANNED icon: hollow seat ring + diagonal slash.
+            let icon_x = -15.5_f32;
+            unmanned_icon_parts.push(
+                badge
+                    .spawn((
+                        Mesh2d(assets.annulus.clone()),
+                        MeshMaterial2d(assets.door_lock_bar_mat.clone()),
+                        Transform::from_xyz(icon_x, 0.0, 0.05).with_scale(Vec3::new(7.5, 7.5, 1.0)),
+                        Visibility::Hidden,
+                    ))
+                    .id(),
+            );
+            unmanned_icon_parts.push(
+                badge
+                    .spawn((
+                        Mesh2d(assets.unit_square.clone()),
+                        MeshMaterial2d(assets.door_lock_bar_mat.clone()),
+                        Transform::from_xyz(icon_x, 0.0, 0.07)
+                            .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4))
+                            .with_scale(Vec3::new(8.0, 1.8, 1.0)),
+                        Visibility::Hidden,
+                    ))
+                    .id(),
+            );
+
+            // Distinct NO POWER icon: rhombus + severed power bar.
+            nopower_icon_parts.push(
+                badge
+                    .spawn((
+                        Mesh2d(assets.rhombus.clone()),
+                        MeshMaterial2d(assets.door_closed_leaf_mat.clone()),
+                        Transform::from_xyz(icon_x, 0.0, 0.05).with_scale(Vec3::new(7.5, 7.5, 1.0)),
+                        Visibility::Hidden,
+                    ))
+                    .id(),
+            );
+            nopower_icon_parts.push(
+                badge
+                    .spawn((
+                        Mesh2d(assets.unit_square.clone()),
+                        MeshMaterial2d(assets.breach_vent_mat.clone()),
+                        Transform::from_xyz(icon_x, 0.0, 0.07).with_scale(Vec3::new(6.0, 1.8, 1.0)),
+                        Visibility::Hidden,
+                    ))
+                    .id(),
+            );
+
+            text = badge
+                .spawn((
+                    Text2d::new("UNMANNED"),
+                    TextFont {
+                        font_size: FontSize::Px(6.5),
+                        weight: FontWeight::BOLD,
+                        ..default()
+                    },
+                    TextColor(palette::GAS_BADGE_TEXT),
+                    Transform::from_xyz(4.5, 0.0, 0.09),
+                ))
+                .id();
+        })
+        .id();
+
+    StationBadgeEntities {
+        root: Some(root),
+        border: Some(border),
+        text: Some(text),
+        unmanned_icon_parts,
+        nopower_icon_parts,
+    }
+}
+
+/// Spawns and maintains `Submodule` footprint overlays and station `UNMANNED`/`NO POWER` badges
+/// linked to their parent ship via `PersistentId`.
+#[allow(clippy::too_many_arguments)]
 pub fn sync_submodule_visuals_system(
     mut commands: Commands,
+    entities: &Entities,
     assets: Res<ShipRenderAssets>,
+    catalog: Option<Res<DataRegistry>>,
     mut color_materials: ResMut<Assets<ColorMaterial>>,
     mut registry: ResMut<RenderedShipRegistry>,
-    ships: Query<&ShipInteriorGrid>,
-    submodules: Query<(Entity, &Submodule)>,
+    ships: Query<(&PersistentId, &ShipInteriorGrid)>,
+    submodules: Query<(Entity, &PersistentId, &Submodule)>,
+    crew: Query<(&CrewMember, &CrewLocation)>,
+    mut sub_roots: Query<&mut SubmoduleVisualRoot>,
+    mut visibility_query: Query<&mut Visibility>,
+    mut material_query: Query<&mut MeshMaterial2d<ColorMaterial>>,
+    mut text2d_query: Query<&mut Text2d>,
     mut removed_submodules: RemovedComponents<Submodule>,
 ) {
     for removed_entity in removed_submodules.read() {
-        if let Some(vis_root) = registry.submodules.remove(&removed_entity) {
+        if let Some(vis_root) = registry.submodules.remove(&removed_entity)
+            && entities.contains(vis_root)
+        {
             commands.entity(vis_root).despawn();
         }
     }
 
-    for (sub_entity, sub) in &submodules {
+    let mut ship_grids: HashMap<PersistentId, &ShipInteriorGrid> = HashMap::new();
+    for (pid, grid) in &ships {
+        ship_grids.insert(*pid, grid);
+    }
+
+    for (sub_entity, _, sub) in &submodules {
         if registry.submodules.contains_key(&sub_entity) {
             continue;
         }
         let Some(&ship_root) = registry.ship_pid_to_root.get(&sub.ship_id) else {
             continue;
         };
-        let Some(ship_entity) = registry
-            .ships
-            .iter()
-            .find_map(|(&ship_e, &root_e)| (root_e == ship_root).then_some(ship_e))
-        else {
-            continue;
-        };
-        let Ok(grid) = ships.get(ship_entity) else {
+        let Some(&grid) = ship_grids.get(&sub.ship_id) else {
             continue;
         };
 
@@ -1877,12 +2214,16 @@ pub fn sync_submodule_visuals_system(
 
         let trim_mat = color_materials.add(ColorMaterial::from_color(spec.trim_color));
         let icon_mat = color_materials.add(ColorMaterial::from_color(spec.icon_color));
+        let mut badge_entities = StationBadgeEntities {
+            root: None,
+            border: None,
+            text: None,
+            unmanned_icon_parts: Vec::new(),
+            nopower_icon_parts: Vec::new(),
+        };
 
         let vis_root = commands
             .spawn((
-                SubmoduleVisualRoot {
-                    submodule_entity: sub_entity,
-                },
                 ChildOf(ship_root),
                 Transform::from_xyz(center.x, center.y, Z_SUBMODULE),
                 Visibility::default(),
@@ -1916,10 +2257,109 @@ pub fn sync_submodule_visuals_system(
                     spec.silhouette,
                     footprint_w.min(footprint_h),
                 );
+                badge_entities =
+                    spawn_station_alert_badge(parent, &assets, is_mannable_station(sub.category));
             })
             .id();
 
+        commands.entity(vis_root).insert(SubmoduleVisualRoot {
+            submodule_entity: sub_entity,
+            ship_id: sub.ship_id,
+            station_badge_root: badge_entities.root,
+            station_badge_border: badge_entities.border,
+            station_badge_text: badge_entities.text,
+            station_unmanned_icon_parts: badge_entities.unmanned_icon_parts,
+            station_nopower_icon_parts: badge_entities.nopower_icon_parts,
+        });
+
         registry.submodules.insert(sub_entity, vis_root);
+    }
+
+    // Group submodules and crew by ship_id to evaluate mandatory station manning alerts.
+    let mut subs_by_ship: HashMap<PersistentId, Vec<(&PersistentId, &Submodule)>> = HashMap::new();
+    let mut sub_lookup: HashMap<Entity, (&PersistentId, &Submodule)> = HashMap::new();
+    for (ent, pid, sub) in &submodules {
+        subs_by_ship
+            .entry(sub.ship_id)
+            .or_default()
+            .push((pid, sub));
+        sub_lookup.insert(ent, (pid, sub));
+    }
+
+    let mut crew_by_ship: HashMap<PersistentId, Vec<(&CrewMember, &CrewLocation)>> = HashMap::new();
+    for (member, loc) in &crew {
+        crew_by_ship
+            .entry(loc.ship_id)
+            .or_default()
+            .push((member, loc));
+    }
+
+    let mut manning_by_ship: HashMap<PersistentId, ShipStationManning> = HashMap::new();
+    for (&ship_pid, &grid) in &ship_grids {
+        let ship_subs = subs_by_ship
+            .get(&ship_pid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let ship_crew = crew_by_ship
+            .get(&ship_pid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        manning_by_ship.insert(
+            ship_pid,
+            resolve_station_manning(ship_pid, grid, ship_subs, ship_crew),
+        );
+    }
+
+    for sub_root in &mut sub_roots {
+        let Some(badge_root) = sub_root.station_badge_root else {
+            continue;
+        };
+        let Some(&(sub_pid, sub)) = sub_lookup.get(&sub_root.submodule_entity) else {
+            continue;
+        };
+        let Some(&grid) = ship_grids.get(&sub.ship_id) else {
+            continue;
+        };
+        let Some(manning) = manning_by_ship.get(&sub.ship_id) else {
+            continue;
+        };
+        let Some(spec) = classify_station_alert(*sub_pid, sub, grid, manning, catalog.as_deref())
+        else {
+            set_badge_visibility(&mut visibility_query, badge_root, false);
+            continue;
+        };
+
+        let show_alert = spec.alert != StationAlertKind::Operational;
+        set_badge_visibility(&mut visibility_query, badge_root, show_alert);
+        if !show_alert {
+            continue;
+        }
+
+        let is_unmanned = spec.alert == StationAlertKind::Unmanned;
+        set_entities_visibility(
+            &mut visibility_query,
+            &sub_root.station_unmanned_icon_parts,
+            is_unmanned,
+        );
+        set_entities_visibility(
+            &mut visibility_query,
+            &sub_root.station_nopower_icon_parts,
+            !is_unmanned,
+        );
+        if let Some(border_e) = sub_root.station_badge_border
+            && let Ok(mut mat) = material_query.get_mut(border_e)
+        {
+            mat.0 = if is_unmanned {
+                assets.door_lock_bar_mat.clone()
+            } else {
+                assets.door_closed_leaf_mat.clone()
+            };
+        }
+        if let Some(text_e) = sub_root.station_badge_text
+            && let Ok(mut text2d) = text2d_query.get_mut(text_e)
+        {
+            text2d.0 = spec.tag.to_string();
+        }
     }
 }
 

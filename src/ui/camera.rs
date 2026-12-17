@@ -4,8 +4,9 @@
 //! and cursor-anchored zooming behave identically across HiDPI displays on Windows,
 //! Linux, and macOS.
 
-use crate::components::ShipInteriorGrid;
-use crate::ui::tile_picker::HudPointerBlockers;
+use crate::components::{ShipInteriorGrid, SpaceTransform};
+use crate::ui::ship_view::resolve_ship_world_transform;
+use crate::ui::tile_picker::{HudPointerBlockers, SelectedTileState};
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -75,6 +76,8 @@ pub struct CameraRig {
     pub target_scale: f32,
     pub current_scale: f32,
     pub cutaway_alpha: f32,
+    pub follow_ship: bool,
+    pub last_followed_ship_pos: Option<Vec2>,
     pub last_drag_cursor_logical: Option<Vec2>,
     pub right_press_origin_logical: Option<Vec2>,
     pub right_drag_exceeded_deadzone: bool,
@@ -97,6 +100,8 @@ impl Default for CameraRig {
             target_scale: cfg.default_scale,
             current_scale: cfg.default_scale,
             cutaway_alpha: alpha,
+            follow_ship: true,
+            last_followed_ship_pos: None,
             last_drag_cursor_logical: None,
             right_press_origin_logical: None,
             right_drag_exceeded_deadzone: false,
@@ -124,6 +129,19 @@ impl CameraRig {
     /// Returns the active zoom mode classification based on `cutaway_alpha`.
     pub fn zoom_mode(&self) -> CameraZoomMode {
         camera_zoom_mode(self.cutaway_alpha)
+    }
+
+    /// Toggles `follow_ship`, snapping `target_position` to `ship_pos` when enabled
+    /// or clearing `last_followed_ship_pos` when disabled.
+    pub fn toggle_follow_ship(&mut self, ship_pos: Option<Vec2>) {
+        self.follow_ship = !self.follow_ship;
+        if self.follow_ship {
+            let pos = ship_pos.unwrap_or(Vec2::ZERO);
+            self.target_position = pos;
+            self.last_followed_ship_pos = Some(pos);
+        } else {
+            self.last_followed_ship_pos = None;
+        }
     }
 }
 
@@ -282,13 +300,33 @@ pub fn camera_input_system(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut wheel_messages: MessageReader<MouseWheel>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    ship_transforms: Query<&Transform, (With<ShipInteriorGrid>, Without<MainCamera>)>,
+    ship_transforms: Query<
+        (Option<&SpaceTransform>, Option<&Transform>),
+        (With<ShipInteriorGrid>, Without<MainCamera>),
+    >,
     hud_blockers: HudPointerBlockers,
+    selected_tile: Option<Res<SelectedTileState>>,
     config: Res<CameraConfig>,
     mut rig: ResMut<CameraRig>,
 ) {
     let dt = time.delta_secs();
     rig.right_click_released = false;
+
+    let active_ship_pos = ship_transforms
+        .iter()
+        .next()
+        .map(|(st, bt)| resolve_ship_world_transform(st, bt).translation.truncate());
+
+    if rig.follow_ship {
+        if let Some(ship_pos) = active_ship_pos {
+            if let Some(prev) = rig.last_followed_ship_pos {
+                rig.target_position += ship_pos - prev;
+            }
+            rig.last_followed_ship_pos = Some(ship_pos);
+        }
+    } else {
+        rig.last_followed_ship_pos = None;
+    }
 
     // 1. Keyboard WASD / Arrow panning (scaled by current zoom so pan speed feels consistent).
     let mut pan_dir = Vec2::ZERO;
@@ -310,7 +348,7 @@ pub fn camera_input_system(
         rig.target_position += pan_delta;
     }
 
-    // 2. Quick zoom preset toggle (Z) and recenter on ship (C / Home).
+    // 2. Quick zoom preset toggle (Z), camera-follow toggle (F), and recenter on ship (C / Home).
     if keys.just_pressed(KeyCode::KeyZ) {
         let midpoint = 0.5 * (config.interior_preset_scale + config.tactical_preset_scale);
         rig.target_scale = if rig.target_scale > midpoint {
@@ -320,13 +358,24 @@ pub fn camera_input_system(
         };
     }
 
+    let _ = &selected_tile;
+    #[cfg(feature = "dev-tools")]
+    let dev_tile_active = selected_tile
+        .as_deref()
+        .is_some_and(|s| s.selected.or(s.hovered).is_some());
+    #[cfg(not(feature = "dev-tools"))]
+    let dev_tile_active = false;
+
+    if keys.just_pressed(KeyCode::KeyF) && !dev_tile_active {
+        rig.toggle_follow_ship(active_ship_pos);
+    }
+
     if keys.just_pressed(KeyCode::KeyC) || keys.just_pressed(KeyCode::Home) {
-        let ship_pos = ship_transforms
-            .iter()
-            .next()
-            .map(|t| t.translation.truncate())
-            .unwrap_or(Vec2::ZERO);
+        let ship_pos = active_ship_pos.unwrap_or(Vec2::ZERO);
         rig.target_position = ship_pos;
+        if rig.follow_ship {
+            rig.last_followed_ship_pos = Some(ship_pos);
+        }
     }
 
     // 3. Keyboard zoom (+/-).

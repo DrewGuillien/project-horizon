@@ -3,14 +3,17 @@
 //! Reads authoritative `ShipInteriorGrid` and `Transform` immutably and emits
 //! `ToggleDoor` commands without mutating simulation state directly.
 
-use crate::components::{GridPos, ShipInteriorGrid};
+use crate::components::{GridPos, ShipInteriorGrid, SpaceTransform};
 use crate::resources::DataRegistry;
 use crate::systems::{ToggleDoor, tile_has_door};
 use crate::ui::camera::{CameraRig, MainCamera};
 use crate::ui::crew_ui::SelectedCrewState;
+use crate::ui::flight_planner::FlightPlannerState;
 use crate::ui::hud::hud_palette;
 use crate::ui::overlays::format_tile_telemetry_with_context;
-use crate::ui::ship_view::{ShipRenderAssets, TILE_SIZE, grid_to_local_center};
+use crate::ui::ship_view::{
+    ShipRenderAssets, TILE_SIZE, grid_to_local_center, resolve_ship_world_transform,
+};
 use bevy::ecs::system::SystemParam;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
@@ -34,6 +37,22 @@ pub struct TileTarget {
 pub struct SelectedTileState {
     pub hovered: Option<TileTarget>,
     pub selected: Option<TileTarget>,
+}
+
+impl SelectedTileState {
+    /// Clears stale `selected` and `hovered` tile targets when they no longer exist.
+    pub fn clear_stale_with(&mut self, mut is_valid: impl FnMut(TileTarget) -> bool) {
+        if let Some(current) = self.selected
+            && !is_valid(current)
+        {
+            self.selected = None;
+        }
+        if let Some(hovered) = self.hovered
+            && !is_valid(hovered)
+        {
+            self.hovered = None;
+        }
+    }
 }
 
 /// Marker component placed on HUD panels/buttons that should block world-space tile picking.
@@ -89,6 +108,29 @@ pub fn logical_cursor_to_world_2d(
         viewport_logical_size.y * 0.5 - cursor_logical.y,
     );
     Some(camera_pos + offset_from_center * camera_scale)
+}
+
+/// Resolves the primary window's cursor position into 2D world coordinates using `MainCamera`
+/// with a deterministic orthographic fallback for headless/minimal test apps.
+pub fn primary_cursor_world_2d(
+    windows: &Query<&Window, With<PrimaryWindow>>,
+    cameras: &Query<(&Camera, &Transform, &GlobalTransform), With<MainCamera>>,
+    rig: &CameraRig,
+) -> Option<Vec2> {
+    let window = windows.single().ok()?;
+    let cursor_logical = window.cursor_position()?;
+    let (camera, cam_transform, cam_global) = cameras.single().ok()?;
+    camera
+        .viewport_to_world_2d(cam_global, cursor_logical)
+        .ok()
+        .or_else(|| {
+            logical_cursor_to_world_2d(
+                cursor_logical,
+                Vec2::new(window.width(), window.height()),
+                cam_transform.translation.truncate(),
+                rig.current_scale,
+            )
+        })
 }
 
 /// Maps a 2D world-space coordinate into a `GridPos` within a ship grid, or `None` if outside.
@@ -157,61 +199,47 @@ pub fn tile_pointer_picking_system(
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &Transform, &GlobalTransform), With<MainCamera>>,
     rig: Res<CameraRig>,
-    ships: Query<(Entity, &ShipInteriorGrid, Option<&Transform>)>,
+    ships: Query<(
+        Entity,
+        &ShipInteriorGrid,
+        Option<&SpaceTransform>,
+        Option<&Transform>,
+    )>,
     hud_blockers: HudPointerBlockers,
+    planner_state: Option<Res<FlightPlannerState>>,
     selected_crew: Option<Res<SelectedCrewState>>,
     mut selected_state: ResMut<SelectedTileState>,
     mut door_writer: MessageWriter<ToggleDoor>,
 ) {
-    // Clear stale selection if the ship entity or coordinates no longer exist.
-    if let Some(current) = selected_state.selected {
-        let valid = ships
-            .get(current.ship_entity)
+    // Clear stale selection/hover if the ship entity or coordinates no longer exist.
+    selected_state.clear_stale_with(|target| {
+        ships
+            .get(target.ship_entity)
             .ok()
-            .and_then(|(_, grid, _)| grid.get(current.pos.x(), current.pos.y()))
-            .is_some();
-        if !valid {
-            selected_state.selected = None;
-        }
-    }
+            .and_then(|(_, grid, _, _)| grid.get(target.pos.x(), target.pos.y()))
+            .is_some()
+    });
 
-    if hud_blockers.is_blocked() {
+    if hud_blockers.is_blocked() || planner_state.is_some_and(|p| p.planner_mode) {
         selected_state.hovered = None;
         return;
     }
 
-    let Ok(window) = windows.single() else {
-        selected_state.hovered = None;
-        return;
-    };
-    let Some(cursor_logical) = window.cursor_position() else {
+    let Some(world_pos) = primary_cursor_world_2d(&windows, &cameras, &rig) else {
         selected_state.hovered = None;
         return;
     };
 
-    let Ok((camera, cam_transform, cam_global)) = cameras.single() else {
-        selected_state.hovered = None;
-        return;
-    };
-
-    let world_pos = camera
-        .viewport_to_world_2d(cam_global, cursor_logical)
-        .ok()
-        .or_else(|| {
-            logical_cursor_to_world_2d(
-                cursor_logical,
-                Vec2::new(window.width(), window.height()),
-                cam_transform.translation.truncate(),
-                rig.current_scale,
-            )
-        });
-
-    let Some(world_pos) = world_pos else {
-        selected_state.hovered = None;
-        return;
-    };
-
-    let hovered_target = pick_tile_at_world_pos(world_pos, ships.iter());
+    let resolved_ships: Vec<(Entity, &ShipInteriorGrid, Transform)> = ships
+        .iter()
+        .map(|(e, grid, st, bt)| (e, grid, resolve_ship_world_transform(st, bt)))
+        .collect();
+    let hovered_target = pick_tile_at_world_pos(
+        world_pos,
+        resolved_ships
+            .iter()
+            .map(|(e, grid, tf)| (*e, *grid, Some(tf))),
+    );
     selected_state.hovered = hovered_target;
 
     let left_click_consumed = selected_crew.is_some_and(|c| c.consumed_left_click);
@@ -221,7 +249,7 @@ pub fn tile_pointer_picking_system(
             selected_state.selected = Some(target);
 
             if already_selected
-                && let Ok((_, grid, _)) = ships.get(target.ship_entity)
+                && let Ok((_, grid, _, _)) = ships.get(target.ship_entity)
                 && let Some(tile) = grid.get(target.pos.x(), target.pos.y())
                 && tile_has_door(tile.kind)
             {
@@ -239,7 +267,11 @@ pub fn tile_pointer_picking_system(
 type ShipGridTransformQuery<'w, 's> = Query<
     'w,
     's,
-    (&'static ShipInteriorGrid, Option<&'static Transform>),
+    (
+        &'static ShipInteriorGrid,
+        Option<&'static SpaceTransform>,
+        Option<&'static Transform>,
+    ),
     (Without<TileHoverReticle>, Without<TileSelectionReticle>),
 >;
 
@@ -252,11 +284,18 @@ pub fn sync_tile_reticles_system(
     mut commands: Commands,
     assets: Res<ShipRenderAssets>,
     mut color_materials: ResMut<Assets<ColorMaterial>>,
-    selected_state: Res<SelectedTileState>,
+    mut selected_state: ResMut<SelectedTileState>,
     ships: ShipGridTransformQuery<'_, '_>,
     mut hover_reticle: ReticleQuery<'_, '_, TileHoverReticle, TileSelectionReticle>,
     mut select_reticle: ReticleQuery<'_, '_, TileSelectionReticle, TileHoverReticle>,
 ) {
+    selected_state.clear_stale_with(|target| {
+        ships
+            .get(target.ship_entity)
+            .ok()
+            .and_then(|(grid, _, _)| grid.get(target.pos.x(), target.pos.y()))
+            .is_some()
+    });
     if hover_reticle.is_empty() {
         let hover_mat = color_materials.add(ColorMaterial::from_color(Color::srgba(
             0.34, 0.71, 0.91, 0.90,
@@ -350,7 +389,7 @@ fn update_reticle_transform<M: Component, Other: Component>(
         return;
     };
 
-    let Ok((grid, maybe_ship_transform)) = ships.get(target.ship_entity) else {
+    let Ok((grid, maybe_space_tf, maybe_ship_transform)) = ships.get(target.ship_entity) else {
         for (_, mut vis) in reticle_query.iter_mut() {
             *vis = Visibility::Hidden;
         }
@@ -371,7 +410,7 @@ fn update_reticle_transform<M: Component, Other: Component>(
         grid.height,
         TILE_SIZE,
     );
-    let ship_transform = maybe_ship_transform.copied().unwrap_or_default();
+    let ship_transform = resolve_ship_world_transform(maybe_space_tf, maybe_ship_transform);
     let world_center = ship_transform
         .to_matrix()
         .transform_point3(local.extend(0.0));

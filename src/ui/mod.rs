@@ -4,10 +4,12 @@ pub mod camera;
 pub mod crew_ui;
 #[cfg(feature = "dev-tools")]
 pub mod dev_tools;
+pub mod flight_planner;
 pub mod hud;
 pub mod hull_cutaway;
 pub mod overlays;
 pub mod ship_view;
+pub mod space_backdrop;
 pub mod tile_picker;
 
 pub use camera::{
@@ -27,17 +29,30 @@ pub use crew_ui::{
     crew_local_position, crew_palette, crew_pointer_picking_system, crew_visual_spec,
     crew_visual_spec_for_species, crew_world_position, department_badge, format_crew_order_label,
     format_crew_status_summary, format_crew_status_summary_for_species, order_for_tile,
-    order_visual_spec, pick_crew_at_world_pos, rank_tag, resolve_species_display_name,
-    spawn_crew_status_hud_system, species_badge_tag, species_silhouette_for_id,
-    sync_crew_status_hud_system, sync_crew_visuals_system,
+    order_for_tile_with_stations, order_visual_spec, order_visual_spec_with_target,
+    pick_crew_at_world_pos, rank_tag, resolve_species_display_name, spawn_crew_status_hud_system,
+    species_badge_tag, species_silhouette_for_id, sync_crew_status_hud_system,
+    sync_crew_visuals_system,
 };
 #[cfg(feature = "dev-tools")]
 pub use dev_tools::{
-    DevActionButton, DevActionButtonText, DevGasAdjustButton, DevGasAdjustButtonText,
-    DevHotkeyAction, DevPaletteAction, DevToolsDrawerBody, DevToolsGasContainer,
-    DevToolsPaletteRoot, DevToolsState, DevToolsTelemetryText, DevToolsToggleButton,
-    DevToolsToggleText, dev_hotkey_command, dev_tools_hotkey_system,
-    spawn_dev_tools_palette_system, sync_dev_tools_palette_system,
+    DEV_HULL_SWITCH_OPTIONS, DevActionButton, DevActionButtonText, DevGasAdjustButton,
+    DevGasAdjustButtonText, DevHotkeyAction, DevHullSwitchButton, DevHullSwitchButtonText,
+    DevPaletteAction, DevToolsDrawerBody, DevToolsGasContainer, DevToolsPaletteRoot, DevToolsState,
+    DevToolsTelemetryText, DevToolsToggleButton, DevToolsToggleText, dev_hotkey_command,
+    dev_tools_hotkey_system, spawn_dev_tools_palette_system, sync_dev_tools_palette_system,
+};
+pub use flight_planner::{
+    BezierDragTarget, CameraFollowToggleButton, CameraFollowToggleText, CameraZoomBadgeText,
+    ClearFlightPlanButton, FacingModeToggleButton, FacingModeToggleText, FireControlStatusPill,
+    FireControlStatusText, FlightPlannerHudRoot, FlightPlannerModeButton, FlightPlannerModeText,
+    FlightPlannerState, FlightRenderAssets, FlightSplineContainer, FlightTelemetryText,
+    FlightVisualsRoot, HelmStationStatusPill, HelmStationStatusText, VelocityGhostRoot,
+    WaypointSpeedButton, WaypointSpeedText, active_trimmed_segments, adjust_waypoint_speed_command,
+    append_waypoint_command, drag_bezier_handle_command, flight_palette,
+    flight_planner_input_system, next_facing_mode, pick_bezier_handle, remove_waypoint_command,
+    spawn_flight_planner_hud_system, speed_pip_count, sync_flight_planner_hud_system,
+    sync_flight_planner_visuals_system, trim_bezier_segment_from_t, velocity_ghost_spec,
 };
 pub use hud::{
     ClockButtonKind, SimClockBadgeSpec, SimClockButton, SimClockButtonLabel, SimClockElapsedText,
@@ -47,8 +62,8 @@ pub use hud::{
 };
 pub use hull_cutaway::{
     CUTAWAY_HIDE_THRESHOLD, HULL_CUTAWAY_SHADER_ASSET_PATH, HullCutawayMaterial,
-    HullCutawayUniform, HullRoofLayer, build_hull_roof_mesh, hull_livery_colors,
-    sync_hull_cutaway_system,
+    HullCutawayUniform, HullExteriorSprite, HullRoofLayer, bevy_asset_path, build_hull_roof_mesh,
+    hull_livery_colors, hull_sprite_size, sync_hull_cutaway_system,
 };
 pub use overlays::{
     BREACH_EPICENTER_OFFSET, CRITICAL_O2_THRESHOLD_PCT, DEFAULT_TOXIC_CO2_MAX_SAFE_PCT,
@@ -61,23 +76,32 @@ pub use overlays::{
     normalized_fire_intensity, normalized_o2_fill, sorted_nonzero_tile_gases, venting_chevron_pose,
 };
 pub use ship_view::{
-    ConduitState, RenderedShipRegistry, ShipRenderAssets, ShipVisualRoot, SubmoduleSilhouette,
-    SubmoduleVisualRoot, SubmoduleVisualSpec, TILE_SIZE, TileSilhouette, TileVisualSlot,
-    TileVisualSpec, grid_to_local_center, submodule_to_local_center, submodule_visual_spec,
+    ConduitState, RenderedShipRegistry, ShipRenderAssets, ShipVisualRoot, StationAlertKind,
+    StationBadgeSpec, SubmoduleSilhouette, SubmoduleVisualRoot, SubmoduleVisualSpec, TILE_SIZE,
+    TileSilhouette, TileVisualSlot, TileVisualSpec, classify_station_alert, grid_to_local_center,
+    resolve_ship_world_transform, submodule_to_local_center, submodule_visual_spec,
     sync_ship_visuals_system, sync_submodule_visuals_system, tile_visual_spec,
     tile_visual_spec_for_context,
+};
+pub use space_backdrop::{
+    BACKDROP_GRID_HALF_LINES, BACKDROP_GRID_SPACING, BACKDROP_MAJOR_INTERVAL, BACKDROP_STAR_COUNT,
+    BACKDROP_STAR_SPAN, BackdropGridLine, BackdropRoot, BackdropStar, BackdropStarSpec, GridAxis,
+    deterministic_star_spec, snap_grid_origin, sync_space_backdrop_system, wrap_backdrop_coord,
 };
 pub use tile_picker::{
     HudInputBlocker, HudPointerBlockers, SelectedTileState, TileHoverReticle,
     TileInspectorHeaderText, TileInspectorHudRoot, TileInspectorTelemetryText,
     TileSelectionReticle, TileTarget, logical_cursor_to_world_2d, pick_tile_at_world_pos,
-    spawn_tile_inspector_hud_system, sync_tile_inspector_hud_system, sync_tile_reticles_system,
-    tile_pointer_picking_system, world_to_ship_grid_pos,
+    primary_cursor_world_2d, spawn_tile_inspector_hud_system, sync_tile_inspector_hud_system,
+    sync_tile_reticles_system, tile_pointer_picking_system, world_to_ship_grid_pos,
 };
 
+use crate::systems::{
+    AssignCrewOrder, ClearBezierFlightPlan, SetBezierFlightPlan, SetSimClock, SimCommandSet,
+    ToggleDoor,
+};
 #[cfg(feature = "dev-tools")]
-use crate::systems::DevHazardCommand;
-use crate::systems::{AssignCrewOrder, SetSimClock, SimCommandSet, ToggleDoor};
+use crate::systems::{DevHazardCommand, DevSwitchShipHullCommand};
 use bevy::asset::AssetPlugin;
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
@@ -91,20 +115,22 @@ pub struct UiPlugin;
 impl Plugin for UiPlugin {
     fn build(&self, app: &mut App) {
         if app.is_plugin_added::<AssetPlugin>() {
+            if !app.world().contains_resource::<Assets<Image>>() {
+                app.init_asset::<Image>();
+            }
             app.add_plugins(Material2dPlugin::<HullCutawayMaterial>::default());
-        } else {
-            if !app.world().contains_resource::<Assets<Mesh>>() {
-                app.init_resource::<Assets<Mesh>>();
-            }
-            if !app.world().contains_resource::<Assets<ColorMaterial>>() {
-                app.init_resource::<Assets<ColorMaterial>>();
-            }
-            if !app
-                .world()
-                .contains_resource::<Assets<HullCutawayMaterial>>()
-            {
-                app.init_resource::<Assets<HullCutawayMaterial>>();
-            }
+        }
+        if !app.world().contains_resource::<Assets<Mesh>>() {
+            app.init_resource::<Assets<Mesh>>();
+        }
+        if !app.world().contains_resource::<Assets<ColorMaterial>>() {
+            app.init_resource::<Assets<ColorMaterial>>();
+        }
+        if !app
+            .world()
+            .contains_resource::<Assets<HullCutawayMaterial>>()
+        {
+            app.init_resource::<Assets<HullCutawayMaterial>>();
         }
 
         if !app.is_plugin_added::<ButtonPlugin>() {
@@ -129,6 +155,18 @@ impl Plugin for UiPlugin {
         if !app.world().contains_resource::<Messages<AssignCrewOrder>>() {
             app.add_message::<AssignCrewOrder>();
         }
+        if !app
+            .world()
+            .contains_resource::<Messages<SetBezierFlightPlan>>()
+        {
+            app.add_message::<SetBezierFlightPlan>();
+        }
+        if !app
+            .world()
+            .contains_resource::<Messages<ClearBezierFlightPlan>>()
+        {
+            app.add_message::<ClearBezierFlightPlan>();
+        }
         #[cfg(feature = "dev-tools")]
         if !app
             .world()
@@ -136,16 +174,29 @@ impl Plugin for UiPlugin {
         {
             app.add_message::<DevHazardCommand>();
         }
+        #[cfg(feature = "dev-tools")]
+        if !app
+            .world()
+            .contains_resource::<Messages<DevSwitchShipHullCommand>>()
+        {
+            app.add_message::<DevSwitchShipHullCommand>();
+        }
+
+        if !app.world().contains_resource::<ClearColor>() {
+            app.insert_resource(ClearColor(Color::srgb(0.02, 0.03, 0.06)));
+        }
 
         app.init_resource::<CameraConfig>()
             .init_resource::<CameraRig>()
             .init_resource::<DiegeticOverlayState>()
             .init_resource::<RenderedShipRegistry>()
             .init_resource::<ShipRenderAssets>()
+            .init_resource::<FlightRenderAssets>()
             .init_resource::<CrewRenderAssets>()
             .init_resource::<RenderedCrewRegistry>()
             .init_resource::<SelectedCrewState>()
-            .init_resource::<SelectedTileState>();
+            .init_resource::<SelectedTileState>()
+            .init_resource::<FlightPlannerState>();
 
         #[cfg(feature = "dev-tools")]
         app.init_resource::<DevToolsState>();
@@ -155,6 +206,7 @@ impl Plugin for UiPlugin {
             (
                 spawn_main_camera_system,
                 spawn_sim_clock_hud_system,
+                spawn_flight_planner_hud_system,
                 spawn_crew_status_hud_system,
                 spawn_tile_inspector_hud_system,
             ),
@@ -167,6 +219,7 @@ impl Plugin for UiPlugin {
             Update,
             (
                 camera_input_system,
+                flight_planner_input_system,
                 crew_pointer_picking_system,
                 tile_pointer_picking_system,
                 sim_clock_hotkey_system,
@@ -181,16 +234,25 @@ impl Plugin for UiPlugin {
         app.add_systems(
             Update,
             (
-                camera_apply_system,
-                sync_hull_cutaway_system,
-                sync_ship_visuals_system,
-                animate_diegetic_overlays_system,
-                sync_submodule_visuals_system,
-                sync_crew_visuals_system,
-                sync_tile_reticles_system,
-                sync_sim_clock_hud_system,
-                sync_crew_status_hud_system,
-                sync_tile_inspector_hud_system,
+                (
+                    camera_apply_system,
+                    sync_space_backdrop_system,
+                    sync_hull_cutaway_system,
+                    sync_ship_visuals_system,
+                    animate_diegetic_overlays_system,
+                    sync_submodule_visuals_system,
+                    sync_crew_visuals_system,
+                    sync_flight_planner_visuals_system,
+                    sync_tile_reticles_system,
+                )
+                    .chain(),
+                (
+                    sync_sim_clock_hud_system,
+                    sync_flight_planner_hud_system,
+                    sync_crew_status_hud_system,
+                    sync_tile_inspector_hud_system,
+                )
+                    .chain(),
             )
                 .chain()
                 .after(SimCommandSet::Apply),
