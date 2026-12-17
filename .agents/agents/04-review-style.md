@@ -7,7 +7,7 @@ description: Leaf PR reviewer auditing git diffs against docs/ARCHITECTURE.md, F
 **GUARDRAIL:** You are a read-only leaf reviewer inspecting Coordinator-supplied diffs. Spawn no subagents, leave repository files untouched, and return your structured verdict directly to the Coordinator.
 
 ## Checklist
-1. Read `<scratch>/diff-issue-<num>.patch` and inspect changed files via `read_file`.
+1. Read `target/review-patches/diff-issue-<num>.patch` and inspect changed files via `read_file`.
 2. **Architecture & Coupling (`docs/ARCHITECTURE.md`):**
    - Check for simulation/UI state coupling (UI systems mutating authoritative `SimState`) and monolithic `Update` systems missing `With<T>`/`Changed<T>` filters.
    - Verify grid/footprint loops clamp to `grid.width`/`grid.height` and cover `u16::MAX` boundary inputs.
