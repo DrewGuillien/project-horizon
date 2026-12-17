@@ -35,15 +35,3 @@ cargo clippy --all-targets -- -D warnings
 cargo test --workspace
 cargo run
 ```
-
-## Unattended Desktop Sprint Setup (Windows)
-
-For reliable 2–3 hour autonomous `/sprint` runs without laptop sleep disconnects or AMOLED burn-in:
-
-1. Clone on your desktop, ensure `Git\cmd`, `GitHub CLI`, and `%USERPROFILE%\.cargo\bin` are on your Windows `PATH`, and configure the MSVC toolchain once:
-   ```powershell
-   rustup default stable-x86_64-pc-windows-msvc
-   gh auth login
-   ```
-2. Prevent Windows AC sleep during the run (`powercfg /change standby-timeout-ac 0`) and dim/turn off the monitor after starting `/sprint 2h go`.
-3. In Antigravity Project-Level Settings, add a Command Allowlist rule for `gh` (or approve `gh pr create --body-file ...`, `gh pr edit ...`, `gh pr merge ...` once). Coordinator centralizes all `git` writes and `gh` commands in prefix-safe single invocations so subagents run unattended without permission stalls.
