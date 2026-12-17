@@ -30,6 +30,8 @@ labels=(
   "wave:1|bfdadc|Sprint Execution Wave 1"
   "wave:2|bfdadc|Sprint Execution Wave 2"
   "wave:3|bfdadc|Sprint Execution Wave 3"
+  "wave:4|bfdadc|Sprint Execution Wave 4"
+  "wave:5|bfdadc|Sprint Execution Wave 5"
   "bounces:1|f9d0c4|Failed review once (1 bounce remaining)"
   "bounces:2|b60205|Circuit breaker triggered (2 bounces)"
 

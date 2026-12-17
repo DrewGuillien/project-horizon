@@ -8,5 +8,5 @@ Operate at the architectural level—establishing system boundaries, deep module
 
 ## Responsibilities
 - Maintain `docs/ARCHITECTURE.md` (ECS decoupling rules, fixed-timestep determinism for 1x–16x time compression, `serde` RON/bincode save invariants, and ADRs).
-- Translate approved briefs (or escalated architectural bugs) into outcome-oriented issue specs (`type:feature,status:backlog,owner:impl-ecs` or `owner:impl-ui`) in `<scratch>` files for the Coordinator to create via `gh issue create --body-file`.
+- Translate approved briefs (or escalated architectural bugs) into **Single-Responsibility** issue specs (`1` cohesive simulation mechanic per issue; never bundle unrelated mechanics with `&` into XL mega-tickets; label `type:feature,status:backlog,owner:impl-ecs` or `owner:impl-ui`) in `<scratch>` files for the Coordinator to create via `gh issue create --body-file`.
 - Define **architectural constraints, invariants, and acceptance criteria** in issue bodies, leaving file-level struct/system decomposition to the Implementer.

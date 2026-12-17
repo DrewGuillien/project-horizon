@@ -29,6 +29,8 @@ $labels = @(
     @{ Name = "wave:1"; Color = "bfdadc"; Desc = "Sprint Execution Wave 1" },
     @{ Name = "wave:2"; Color = "bfdadc"; Desc = "Sprint Execution Wave 2" },
     @{ Name = "wave:3"; Color = "bfdadc"; Desc = "Sprint Execution Wave 3" },
+    @{ Name = "wave:4"; Color = "bfdadc"; Desc = "Sprint Execution Wave 4" },
+    @{ Name = "wave:5"; Color = "bfdadc"; Desc = "Sprint Execution Wave 5" },
     @{ Name = "bounces:1"; Color = "f9d0c4"; Desc = "Failed review once (1 bounce remaining)" },
     @{ Name = "bounces:2"; Color = "b60205"; Desc = "Circuit breaker triggered (2 bounces)" },
 
