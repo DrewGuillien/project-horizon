@@ -4,10 +4,22 @@
 //! All systems in this module read `ShipInteriorGrid` and `SimClock` immutably
 //! without mutating simulation state or embedding physics logic.
 
-use crate::components::{GridPos, ShipInteriorGrid, ShipTile, TileKind};
-use crate::resources::{GasDef, SimClock, SpeciesDef};
-use crate::systems::{tile_has_conduit, tile_has_door};
-use crate::ui::ship_view::{ShipVisualRoot, sanitize_unit_float};
+use crate::components::{
+    CrewLocation, CrewMember, DEFAULT_SUBMODULE_MAX_HEAT, GridPos, MountKind, PersistentId,
+    ShipHull, ShipInteriorGrid, ShipTile, Submodule, SubmoduleCategory, TileKind, WeaponFiringMode,
+    WeaponHardpointState, WeaponRole, WeaponStatusFlags,
+};
+use crate::resources::{DataRegistry, GasDef, SimClock, SpeciesDef, SubmoduleDef};
+use crate::systems::{
+    ShipStationManning, has_powered_bus_adapter, is_submodule_powered_and_intact,
+    resolve_station_manning, submodule_brand_synergy_multiplier, submodule_thermal_multipliers,
+    tile_has_conduit, tile_has_door,
+};
+use crate::ui::combat_ui::weapon_status_badge;
+use crate::ui::ship_view::{
+    ShipVisualRoot, StationAlertKind, classify_station_alert, classify_station_status_with_weapon,
+    sanitize_unit_float,
+};
 use bevy::prelude::*;
 use std::collections::HashMap;
 
@@ -421,6 +433,300 @@ pub fn format_tile_telemetry_with_gases(
 /// Formats high-contrast, colorblind-safe telemetry text for `tile` with fallback gas abbreviations.
 pub fn format_tile_telemetry(pos: GridPos, tile: &ShipTile) -> String {
     format_tile_telemetry_with_context(pos, tile, None, None)
+}
+
+/// Returns the compact colorblind-safe tactical tag for a `WeaponRole`.
+pub const fn weapon_role_tag(role: WeaponRole) -> &'static str {
+    match role {
+        WeaponRole::PointDefense => "PD",
+        WeaponRole::AntiSmallCraft => "ANTI-SM",
+        WeaponRole::AntiLargeCraft => "ANTI-LG",
+        WeaponRole::AllPurpose => "MULTI",
+    }
+}
+
+/// Returns the compact mount tag distinguishing Bridge Co-Pilot fixed guns from independent turrets.
+pub const fn weapon_mount_tag(mount: MountKind) -> &'static str {
+    match mount {
+        MountKind::Fixed => "[CO-PILOT FIXED]",
+        MountKind::Turret => "[TURRET]",
+    }
+}
+
+/// Returns a clear human-readable label for a `WeaponFiringMode`.
+pub const fn weapon_firing_mode_label(mode: WeaponFiringMode) -> &'static str {
+    match mode {
+        WeaponFiringMode::HoldFire => "Hold Fire",
+        WeaponFiringMode::FireAtWill => "Fire at Will",
+        WeaponFiringMode::FocusTarget => "Focus Target",
+    }
+}
+
+/// Computes normalized submodule heat percentage `[0.0, 100.0]`.
+pub fn submodule_heat_pct(sub: &Submodule) -> f32 {
+    let max_heat = if sub.thermal.max_heat.is_finite() && sub.thermal.max_heat > 0.0 {
+        sub.thermal.max_heat
+    } else {
+        DEFAULT_SUBMODULE_MAX_HEAT
+    };
+    let heat = if sub.thermal.heat.is_finite() && sub.thermal.heat >= 0.0 {
+        sub.thermal.heat
+    } else {
+        0.0
+    };
+    ((heat / max_heat) * 100.0).clamp(0.0, 100.0)
+}
+
+fn short_manufacturer_label(manufacturer_id: &str, registry: Option<&DataRegistry>) -> String {
+    match manufacturer_id {
+        "helios_dynamics" => "Helios".to_string(),
+        "aegis_vanguard" => "Aegis".to_string(),
+        "freeport_syndicate" => "Freeport".to_string(),
+        "civilian_contractors" => "Civilian".to_string(),
+        other => registry
+            .and_then(|r| r.manufacturer(other))
+            .and_then(|m| m.display_name.split_whitespace().next())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| other.to_string()),
+    }
+}
+
+/// Formats brand synergy, cross-brand mismatch penalty (`1.20x`), or `BusAdapter` mitigation
+/// for an installed `Submodule` using authoritative `power` helpers.
+pub fn format_brand_status_label(
+    hull: Option<&ShipHull>,
+    sub: &Submodule,
+    def: Option<&SubmoduleDef>,
+    grid: &ShipInteriorGrid,
+    ship_submodules: &[&Submodule],
+    registry: Option<&DataRegistry>,
+) -> String {
+    let hull_mfg = hull.map_or(sub.manufacturer_id.as_str(), |h| h.manufacturer_id.as_str());
+    let is_exempt = registry
+        .and_then(|r| r.manufacturer(&sub.manufacturer_id))
+        .is_some_and(|m| m.cross_brand_penalty_exempt);
+    let mismatched = !is_exempt && sub.manufacturer_id != hull_mfg;
+    let has_adapter = has_powered_bus_adapter(grid, ship_submodules);
+
+    if mismatched {
+        if has_adapter {
+            return "BusAdapter (Mitigated)".to_string();
+        }
+        let (heat_mult, _) =
+            submodule_thermal_multipliers(hull, sub, def, grid, ship_submodules, registry);
+        return format!("Mismatch {heat_mult:.2}x");
+    }
+
+    if let Some(def) = def {
+        let synergy = submodule_brand_synergy_multiplier(hull_mfg, sub, def, ship_submodules);
+        if synergy > 1.0 {
+            let mfg = short_manufacturer_label(&sub.manufacturer_id, registry);
+            let bonus_pct = (synergy - 1.0) * 100.0;
+            return format!("{mfg} +{bonus_pct:.0}%");
+        }
+    }
+
+    if sub.category == SubmoduleCategory::BusAdapter && is_submodule_powered_and_intact(grid, sub) {
+        return "BusAdapter (Active)".to_string();
+    }
+
+    "Standard (1.00x)".to_string()
+}
+
+/// Resolves the first `Submodule` occupying `pos` on `grid` (via `tile.submodule_id` or footprint).
+pub fn find_submodule_on_tile<'a>(
+    pos: GridPos,
+    tile: &ShipTile,
+    ship_submodules: &[(&'a PersistentId, &'a Submodule)],
+) -> Option<(&'a PersistentId, &'a Submodule)> {
+    if let Some(sub_pid) = tile.submodule_id
+        && let Some(&found) = ship_submodules.iter().find(|(pid, _)| **pid == sub_pid)
+    {
+        return Some(found);
+    }
+    ship_submodules
+        .iter()
+        .find(|(_, sub)| {
+            pos.x() >= sub.grid_pos.x()
+                && pos.x() < sub.grid_pos.x().saturating_add(sub.footprint.width)
+                && pos.y() >= sub.grid_pos.y()
+                && pos.y() < sub.grid_pos.y().saturating_add(sub.footprint.height)
+        })
+        .copied()
+}
+
+/// Merges live `classify_station_alert` power/manning state into `WeaponStatusFlags` so weapon
+/// badges stay accurate even while `SimClock` is paused between fixed ticks.
+pub fn effective_weapon_status_flags(
+    sub_pid: PersistentId,
+    sub: &Submodule,
+    raw_flags: WeaponStatusFlags,
+    grid: &ShipInteriorGrid,
+    manning: &ShipStationManning,
+    registry: Option<&DataRegistry>,
+) -> WeaponStatusFlags {
+    let mut flags = raw_flags;
+    if let Some(spec) = classify_station_alert(sub_pid, sub, grid, manning, registry) {
+        flags.remove(WeaponStatusFlags::NO_POWER | WeaponStatusFlags::UNMANNED);
+        match spec.alert {
+            StationAlertKind::NoPower => flags.insert(WeaponStatusFlags::NO_POWER),
+            StationAlertKind::Unmanned => flags.insert(WeaponStatusFlags::UNMANNED),
+            StationAlertKind::Operational => {}
+        }
+    }
+    flags
+}
+
+/// Formats non-color-only submodule `Heat %`, brand status (`Helios +15%` / `Mismatch 1.20x` /
+/// `BusAdapter`), and station/weapon readiness telemetry.
+#[allow(clippy::too_many_arguments)]
+pub fn format_submodule_telemetry(
+    hull: Option<&ShipHull>,
+    sub_pid: PersistentId,
+    sub: &Submodule,
+    weapon_state: Option<&WeaponHardpointState>,
+    manning: Option<&ShipStationManning>,
+    grid: &ShipInteriorGrid,
+    ship_submodules: &[&Submodule],
+    registry: Option<&DataRegistry>,
+) -> String {
+    let def = registry.and_then(|r| r.submodule(&sub.def_id));
+    let heat_pct = submodule_heat_pct(sub);
+    let heat_badge = if sub.thermal.overheated {
+        "[^] OVERHEAT"
+    } else {
+        "[OK]"
+    };
+    let brand_label = format_brand_status_label(hull, sub, def, grid, ship_submodules, registry);
+
+    let mut lines = vec![
+        format!("Sub:     {} ({:?})", sub.display_name, sub.category),
+        format!("Heat:    {heat_pct:.0}% {heat_badge}"),
+        format!("Brand:   {brand_label}"),
+    ];
+
+    if sub.category == SubmoduleCategory::Weapon {
+        if let Some(w_spec) = def.and_then(|d| d.weapon_spec.as_ref()) {
+            lines.push(format!(
+                "Mount:   {} [{}]",
+                weapon_mount_tag(w_spec.mount_kind),
+                weapon_role_tag(w_spec.weapon_role)
+            ));
+        }
+        if let Some(ws) = weapon_state {
+            let eff_flags = if let Some(m) = manning {
+                effective_weapon_status_flags(sub_pid, sub, ws.status_flags, grid, m, registry)
+            } else {
+                ws.status_flags
+            };
+            let badge = weapon_status_badge(eff_flags, sub.thermal.overheated);
+            lines.push(format!(
+                "Weapon:  {} | {} {}",
+                weapon_firing_mode_label(ws.firing_mode),
+                badge.icon,
+                badge.tag
+            ));
+        }
+    } else if matches!(
+        sub.category,
+        SubmoduleCategory::Helm | SubmoduleCategory::FireControl
+    ) && let Some(m) = manning
+        && let Some(spec) =
+            classify_station_status_with_weapon(sub_pid, sub, None, grid, m, registry)
+    {
+        let role_note = if sub.category == SubmoduleCategory::FireControl {
+            "Co-Pilot (Fixed Guns)"
+        } else {
+            "Flight Helm"
+        };
+        lines.push(format!(
+            "Station: {role_note} | {} {}",
+            spec.icon_label, spec.tag
+        ));
+    }
+
+    lines.join("\n")
+}
+
+/// Formats combined tile atmosphere/hazard telemetry plus installed submodule `Heat %` & brand
+/// telemetry for `TileInspectorHudRoot` and `DevToolsTelemetryText`.
+#[allow(clippy::too_many_arguments)]
+pub fn format_tile_and_submodule_telemetry(
+    pos: GridPos,
+    tile: &ShipTile,
+    hull: Option<&ShipHull>,
+    grid: &ShipInteriorGrid,
+    ship_submodules: &[(&PersistentId, &Submodule)],
+    weapon_states: &HashMap<PersistentId, &WeaponHardpointState>,
+    manning: Option<&ShipStationManning>,
+    registry: Option<&DataRegistry>,
+) -> String {
+    let gas_defs = registry.map(|r| &r.gases);
+    let default_species = registry.and_then(|r| r.species("human"));
+    let mut text = format_tile_telemetry_with_context(pos, tile, default_species, gas_defs);
+
+    if let Some((sub_pid, sub)) = find_submodule_on_tile(pos, tile, ship_submodules) {
+        let subs_only: Vec<&Submodule> = ship_submodules.iter().map(|(_, s)| *s).collect();
+        let ws = weapon_states.get(sub_pid).copied();
+        let sub_text = format_submodule_telemetry(
+            hull, *sub_pid, sub, ws, manning, grid, &subs_only, registry,
+        );
+        text.push_str("\n---\n");
+        text.push_str(&sub_text);
+    }
+
+    text
+}
+
+/// Collects ship-scoped submodules, weapon states, and crew manning for a tile query and formats
+/// the combined tile + submodule telemetry block.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_tile_and_submodule_telemetry<'a>(
+    pos: GridPos,
+    tile: &ShipTile,
+    ship_pid_opt: Option<&PersistentId>,
+    hull_opt: Option<&ShipHull>,
+    grid: &ShipInteriorGrid,
+    submodules: impl IntoIterator<
+        Item = (
+            &'a PersistentId,
+            &'a Submodule,
+            Option<&'a WeaponHardpointState>,
+        ),
+    >,
+    crew: impl IntoIterator<Item = (&'a CrewMember, &'a CrewLocation)>,
+    registry: Option<&DataRegistry>,
+) -> String {
+    let mut ship_subs: Vec<(&PersistentId, &Submodule)> = Vec::new();
+    let mut weapon_map: HashMap<PersistentId, &WeaponHardpointState> = HashMap::new();
+    let mut ship_crew: Vec<(&CrewMember, &CrewLocation)> = Vec::new();
+    let manning = ship_pid_opt.map(|ship_pid| {
+        for (pid, sub, ws_opt) in submodules {
+            if sub.ship_id == *ship_pid {
+                ship_subs.push((pid, sub));
+                if let Some(ws) = ws_opt {
+                    weapon_map.insert(*pid, ws);
+                }
+            }
+        }
+        for (m, l) in crew {
+            if l.ship_id == *ship_pid {
+                ship_crew.push((m, l));
+            }
+        }
+        resolve_station_manning(*ship_pid, grid, &ship_subs, &ship_crew)
+    });
+
+    format_tile_and_submodule_telemetry(
+        pos,
+        tile,
+        hull_opt,
+        grid,
+        &ship_subs,
+        &weapon_map,
+        manning.as_ref(),
+        registry,
+    )
 }
 
 /// Classifies `fire_intensity` into discrete intensity tiers for gauge pips and glyph scaling.

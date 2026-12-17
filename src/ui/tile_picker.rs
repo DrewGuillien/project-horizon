@@ -3,14 +3,18 @@
 //! Reads authoritative `ShipInteriorGrid` and `Transform` immutably and emits
 //! `ToggleDoor` commands without mutating simulation state directly.
 
-use crate::components::{GridPos, ShipInteriorGrid, SpaceTransform};
+use crate::components::{
+    CrewLocation, CrewMember, GridPos, PersistentId, ShipHull, ShipInteriorGrid, SpaceTransform,
+    Submodule, WeaponHardpointState,
+};
 use crate::resources::DataRegistry;
 use crate::systems::{ToggleDoor, tile_has_door};
 use crate::ui::camera::{CameraRig, MainCamera};
+use crate::ui::combat_ui::WeaponCombatUiState;
 use crate::ui::crew_ui::SelectedCrewState;
 use crate::ui::flight_planner::FlightPlannerState;
 use crate::ui::hud::hud_palette;
-use crate::ui::overlays::format_tile_telemetry_with_context;
+use crate::ui::overlays::resolve_tile_and_submodule_telemetry;
 use crate::ui::ship_view::{
     ShipRenderAssets, TILE_SIZE, grid_to_local_center, resolve_ship_world_transform,
 };
@@ -208,6 +212,7 @@ pub fn tile_pointer_picking_system(
     hud_blockers: HudPointerBlockers,
     planner_state: Option<Res<FlightPlannerState>>,
     selected_crew: Option<Res<SelectedCrewState>>,
+    combat_ui: Option<Res<WeaponCombatUiState>>,
     mut selected_state: ResMut<SelectedTileState>,
     mut door_writer: MessageWriter<ToggleDoor>,
 ) {
@@ -242,7 +247,8 @@ pub fn tile_pointer_picking_system(
     );
     selected_state.hovered = hovered_target;
 
-    let left_click_consumed = selected_crew.is_some_and(|c| c.consumed_left_click);
+    let left_click_consumed = selected_crew.is_some_and(|c| c.consumed_left_click)
+        || combat_ui.is_some_and(|c| c.consumed_left_click);
     if mouse_buttons.just_pressed(MouseButton::Left) && !left_click_consumed {
         if let Some(target) = hovered_target {
             let already_selected = selected_state.selected == Some(target);
@@ -490,11 +496,13 @@ pub fn spawn_tile_inspector_hud_system(
 
 /// Synchronizes the bottom-right tile inspector HUD from `SelectedTileState` (hovered takes
 /// precedence over selected so players can sweep across rooms without extra clicks).
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sync_tile_inspector_hud_system(
     selected_state: Res<SelectedTileState>,
     catalog: Option<Res<DataRegistry>>,
-    ships: Query<&ShipInteriorGrid>,
+    ships: Query<(Option<&PersistentId>, Option<&ShipHull>, &ShipInteriorGrid)>,
+    submodules: Query<(&PersistentId, &Submodule, Option<&WeaponHardpointState>)>,
+    crew: Query<(&CrewMember, &CrewLocation)>,
     mut root_query: Query<&mut Node, With<TileInspectorHudRoot>>,
     mut header_query: Query<
         &mut Text,
@@ -521,22 +529,32 @@ pub fn sync_tile_inspector_hud_system(
         });
 
     let resolved = active.and_then(|(tag, target)| {
-        ships.get(target.ship_entity).ok().and_then(|grid| {
-            grid.get(target.pos.x(), target.pos.y())
-                .map(|tile| (tag, target.pos, tile))
-        })
+        ships
+            .get(target.ship_entity)
+            .ok()
+            .and_then(|(pid, hull, grid)| {
+                grid.get(target.pos.x(), target.pos.y())
+                    .map(|tile| (tag, target.pos, tile, pid, hull, grid))
+            })
     });
 
-    let Some((header_tag, pos, tile)) = resolved else {
+    let Some((header_tag, pos, tile, ship_pid_opt, hull_opt, grid)) = resolved else {
         for mut node in &mut root_query {
             node.display = Display::None;
         }
         return;
     };
 
-    let gas_defs = catalog.as_deref().map(|r| &r.gases);
-    let default_species = catalog.as_deref().and_then(|r| r.species("human"));
-    let telemetry = format_tile_telemetry_with_context(pos, tile, default_species, gas_defs);
+    let telemetry = resolve_tile_and_submodule_telemetry(
+        pos,
+        tile,
+        ship_pid_opt,
+        hull_opt,
+        grid,
+        submodules.iter(),
+        crew.iter(),
+        catalog.as_deref(),
+    );
 
     for mut node in &mut root_query {
         node.display = Display::Flex;

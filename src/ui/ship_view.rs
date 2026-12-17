@@ -6,7 +6,7 @@
 use crate::components::{
     CrewLocation, CrewMember, GridPos, GridSize, HardpointMount, HardpointSlotType, MountKind,
     PersistentId, ShipHull, ShipInteriorGrid, ShipTile, SpaceTransform, Submodule,
-    SubmoduleCategory, TileKind,
+    SubmoduleCategory, TileKind, WeaponHardpointState, WeaponStatusFlags,
 };
 use crate::resources::{DataRegistry, GasDef, HullDef, SpeciesDef};
 use crate::systems::{
@@ -181,6 +181,94 @@ pub fn classify_station_alert(
     })
 }
 
+/// Extended operational & combat status badge kind for `Helm`, `FireControl`, and `Weapon` stations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StationStatusKind {
+    Operational,
+    Unmanned,
+    NoPower,
+    Overheated,
+    OutOfArc,
+    Slewing,
+}
+
+/// Pure, colorblind-safe status badge specification for `Weapon`, `FireControl`, and `Helm` overlays.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StationStatusBadgeSpec {
+    pub kind: StationStatusKind,
+    pub tag: &'static str,
+    pub icon_label: &'static str,
+    pub border_color: Color,
+}
+
+/// Classifies a mannable station's non-color-only badge status (`NO POWER`, `UNMANNED`,
+/// `OVERHEAT`, `OUT OF ARC`, `SLEWING`, or `MANNED`).
+pub fn classify_station_status_with_weapon(
+    sub_pid: PersistentId,
+    sub: &Submodule,
+    weapon_state: Option<&WeaponHardpointState>,
+    grid: &ShipInteriorGrid,
+    manning: &ShipStationManning,
+    registry: Option<&DataRegistry>,
+) -> Option<StationStatusBadgeSpec> {
+    let base = classify_station_alert(sub_pid, sub, grid, manning, registry)?;
+    match base.alert {
+        StationAlertKind::NoPower => {
+            return Some(StationStatusBadgeSpec {
+                kind: StationStatusKind::NoPower,
+                tag: "NO POWER",
+                icon_label: "[X]",
+                border_color: palette::DOOR_CLOSED_LEAF,
+            });
+        }
+        StationAlertKind::Unmanned => {
+            return Some(StationStatusBadgeSpec {
+                kind: StationStatusKind::Unmanned,
+                tag: "UNMANNED",
+                icon_label: "[!]",
+                border_color: palette::DOOR_LOCK_BAR,
+            });
+        }
+        StationAlertKind::Operational => {}
+    }
+
+    let flags = weapon_state
+        .map(|w| w.status_flags)
+        .unwrap_or(WeaponStatusFlags::NONE);
+
+    if sub.thermal.overheated || flags.contains(WeaponStatusFlags::OVERHEATED) {
+        return Some(StationStatusBadgeSpec {
+            kind: StationStatusKind::Overheated,
+            tag: "OVERHEAT",
+            icon_label: "[^]",
+            border_color: palette::HAZARD_FIRE,
+        });
+    }
+    if flags.contains(WeaponStatusFlags::OUT_OF_ARC) {
+        return Some(StationStatusBadgeSpec {
+            kind: StationStatusKind::OutOfArc,
+            tag: "OUT OF ARC",
+            icon_label: "[<>]",
+            border_color: palette::HARDPOINT_WEAPON,
+        });
+    }
+    if flags.contains(WeaponStatusFlags::SLEWING) {
+        return Some(StationStatusBadgeSpec {
+            kind: StationStatusKind::Slewing,
+            tag: "SLEWING",
+            icon_label: "[~]",
+            border_color: palette::CORRIDOR_RAIL,
+        });
+    }
+
+    Some(StationStatusBadgeSpec {
+        kind: StationStatusKind::Operational,
+        tag: "MANNED",
+        icon_label: "[OK]",
+        border_color: palette::DOOR_OPEN_SEAL,
+    })
+}
+
 /// Sanitizes an arbitrary float into `[0.0, 1.0]`, mapping non-finite values to `0.0`.
 #[inline]
 pub fn sanitize_unit_float(val: f32) -> f32 {
@@ -215,6 +303,8 @@ pub enum SubmoduleSilhouette {
     ThrusterNozzle,
     ShieldEmitter,
     WeaponTurret,
+    WeaponFixedBreech,
+    WeaponTurretWell,
     CargoPallet,
     BusAdapterBridge,
     JumpDriveRing,
@@ -490,8 +580,13 @@ pub fn tile_visual_spec(tile: &ShipTile, hardpoint: Option<&HardpointMount>) -> 
     tile_visual_spec_for_context(tile, hardpoint, None, None)
 }
 
-/// Derives the pure visual specification (silhouette and corporate trim) for an installed `Submodule`.
-pub fn submodule_visual_spec(sub: &Submodule) -> SubmoduleVisualSpec {
+/// Derives the pure visual specification (silhouette and corporate trim) for an installed `Submodule`,
+/// distinguishing inline fixed breech bays (`WeaponFixedBreech`) from turret-well gunner rings
+/// (`WeaponTurretWell`) when `registry` is available.
+pub fn submodule_visual_spec_for_context(
+    sub: &Submodule,
+    registry: Option<&DataRegistry>,
+) -> SubmoduleVisualSpec {
     let silhouette = match sub.category {
         SubmoduleCategory::Reactor => SubmoduleSilhouette::ReactorCore,
         SubmoduleCategory::LifeSupport => SubmoduleSilhouette::LifeSupportScrubber,
@@ -500,7 +595,17 @@ pub fn submodule_visual_spec(sub: &Submodule) -> SubmoduleVisualSpec {
         SubmoduleCategory::FireControl => SubmoduleSilhouette::FireControlConsole,
         SubmoduleCategory::Thruster => SubmoduleSilhouette::ThrusterNozzle,
         SubmoduleCategory::Shield => SubmoduleSilhouette::ShieldEmitter,
-        SubmoduleCategory::Weapon => SubmoduleSilhouette::WeaponTurret,
+        SubmoduleCategory::Weapon => {
+            let mount_kind = registry
+                .and_then(|r| r.submodule(&sub.def_id))
+                .and_then(|d| d.weapon_spec.as_ref())
+                .map(|w| w.mount_kind);
+            match mount_kind {
+                Some(MountKind::Fixed) => SubmoduleSilhouette::WeaponFixedBreech,
+                Some(MountKind::Turret) => SubmoduleSilhouette::WeaponTurretWell,
+                None => SubmoduleSilhouette::WeaponTurret,
+            }
+        }
         SubmoduleCategory::CargoBay => SubmoduleSilhouette::CargoPallet,
         SubmoduleCategory::BusAdapter => SubmoduleSilhouette::BusAdapterBridge,
         SubmoduleCategory::JumpDrive => SubmoduleSilhouette::JumpDriveRing,
@@ -536,6 +641,11 @@ pub fn submodule_visual_spec(sub: &Submodule) -> SubmoduleVisualSpec {
         },
         active: sub.active,
     }
+}
+
+/// Derives the pure visual specification (silhouette and corporate trim) for an installed `Submodule`.
+pub fn submodule_visual_spec(sub: &Submodule) -> SubmoduleVisualSpec {
+    submodule_visual_spec_for_context(sub, None)
 }
 
 /// Shared procedural 2D mesh and colorblind-safe material cache for ship rendering.
@@ -744,16 +854,25 @@ pub struct TileVisualSlot {
     pub scar_badge: Entity,
 }
 
+/// Marker component for the rotating gunner aim indicator inside a `WeaponTurretWell` cutaway.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct SubmoduleAimPivot;
+
 /// Marker component and status badge handles for an installed `Submodule`'s visual root entity.
 #[derive(Component, Debug, Clone)]
 pub struct SubmoduleVisualRoot {
     pub submodule_entity: Entity,
     pub ship_id: PersistentId,
+    pub overheat_ring: Option<Entity>,
+    pub turret_well_aim_pivot: Option<Entity>,
     pub station_badge_root: Option<Entity>,
     pub station_badge_border: Option<Entity>,
     pub station_badge_text: Option<Entity>,
     pub station_unmanned_icon_parts: Vec<Entity>,
     pub station_nopower_icon_parts: Vec<Entity>,
+    pub station_overheat_icon_parts: Vec<Entity>,
+    pub station_out_of_arc_icon_parts: Vec<Entity>,
+    pub station_slewing_icon_parts: Vec<Entity>,
 }
 
 /// Read-only query item for syncing ship visuals from authoritative simulation state.
@@ -2044,6 +2163,9 @@ struct StationBadgeEntities {
     text: Option<Entity>,
     unmanned_icon_parts: Vec<Entity>,
     nopower_icon_parts: Vec<Entity>,
+    overheat_icon_parts: Vec<Entity>,
+    out_of_arc_icon_parts: Vec<Entity>,
+    slewing_icon_parts: Vec<Entity>,
 }
 
 fn spawn_station_alert_badge(
@@ -2058,6 +2180,9 @@ fn spawn_station_alert_badge(
             text: None,
             unmanned_icon_parts: Vec::new(),
             nopower_icon_parts: Vec::new(),
+            overheat_icon_parts: Vec::new(),
+            out_of_arc_icon_parts: Vec::new(),
+            slewing_icon_parts: Vec::new(),
         };
     }
 
@@ -2067,6 +2192,9 @@ fn spawn_station_alert_badge(
     let mut text = Entity::PLACEHOLDER;
     let mut unmanned_icon_parts = Vec::with_capacity(2);
     let mut nopower_icon_parts = Vec::with_capacity(2);
+    let mut overheat_icon_parts = Vec::with_capacity(2);
+    let mut out_of_arc_icon_parts = Vec::with_capacity(2);
+    let mut slewing_icon_parts = Vec::with_capacity(2);
 
     let root = parent
         .spawn((
@@ -2078,17 +2206,17 @@ fn spawn_station_alert_badge(
                 .spawn((
                     Mesh2d(assets.unit_square.clone()),
                     MeshMaterial2d(assets.door_lock_bar_mat.clone()),
-                    Transform::from_xyz(0.0, 0.0, 0.0).with_scale(Vec3::new(44.0, 12.0, 1.0)),
+                    Transform::from_xyz(0.0, 0.0, 0.0).with_scale(Vec3::new(46.0, 12.0, 1.0)),
                 ))
                 .id();
             badge.spawn((
                 Mesh2d(assets.unit_square.clone()),
                 MeshMaterial2d(assets.gas_badge_bg_mat.clone()),
-                Transform::from_xyz(0.0, 0.0, 0.02).with_scale(Vec3::new(41.5, 9.5, 1.0)),
+                Transform::from_xyz(0.0, 0.0, 0.02).with_scale(Vec3::new(43.5, 9.5, 1.0)),
             ));
 
             // Distinct UNMANNED icon: hollow seat ring + diagonal slash.
-            let icon_x = -15.5_f32;
+            let icon_x = -16.5_f32;
             unmanned_icon_parts.push(
                 badge
                     .spawn((
@@ -2134,11 +2262,72 @@ fn spawn_station_alert_badge(
                     .id(),
             );
 
+            // Distinct OVERHEAT icon: thermal flame diamond + bright core.
+            overheat_icon_parts.push(
+                badge
+                    .spawn((
+                        Mesh2d(assets.rhombus.clone()),
+                        MeshMaterial2d(assets.hazard_fire_mat.clone()),
+                        Transform::from_xyz(icon_x, 0.0, 0.05).with_scale(Vec3::new(7.8, 8.5, 1.0)),
+                        Visibility::Hidden,
+                    ))
+                    .id(),
+            );
+            overheat_icon_parts.push(
+                badge
+                    .spawn((
+                        Mesh2d(assets.rhombus.clone()),
+                        MeshMaterial2d(assets.fire_core_mat.clone()),
+                        Transform::from_xyz(icon_x, 0.0, 0.07).with_scale(Vec3::new(3.8, 4.4, 1.0)),
+                        Visibility::Hidden,
+                    ))
+                    .id(),
+            );
+
+            // Distinct OUT OF ARC icon: split V-sector bracket bars.
+            for angle in [0.55_f32, -0.55_f32] {
+                out_of_arc_icon_parts.push(
+                    badge
+                        .spawn((
+                            Mesh2d(assets.unit_square.clone()),
+                            MeshMaterial2d(assets.hardpoint_weapon_mat.clone()),
+                            Transform::from_xyz(icon_x, 0.0, 0.06)
+                                .with_rotation(Quat::from_rotation_z(angle))
+                                .with_scale(Vec3::new(7.5, 1.8, 1.0)),
+                            Visibility::Hidden,
+                        ))
+                        .id(),
+                );
+            }
+
+            // Distinct SLEWING icon: directional rotation chevron.
+            slewing_icon_parts.push(
+                badge
+                    .spawn((
+                        Mesh2d(assets.annulus.clone()),
+                        MeshMaterial2d(assets.corridor_rail_mat.clone()),
+                        Transform::from_xyz(icon_x, 0.0, 0.05).with_scale(Vec3::new(7.2, 7.2, 1.0)),
+                        Visibility::Hidden,
+                    ))
+                    .id(),
+            );
+            slewing_icon_parts.push(
+                badge
+                    .spawn((
+                        Mesh2d(assets.triangle_right.clone()),
+                        MeshMaterial2d(assets.corridor_rail_mat.clone()),
+                        Transform::from_xyz(icon_x + 2.0, 0.0, 0.07)
+                            .with_scale(Vec3::new(4.2, 4.2, 1.0)),
+                        Visibility::Hidden,
+                    ))
+                    .id(),
+            );
+
             text = badge
                 .spawn((
                     Text2d::new("UNMANNED"),
                     TextFont {
-                        font_size: FontSize::Px(6.5),
+                        font_size: FontSize::Px(6.2),
                         weight: FontWeight::BOLD,
                         ..default()
                     },
@@ -2155,12 +2344,15 @@ fn spawn_station_alert_badge(
         text: Some(text),
         unmanned_icon_parts,
         nopower_icon_parts,
+        overheat_icon_parts,
+        out_of_arc_icon_parts,
+        slewing_icon_parts,
     }
 }
 
-/// Spawns and maintains `Submodule` footprint overlays and station `UNMANNED`/`NO POWER` badges
-/// linked to their parent ship via `PersistentId`.
-#[allow(clippy::too_many_arguments)]
+/// Spawns and maintains `Submodule` footprint overlays and station `UNMANNED`/`NO POWER`/
+/// `OVERHEAT`/`OUT OF ARC`/`SLEWING` badges linked to their parent ship via `PersistentId`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sync_submodule_visuals_system(
     mut commands: Commands,
     entities: &Entities,
@@ -2169,9 +2361,15 @@ pub fn sync_submodule_visuals_system(
     mut color_materials: ResMut<Assets<ColorMaterial>>,
     mut registry: ResMut<RenderedShipRegistry>,
     ships: Query<(&PersistentId, &ShipInteriorGrid)>,
-    submodules: Query<(Entity, &PersistentId, &Submodule)>,
+    submodules: Query<(
+        Entity,
+        &PersistentId,
+        &Submodule,
+        Option<&WeaponHardpointState>,
+    )>,
     crew: Query<(&CrewMember, &CrewLocation)>,
     mut sub_roots: Query<&mut SubmoduleVisualRoot>,
+    mut pivot_transforms: Query<&mut Transform, With<SubmoduleAimPivot>>,
     mut visibility_query: Query<&mut Visibility>,
     mut material_query: Query<&mut MeshMaterial2d<ColorMaterial>>,
     mut text2d_query: Query<&mut Text2d>,
@@ -2190,7 +2388,7 @@ pub fn sync_submodule_visuals_system(
         ship_grids.insert(*pid, grid);
     }
 
-    for (sub_entity, _, sub) in &submodules {
+    for (sub_entity, _, sub, _) in &submodules {
         if registry.submodules.contains_key(&sub_entity) {
             continue;
         }
@@ -2210,7 +2408,7 @@ pub fn sync_submodule_visuals_system(
         );
         let footprint_w = f32::from(sub.footprint.width) * TILE_SIZE - 8.0;
         let footprint_h = f32::from(sub.footprint.height) * TILE_SIZE - 8.0;
-        let spec = submodule_visual_spec(sub);
+        let spec = submodule_visual_spec_for_context(sub, catalog.as_deref());
 
         let trim_mat = color_materials.add(ColorMaterial::from_color(spec.trim_color));
         let icon_mat = color_materials.add(ColorMaterial::from_color(spec.icon_color));
@@ -2220,7 +2418,12 @@ pub fn sync_submodule_visuals_system(
             text: None,
             unmanned_icon_parts: Vec::new(),
             nopower_icon_parts: Vec::new(),
+            overheat_icon_parts: Vec::new(),
+            out_of_arc_icon_parts: Vec::new(),
+            slewing_icon_parts: Vec::new(),
         };
+        let mut overheat_ring = None;
+        let mut turret_well_aim_pivot = None;
 
         let vis_root = commands
             .spawn((
@@ -2250,7 +2453,23 @@ pub fn sync_submodule_visuals_system(
                     )),
                 ));
 
-                spawn_submodule_icon(
+                // Thermal overheat ring indicator for any overheating submodule.
+                overheat_ring = Some(
+                    parent
+                        .spawn((
+                            Mesh2d(assets.annulus.clone()),
+                            MeshMaterial2d(assets.hazard_fire_mat.clone()),
+                            Transform::from_xyz(0.0, 0.0, 0.72).with_scale(Vec3::new(
+                                footprint_w * 0.92,
+                                footprint_h * 0.92,
+                                1.0,
+                            )),
+                            visibility_from_bool(sub.thermal.overheated),
+                        ))
+                        .id(),
+                );
+
+                turret_well_aim_pivot = spawn_submodule_icon(
                     parent,
                     &assets,
                     icon_mat,
@@ -2265,11 +2484,16 @@ pub fn sync_submodule_visuals_system(
         commands.entity(vis_root).insert(SubmoduleVisualRoot {
             submodule_entity: sub_entity,
             ship_id: sub.ship_id,
+            overheat_ring,
+            turret_well_aim_pivot,
             station_badge_root: badge_entities.root,
             station_badge_border: badge_entities.border,
             station_badge_text: badge_entities.text,
             station_unmanned_icon_parts: badge_entities.unmanned_icon_parts,
             station_nopower_icon_parts: badge_entities.nopower_icon_parts,
+            station_overheat_icon_parts: badge_entities.overheat_icon_parts,
+            station_out_of_arc_icon_parts: badge_entities.out_of_arc_icon_parts,
+            station_slewing_icon_parts: badge_entities.slewing_icon_parts,
         });
 
         registry.submodules.insert(sub_entity, vis_root);
@@ -2277,13 +2501,16 @@ pub fn sync_submodule_visuals_system(
 
     // Group submodules and crew by ship_id to evaluate mandatory station manning alerts.
     let mut subs_by_ship: HashMap<PersistentId, Vec<(&PersistentId, &Submodule)>> = HashMap::new();
-    let mut sub_lookup: HashMap<Entity, (&PersistentId, &Submodule)> = HashMap::new();
-    for (ent, pid, sub) in &submodules {
+    let mut sub_lookup: HashMap<
+        Entity,
+        (&PersistentId, &Submodule, Option<&WeaponHardpointState>),
+    > = HashMap::new();
+    for (ent, pid, sub, ws_opt) in &submodules {
         subs_by_ship
             .entry(sub.ship_id)
             .or_default()
             .push((pid, sub));
-        sub_lookup.insert(ent, (pid, sub));
+        sub_lookup.insert(ent, (pid, sub, ws_opt));
     }
 
     let mut crew_by_ship: HashMap<PersistentId, Vec<(&CrewMember, &CrewLocation)>> = HashMap::new();
@@ -2311,10 +2538,19 @@ pub fn sync_submodule_visuals_system(
     }
 
     for sub_root in &mut sub_roots {
-        let Some(badge_root) = sub_root.station_badge_root else {
+        let Some(&(sub_pid, sub, ws_opt)) = sub_lookup.get(&sub_root.submodule_entity) else {
             continue;
         };
-        let Some(&(sub_pid, sub)) = sub_lookup.get(&sub_root.submodule_entity) else {
+        if let Some(ring_e) = sub_root.overheat_ring {
+            set_badge_visibility(&mut visibility_query, ring_e, sub.thermal.overheated);
+        }
+        if let (Some(pivot_e), Some(ws)) = (sub_root.turret_well_aim_pivot, ws_opt)
+            && let Ok(mut tf) = pivot_transforms.get_mut(pivot_e)
+        {
+            tf.rotation = Quat::from_rotation_z(ws.current_turret_angle_deg.to_radians());
+        }
+
+        let Some(badge_root) = sub_root.station_badge_root else {
             continue;
         };
         let Some(&grid) = ship_grids.get(&sub.ship_id) else {
@@ -2323,36 +2559,59 @@ pub fn sync_submodule_visuals_system(
         let Some(manning) = manning_by_ship.get(&sub.ship_id) else {
             continue;
         };
-        let Some(spec) = classify_station_alert(*sub_pid, sub, grid, manning, catalog.as_deref())
-        else {
+        let Some(spec) = classify_station_status_with_weapon(
+            *sub_pid,
+            sub,
+            ws_opt,
+            grid,
+            manning,
+            catalog.as_deref(),
+        ) else {
             set_badge_visibility(&mut visibility_query, badge_root, false);
             continue;
         };
 
-        let show_alert = spec.alert != StationAlertKind::Operational;
+        let show_alert = spec.kind != StationStatusKind::Operational;
         set_badge_visibility(&mut visibility_query, badge_root, show_alert);
         if !show_alert {
             continue;
         }
 
-        let is_unmanned = spec.alert == StationAlertKind::Unmanned;
         set_entities_visibility(
             &mut visibility_query,
             &sub_root.station_unmanned_icon_parts,
-            is_unmanned,
+            spec.kind == StationStatusKind::Unmanned,
         );
         set_entities_visibility(
             &mut visibility_query,
             &sub_root.station_nopower_icon_parts,
-            !is_unmanned,
+            spec.kind == StationStatusKind::NoPower,
+        );
+        set_entities_visibility(
+            &mut visibility_query,
+            &sub_root.station_overheat_icon_parts,
+            spec.kind == StationStatusKind::Overheated,
+        );
+        set_entities_visibility(
+            &mut visibility_query,
+            &sub_root.station_out_of_arc_icon_parts,
+            spec.kind == StationStatusKind::OutOfArc,
+        );
+        set_entities_visibility(
+            &mut visibility_query,
+            &sub_root.station_slewing_icon_parts,
+            spec.kind == StationStatusKind::Slewing,
         );
         if let Some(border_e) = sub_root.station_badge_border
             && let Ok(mut mat) = material_query.get_mut(border_e)
         {
-            mat.0 = if is_unmanned {
-                assets.door_lock_bar_mat.clone()
-            } else {
-                assets.door_closed_leaf_mat.clone()
+            mat.0 = match spec.kind {
+                StationStatusKind::Unmanned => assets.door_lock_bar_mat.clone(),
+                StationStatusKind::NoPower => assets.door_closed_leaf_mat.clone(),
+                StationStatusKind::Overheated => assets.hazard_fire_mat.clone(),
+                StationStatusKind::OutOfArc => assets.hardpoint_weapon_mat.clone(),
+                StationStatusKind::Slewing => assets.corridor_rail_mat.clone(),
+                StationStatusKind::Operational => assets.door_open_seal_mat.clone(),
             };
         }
         if let Some(text_e) = sub_root.station_badge_text
@@ -2369,7 +2628,7 @@ fn spawn_submodule_icon(
     icon_mat: Handle<ColorMaterial>,
     silhouette: SubmoduleSilhouette,
     min_dim: f32,
-) {
+) -> Option<Entity> {
     let icon_size = (min_dim * 0.58).max(12.0);
     match silhouette {
         SubmoduleSilhouette::ReactorCore => {
@@ -2387,6 +2646,7 @@ fn spawn_submodule_icon(
                     1.0,
                 )),
             ));
+            None
         }
         SubmoduleSilhouette::LifeSupportScrubber => {
             for offset_x in [-icon_size * 0.24, icon_size * 0.24] {
@@ -2409,6 +2669,7 @@ fn spawn_submodule_icon(
                     1.0,
                 )),
             ));
+            None
         }
         SubmoduleSilhouette::MedbayCross => {
             parent.spawn((
@@ -2429,6 +2690,7 @@ fn spawn_submodule_icon(
                     1.0,
                 )),
             ));
+            None
         }
         SubmoduleSilhouette::HelmConsole => {
             parent.spawn((
@@ -2449,26 +2711,38 @@ fn spawn_submodule_icon(
                     1.0,
                 )),
             ));
+            None
         }
         SubmoduleSilhouette::FireControlConsole => {
+            // Bridge Co-Pilot tactical console: dual-wing frame, central targeting diamond, link bar.
+            parent.spawn((
+                Mesh2d(assets.unit_square.clone()),
+                MeshMaterial2d(assets.corridor_rail_mat.clone()),
+                Transform::from_xyz(-icon_size * 0.28, 0.0, 0.18).with_scale(Vec3::new(
+                    icon_size * 0.22,
+                    icon_size * 0.78,
+                    1.0,
+                )),
+            ));
             parent.spawn((
                 Mesh2d(assets.rhombus.clone()),
                 MeshMaterial2d(icon_mat.clone()),
-                Transform::from_xyz(0.0, 0.0, 0.2).with_scale(Vec3::new(
-                    icon_size * 0.75,
-                    icon_size * 0.75,
+                Transform::from_xyz(icon_size * 0.08, 0.0, 0.22).with_scale(Vec3::new(
+                    icon_size * 0.68,
+                    icon_size * 0.68,
                     1.0,
                 )),
             ));
             parent.spawn((
                 Mesh2d(assets.unit_square.clone()),
                 MeshMaterial2d(icon_mat),
-                Transform::from_xyz(0.0, 0.0, 0.25).with_scale(Vec3::new(
-                    icon_size * 0.9,
-                    2.5,
+                Transform::from_xyz(icon_size * 0.08, 0.0, 0.26).with_scale(Vec3::new(
+                    icon_size * 0.85,
+                    2.4,
                     1.0,
                 )),
             ));
+            None
         }
         SubmoduleSilhouette::CargoPallet => {
             for offset_y in [-icon_size * 0.26, 0.0, icon_size * 0.26] {
@@ -2482,6 +2756,7 @@ fn spawn_submodule_icon(
                     )),
                 ));
             }
+            None
         }
         SubmoduleSilhouette::BusAdapterBridge => {
             parent.spawn((
@@ -2502,6 +2777,7 @@ fn spawn_submodule_icon(
                     1.0,
                 )),
             ));
+            None
         }
         SubmoduleSilhouette::ThrusterNozzle => {
             parent.spawn((
@@ -2513,6 +2789,7 @@ fn spawn_submodule_icon(
                     1.0,
                 )),
             ));
+            None
         }
         SubmoduleSilhouette::ShieldEmitter => {
             parent.spawn((
@@ -2533,6 +2810,7 @@ fn spawn_submodule_icon(
                     1.0,
                 )),
             ));
+            None
         }
         SubmoduleSilhouette::WeaponTurret => {
             parent.spawn((
@@ -2553,6 +2831,80 @@ fn spawn_submodule_icon(
                     1.0,
                 )),
             ));
+            None
+        }
+        SubmoduleSilhouette::WeaponFixedBreech => {
+            // Walkable inline fixed breech bay: twin longitudinal recoil rails + capacitor feed.
+            for offset_y in [-icon_size * 0.26, icon_size * 0.26] {
+                parent.spawn((
+                    Mesh2d(assets.unit_square.clone()),
+                    MeshMaterial2d(icon_mat.clone()),
+                    Transform::from_xyz(0.0, offset_y, 0.2).with_scale(Vec3::new(
+                        icon_size * 0.95,
+                        icon_size * 0.16,
+                        1.0,
+                    )),
+                ));
+            }
+            parent.spawn((
+                Mesh2d(assets.unit_square.clone()),
+                MeshMaterial2d(assets.corridor_rail_mat.clone()),
+                Transform::from_xyz(-icon_size * 0.15, 0.0, 0.24).with_scale(Vec3::new(
+                    icon_size * 0.44,
+                    icon_size * 0.30,
+                    1.0,
+                )),
+            ));
+            parent.spawn((
+                Mesh2d(assets.triangle_right.clone()),
+                MeshMaterial2d(icon_mat),
+                Transform::from_xyz(icon_size * 0.26, 0.0, 0.26).with_scale(Vec3::new(
+                    icon_size * 0.34,
+                    icon_size * 0.32,
+                    1.0,
+                )),
+            ));
+            None
+        }
+        SubmoduleSilhouette::WeaponTurretWell => {
+            // Walkable circular gunner turret-well ring + rotating gunner aim indicator.
+            parent.spawn((
+                Mesh2d(assets.annulus.clone()),
+                MeshMaterial2d(assets.corridor_rail_mat.clone()),
+                Transform::from_xyz(0.0, 0.0, 0.2).with_scale(Vec3::new(
+                    icon_size * 0.96,
+                    icon_size * 0.96,
+                    1.0,
+                )),
+            ));
+            let pivot = parent
+                .spawn((
+                    SubmoduleAimPivot,
+                    Transform::from_xyz(0.0, 0.0, 0.25),
+                    Visibility::Inherited,
+                ))
+                .with_children(|p| {
+                    p.spawn((
+                        Mesh2d(assets.circle.clone()),
+                        MeshMaterial2d(icon_mat.clone()),
+                        Transform::from_xyz(0.0, 0.0, 0.0).with_scale(Vec3::new(
+                            icon_size * 0.34,
+                            icon_size * 0.34,
+                            1.0,
+                        )),
+                    ));
+                    p.spawn((
+                        Mesh2d(assets.unit_square.clone()),
+                        MeshMaterial2d(icon_mat),
+                        Transform::from_xyz(icon_size * 0.26, 0.0, 0.02).with_scale(Vec3::new(
+                            icon_size * 0.42,
+                            icon_size * 0.14,
+                            1.0,
+                        )),
+                    ));
+                })
+                .id();
+            Some(pivot)
         }
         SubmoduleSilhouette::JumpDriveRing => {
             parent.spawn((
@@ -2573,6 +2925,7 @@ fn spawn_submodule_icon(
                     1.0,
                 )),
             ));
+            None
         }
     }
 }

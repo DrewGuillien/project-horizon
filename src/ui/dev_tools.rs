@@ -3,14 +3,17 @@
 //! Strictly decoupled from simulation mutation: reads `ShipInteriorGrid` and
 //! `SelectedTileState` immutably and emits `ToggleDoor` / `DevHazardCommand` messages.
 
-use crate::components::{ShipHull, ShipInteriorGrid, ShipTile};
+use crate::components::{
+    CrewLocation, CrewMember, PersistentId, ShipHull, ShipInteriorGrid, ShipTile, SpaceTransform,
+    Submodule, TargetDrone, WeaponHardpointState,
+};
 use crate::resources::{DataRegistry, GasDef};
 use crate::systems::{
-    DevHazardAction, DevHazardCommand, DevSwitchShipHullCommand, ToggleDoor, tile_has_conduit,
-    tile_has_door,
+    DevClearDronesCommand, DevHazardAction, DevHazardCommand, DevSpawnDroneCommand,
+    DevSwitchShipHullCommand, ToggleDoor, tile_has_conduit, tile_has_door,
 };
 use crate::ui::hud::hud_palette;
-use crate::ui::overlays::{format_tile_telemetry_with_context, gas_abbreviation};
+use crate::ui::overlays::{gas_abbreviation, resolve_tile_and_submodule_telemetry};
 use crate::ui::tile_picker::{HudInputBlocker, SelectedTileState, TileTarget};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
@@ -18,6 +21,7 @@ use bevy::text::{FontSize, FontWeight};
 use bevy::ui::{FocusPolicy, Pressed};
 use bevy::ui_widgets::{Activate, Button, observe};
 use std::collections::HashMap;
+use std::f32::consts::PI;
 
 pub use crate::ui::overlays::format_tile_telemetry;
 
@@ -160,6 +164,37 @@ pub const DEV_HULL_SWITCH_OPTIONS: [(&str, &str); 2] = [
     ("helios_gladius_mk1", "Gladius Mk.I (Helios)"),
 ];
 
+/// Spawnable `drones.ron` presets in the `dev-tools` Drone Sandbox (`#40`).
+pub const DEV_DRONE_SPAWN_OPTIONS: [(&str, &str); 3] = [
+    ("drone_stationary_target", "+ Target Buoy"),
+    ("drone_patrol_turret", "+ Patrol Turret"),
+    ("drone_hostile_gunship", "+ Gunship Drone"),
+];
+
+/// Computes a staggered world-space spawn `(position, rotation)` ahead of `ship_tf`
+/// based on existing drone count so repeated sandbox spawns never overlap.
+pub fn dev_drone_spawn_pose(
+    ship_tf: Option<&SpaceTransform>,
+    existing_drone_count: usize,
+) -> ([f64; 2], f32) {
+    let base_x = ship_tf.map_or(0.0, |t| if t.x.is_finite() { t.x } else { 0.0 });
+    let base_y = ship_tf.map_or(0.0, |t| if t.y.is_finite() { t.y } else { 0.0 });
+    let ship_rot = ship_tf.map_or(0.0, |t| {
+        if t.rotation.is_finite() {
+            t.rotation
+        } else {
+            0.0
+        }
+    });
+    let (sin_r, cos_r) = ship_rot.sin_cos();
+
+    let forward_dist = 420.0 + ((existing_drone_count / 3) as f64) * 110.0;
+    let lane_offset = ((existing_drone_count % 3) as f64 - 1.0) * 150.0;
+    let world_x = base_x + f64::from(cos_r) * forward_dist - f64::from(sin_r) * lane_offset;
+    let world_y = base_y + f64::from(sin_r) * forward_dist + f64::from(cos_r) * lane_offset;
+    ([world_x, world_y], ship_rot + PI)
+}
+
 /// Marker component identifying a clickable hull switcher button in `dev-tools`.
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
 pub struct DevHullSwitchButton {
@@ -172,6 +207,20 @@ pub struct DevHullSwitchButtonText {
     pub hull_id: String,
     pub label: &'static str,
 }
+
+/// Marker component identifying a clickable drone spawn preset button in `dev-tools`.
+#[derive(Component, Debug, Clone, PartialEq, Eq)]
+pub struct DevSpawnDroneButton {
+    pub drone_def_id: String,
+}
+
+/// Marker component identifying the clickable `Clear Drones` button in `dev-tools`.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct DevClearDronesButton;
+
+/// Marker component for the live drone count header in `dev-tools`.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct DevDroneSandboxHeaderText;
 
 /// Spawns the top-right `dev-tools` playtester control palette on `Startup`.
 pub fn spawn_dev_tools_palette_system(
@@ -439,6 +488,106 @@ pub fn spawn_dev_tools_palette_system(
                             });
                     }
                 });
+
+                body.spawn((
+                    DevDroneSandboxHeaderText,
+                    Text::new("Drone Sandbox (Active: 0):"),
+                    TextFont {
+                        font_size: FontSize::Px(11.0),
+                        weight: FontWeight::BOLD,
+                        ..default()
+                    },
+                    TextColor(hud_palette::TEXT_MUTED),
+                ));
+
+                body.spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: Val::Px(4.0),
+                    row_gap: Val::Px(4.0),
+                    ..default()
+                })
+                .with_children(|grid| {
+                    for (drone_id, label) in DEV_DRONE_SPAWN_OPTIONS {
+                        let drone_for_obs = drone_id.to_string();
+                        grid.spawn((
+                            Button,
+                            Hovered::default(),
+                            DevSpawnDroneButton {
+                                drone_def_id: drone_id.to_string(),
+                            },
+                            Node {
+                                width: Val::Px(128.0),
+                                padding: UiRect::axes(Val::Px(5.0), Val::Px(4.0)),
+                                border: UiRect::all(Val::Px(1.0)),
+                                border_radius: BorderRadius::all(Val::Px(4.0)),
+                                justify_content: JustifyContent::Center,
+                                ..default()
+                            },
+                            BackgroundColor(hud_palette::BTN_IDLE_BG),
+                            BorderColor::all(hud_palette::BTN_IDLE_BORDER),
+                            observe(
+                                move |_activate: On<Activate>,
+                                      ships: Query<&SpaceTransform, With<ShipHull>>,
+                                      drones: Query<(), With<TargetDrone>>,
+                                      mut writer: MessageWriter<DevSpawnDroneCommand>| {
+                                    let ship_tf = ships.iter().next();
+                                    let (position, rotation) =
+                                        dev_drone_spawn_pose(ship_tf, drones.iter().count());
+                                    writer.write(DevSpawnDroneCommand {
+                                        drone_def_id: drone_for_obs.clone(),
+                                        position,
+                                        rotation,
+                                    });
+                                },
+                            ),
+                        ))
+                        .with_children(|btn| {
+                            btn.spawn((
+                                Text::new(label),
+                                TextFont {
+                                    font_size: FontSize::Px(10.5),
+                                    weight: FontWeight::MEDIUM,
+                                    ..default()
+                                },
+                                TextColor(hud_palette::TEXT_PRIMARY),
+                            ));
+                        });
+                    }
+
+                    grid.spawn((
+                        Button,
+                        Hovered::default(),
+                        DevClearDronesButton,
+                        Node {
+                            width: Val::Px(128.0),
+                            padding: UiRect::axes(Val::Px(5.0), Val::Px(4.0)),
+                            border: UiRect::all(Val::Px(1.0)),
+                            border_radius: BorderRadius::all(Val::Px(4.0)),
+                            justify_content: JustifyContent::Center,
+                            ..default()
+                        },
+                        BackgroundColor(hud_palette::BTN_IDLE_BG),
+                        BorderColor::all(hud_palette::BTN_IDLE_BORDER),
+                        observe(
+                            |_activate: On<Activate>,
+                             mut writer: MessageWriter<DevClearDronesCommand>| {
+                                writer.write(DevClearDronesCommand);
+                            },
+                        ),
+                    ))
+                    .with_children(|btn| {
+                        btn.spawn((
+                            Text::new("[X] Clear Drones"),
+                            TextFont {
+                                font_size: FontSize::Px(10.5),
+                                weight: FontWeight::BOLD,
+                                ..default()
+                            },
+                            TextColor(hud_palette::TEXT_PRIMARY),
+                        ));
+                    });
+                });
             });
         });
 }
@@ -623,36 +772,27 @@ fn populate_dev_gas_rows(
 }
 
 /// Synchronizes the `dev-tools` drawer visibility, live tile telemetry, gas controls, hull switcher,
-/// and button states.
+/// drone sandbox controls, and button states.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sync_dev_tools_palette_system(
     mut commands: Commands,
     dev_state: Res<DevToolsState>,
     selected: Res<SelectedTileState>,
     catalog: Option<Res<DataRegistry>>,
-    ships: Query<(&ShipInteriorGrid, Option<&ShipHull>)>,
+    ships: Query<(Option<&PersistentId>, &ShipInteriorGrid, Option<&ShipHull>)>,
+    submodules: Query<(&PersistentId, &Submodule, Option<&WeaponHardpointState>)>,
+    crew: Query<(&CrewMember, &CrewLocation)>,
+    drones: Query<(), With<TargetDrone>>,
     mut drawer_query: Query<&mut Node, With<DevToolsDrawerBody>>,
     mut gas_container_query: Query<(Entity, &mut DevToolsGasContainer)>,
-    mut toggle_text_query: Query<
-        &mut Text,
-        (
-            With<DevToolsToggleText>,
-            Without<DevToolsTelemetryText>,
-            Without<DevActionButtonText>,
-            Without<DevGasAdjustButtonText>,
-            Without<DevHullSwitchButtonText>,
-        ),
-    >,
-    mut telemetry_text_query: Query<
-        &mut Text,
-        (
-            With<DevToolsTelemetryText>,
-            Without<DevToolsToggleText>,
-            Without<DevActionButtonText>,
-            Without<DevGasAdjustButtonText>,
-            Without<DevHullSwitchButtonText>,
-        ),
-    >,
+    mut text_sets: ParamSet<(
+        Query<&mut Text, With<DevToolsToggleText>>,
+        Query<&mut Text, With<DevToolsTelemetryText>>,
+        Query<(&DevActionButtonText, &mut Text, &mut TextColor)>,
+        Query<&mut TextColor, With<DevGasAdjustButtonText>>,
+        Query<(&DevHullSwitchButtonText, &mut Text, &mut TextColor)>,
+        Query<&mut Text, With<DevDroneSandboxHeaderText>>,
+    )>,
     mut action_btn_query: Query<
         (
             &DevActionButton,
@@ -665,6 +805,8 @@ pub fn sync_dev_tools_palette_system(
             Without<DevToolsToggleButton>,
             Without<DevGasAdjustButton>,
             Without<DevHullSwitchButton>,
+            Without<DevSpawnDroneButton>,
+            Without<DevClearDronesButton>,
         ),
     >,
     mut gas_btn_query: Query<
@@ -679,6 +821,8 @@ pub fn sync_dev_tools_palette_system(
             Without<DevToolsToggleButton>,
             Without<DevActionButton>,
             Without<DevHullSwitchButton>,
+            Without<DevSpawnDroneButton>,
+            Without<DevClearDronesButton>,
         ),
     >,
     mut hull_btn_query: Query<
@@ -693,39 +837,27 @@ pub fn sync_dev_tools_palette_system(
             Without<DevToolsToggleButton>,
             Without<DevActionButton>,
             Without<DevGasAdjustButton>,
+            Without<DevSpawnDroneButton>,
+            Without<DevClearDronesButton>,
         ),
     >,
-    mut action_label_query: Query<
-        (&DevActionButtonText, &mut Text, &mut TextColor),
+    mut drone_btn_query: Query<
         (
-            Without<DevToolsToggleText>,
-            Without<DevToolsTelemetryText>,
-            Without<DevGasAdjustButtonText>,
-            Without<DevHullSwitchButtonText>,
+            &Hovered,
+            Has<Pressed>,
+            &mut BackgroundColor,
+            &mut BorderColor,
         ),
-    >,
-    mut gas_label_query: Query<
-        &mut TextColor,
         (
-            With<DevGasAdjustButtonText>,
-            Without<DevActionButtonText>,
-            Without<DevToolsToggleText>,
-            Without<DevToolsTelemetryText>,
-            Without<DevHullSwitchButtonText>,
-        ),
-    >,
-    mut hull_label_query: Query<
-        (&DevHullSwitchButtonText, &mut Text, &mut TextColor),
-        (
-            Without<DevActionButtonText>,
-            Without<DevToolsToggleText>,
-            Without<DevToolsTelemetryText>,
-            Without<DevGasAdjustButtonText>,
+            Or<(With<DevSpawnDroneButton>, With<DevClearDronesButton>)>,
+            Without<DevToolsToggleButton>,
+            Without<DevActionButton>,
+            Without<DevGasAdjustButton>,
+            Without<DevHullSwitchButton>,
         ),
     >,
 ) {
     let gas_defs = catalog.as_deref().map(|r| &r.gases);
-    let default_species = catalog.as_deref().and_then(|r| r.species("human"));
     let catalog_changed = catalog.as_ref().is_some_and(|c| c.is_changed());
 
     if gas_container_query
@@ -754,29 +886,36 @@ pub fn sync_dev_tools_palette_system(
     } else {
         "SHOW [F9]"
     };
-    for mut text in &mut toggle_text_query {
+    for mut text in &mut text_sets.p0() {
         text.0 = toggle_label.to_string();
     }
 
     let active_target = selected.selected.or(selected.hovered);
     let selected_tile = active_target.and_then(|t| {
-        ships
-            .get(t.ship_entity)
-            .ok()
-            .and_then(|(grid, _)| grid.get(t.pos.x(), t.pos.y()).map(|tile| (t.pos, tile)))
+        ships.get(t.ship_entity).ok().and_then(|(pid, grid, hull)| {
+            grid.get(t.pos.x(), t.pos.y())
+                .map(|tile| (t.pos, tile, pid, hull, grid))
+        })
     });
 
     let telemetry_str = match selected_tile {
-        Some((pos, tile)) => {
-            format_tile_telemetry_with_context(pos, tile, default_species, gas_defs)
-        }
+        Some((pos, tile, ship_pid_opt, hull_opt, grid)) => resolve_tile_and_submodule_telemetry(
+            pos,
+            tile,
+            ship_pid_opt,
+            hull_opt,
+            grid,
+            submodules.iter(),
+            crew.iter(),
+            catalog.as_deref(),
+        ),
         None => "Click any ShipTile to inspect.\nLeft-click tile twice to toggle door.".to_string(),
     };
-    for mut text in &mut telemetry_text_query {
+    for mut text in &mut text_sets.p1() {
         text.0 = telemetry_str.clone();
     }
 
-    let tile_ref = selected_tile.map(|(_, tile)| tile);
+    let tile_ref = selected_tile.map(|(_, tile, _, _, _)| tile);
     for (btn, hovered, pressed, mut bg, mut border) in &mut action_btn_query {
         let applicable = is_action_applicable(btn.action, tile_ref);
         let active_hazard = is_action_hazard_active(btn.action, tile_ref);
@@ -795,7 +934,7 @@ pub fn sync_dev_tools_palette_system(
         bg.0 = next_bg;
         *border = BorderColor::all(next_border);
     }
-    for mut color in &mut gas_label_query {
+    for mut color in &mut text_sets.p3() {
         color.0 = if gas_applicable {
             hud_palette::TEXT_PRIMARY
         } else {
@@ -803,7 +942,7 @@ pub fn sync_dev_tools_palette_system(
         };
     }
 
-    for (label, mut text, mut color) in &mut action_label_query {
+    for (label, mut text, mut color) in &mut text_sets.p2() {
         let applicable = is_action_applicable(label.action, tile_ref);
         text.0 = dev_action_label(label.action, tile_ref);
         color.0 = if applicable {
@@ -816,7 +955,7 @@ pub fn sync_dev_tools_palette_system(
     let active_hull_id = ships
         .iter()
         .next()
-        .and_then(|(_, hull_opt)| hull_opt.map(|h| h.hull_id.as_str()));
+        .and_then(|(_, _, hull_opt)| hull_opt.map(|h| h.hull_id.as_str()));
     for (btn, hovered, pressed, mut bg, mut border) in &mut hull_btn_query {
         let is_active = active_hull_id == Some(btn.hull_id.as_str());
         if is_active {
@@ -828,7 +967,7 @@ pub fn sync_dev_tools_palette_system(
             *border = BorderColor::all(next_border);
         }
     }
-    for (label, mut text, mut color) in &mut hull_label_query {
+    for (label, mut text, mut color) in &mut text_sets.p4() {
         let is_active = active_hull_id == Some(label.hull_id.as_str());
         text.0 = if is_active {
             format!("* {}", label.label)
@@ -836,6 +975,16 @@ pub fn sync_dev_tools_palette_system(
             label.label.to_string()
         };
         color.0 = hud_palette::TEXT_PRIMARY;
+    }
+
+    let drone_count = drones.iter().count();
+    for mut text in &mut text_sets.p5() {
+        text.0 = format!("Drone Sandbox (Active: {drone_count}):");
+    }
+    for (hovered, pressed, mut bg, mut border) in &mut drone_btn_query {
+        let (next_bg, next_border) = dev_button_colors(true, false, hovered.get(), pressed);
+        bg.0 = next_bg;
+        *border = BorderColor::all(next_border);
     }
 }
 

@@ -1,6 +1,7 @@
 //! Presentation and UI plugin (strictly decoupled from simulation mutation).
 
 pub mod camera;
+pub mod combat_ui;
 pub mod crew_ui;
 #[cfg(feature = "dev-tools")]
 pub mod dev_tools;
@@ -19,6 +20,25 @@ pub use camera::{
     logical_drag_delta_to_world, normalize_scroll_lines, smooth_step_factor,
     spawn_main_camera_system,
 };
+pub use combat_ui::{
+    ClearCombatTargetButton, CoPilotStatusHudPill, CoPilotStatusHudText, CombatRenderAssets,
+    CombatTargetHudText, DroneExteriorSprite, DroneHpFill, DroneSilhouette, DroneVisualRoot,
+    DroneVisualSpec, DroneWeaponPivot, ProjectileSilhouette, ProjectileVisualRoot,
+    ProjectileVisualSpec, RenderedCombatRegistry, ShieldArcSegment, ShieldArcVisualRoot,
+    ShieldFlashTracker, ShieldHudBarFill, ShieldHudBarText, TacticalCombatHudRoot,
+    TargetHoverReticle, TargetSelectionReticle, WeaponAimLineBar, WeaponAimLinePivot,
+    WeaponBarrelPivot, WeaponCapacitorAccent, WeaponCombatUiState, WeaponFiringArcRoot,
+    WeaponModeButton, WeaponModeButtonText, WeaponMountSilhouette, WeaponMountVisualRoot,
+    WeaponMountVisualSpec, WeaponRecoilBody, WeaponSlotCard, WeaponSlotHeaderText,
+    WeaponSlotInspectButton, WeaponSlotStatusBadge, WeaponSlotStatusText, WeaponSlotsContainer,
+    WeaponStatusBadgeSpec, combat_palette, combat_target_picking_system,
+    compute_target_range_and_bearing_deg, drone_pick_radius, drone_visual_spec,
+    format_tactical_shield_bar, pick_drone_at_world_pos, projectile_visual_spec, shield_arc_pct,
+    shield_arc_segment_count, spawn_tactical_combat_hud_system, sync_drone_visuals_system,
+    sync_projectile_visuals_system, sync_ship_shield_visuals_system,
+    sync_ship_weapon_mounts_system, sync_tactical_combat_hud_system, sync_target_reticle_system,
+    weapon_mount_visual_spec, weapon_status_badge,
+};
 pub use crew_ui::{
     CREW_PICK_RADIUS, CrewCancelOrderButton, CrewDeselectButton, CrewHudHeaderText,
     CrewHudHealthBarFill, CrewHudOrderText, CrewHudStatsText, CrewOrderModeButton,
@@ -36,11 +56,13 @@ pub use crew_ui::{
 };
 #[cfg(feature = "dev-tools")]
 pub use dev_tools::{
-    DEV_HULL_SWITCH_OPTIONS, DevActionButton, DevActionButtonText, DevGasAdjustButton,
-    DevGasAdjustButtonText, DevHotkeyAction, DevHullSwitchButton, DevHullSwitchButtonText,
-    DevPaletteAction, DevToolsDrawerBody, DevToolsGasContainer, DevToolsPaletteRoot, DevToolsState,
-    DevToolsTelemetryText, DevToolsToggleButton, DevToolsToggleText, dev_hotkey_command,
-    dev_tools_hotkey_system, spawn_dev_tools_palette_system, sync_dev_tools_palette_system,
+    DEV_DRONE_SPAWN_OPTIONS, DEV_HULL_SWITCH_OPTIONS, DevActionButton, DevActionButtonText,
+    DevClearDronesButton, DevDroneSandboxHeaderText, DevGasAdjustButton, DevGasAdjustButtonText,
+    DevHotkeyAction, DevHullSwitchButton, DevHullSwitchButtonText, DevPaletteAction,
+    DevSpawnDroneButton, DevToolsDrawerBody, DevToolsGasContainer, DevToolsPaletteRoot,
+    DevToolsState, DevToolsTelemetryText, DevToolsToggleButton, DevToolsToggleText,
+    dev_drone_spawn_pose, dev_hotkey_command, dev_tools_hotkey_system,
+    spawn_dev_tools_palette_system, sync_dev_tools_palette_system,
 };
 pub use flight_planner::{
     BezierDragTarget, CameraFollowToggleButton, CameraFollowToggleText, CameraZoomBadgeText,
@@ -71,17 +93,22 @@ pub use overlays::{
     LOW_O2_THRESHOLD_PCT, OxygenVisualTier, PAUSED_VENT_PHASES, SIGNIFICANT_NON_BREATHABLE_PCT,
     TileGasHazardSpec, TileOverlayVisual, VACUUM_O2_THRESHOLD_PCT, VENT_DIRECTIONS,
     animate_diegetic_overlays_system, classify_fire_tier, classify_gas_hazard,
-    classify_oxygen_tier, fire_glyph_scales, format_tile_gases_breakdown, format_tile_telemetry,
-    format_tile_telemetry_with_context, format_tile_telemetry_with_gases, gas_abbreviation,
-    normalized_fire_intensity, normalized_o2_fill, sorted_nonzero_tile_gases, venting_chevron_pose,
+    classify_oxygen_tier, effective_weapon_status_flags, find_submodule_on_tile, fire_glyph_scales,
+    format_brand_status_label, format_submodule_telemetry, format_tile_and_submodule_telemetry,
+    format_tile_gases_breakdown, format_tile_telemetry, format_tile_telemetry_with_context,
+    format_tile_telemetry_with_gases, gas_abbreviation, normalized_fire_intensity,
+    normalized_o2_fill, resolve_tile_and_submodule_telemetry, sorted_nonzero_tile_gases,
+    submodule_heat_pct, venting_chevron_pose, weapon_firing_mode_label, weapon_mount_tag,
+    weapon_role_tag,
 };
 pub use ship_view::{
     ConduitState, RenderedShipRegistry, ShipRenderAssets, ShipVisualRoot, StationAlertKind,
-    StationBadgeSpec, SubmoduleSilhouette, SubmoduleVisualRoot, SubmoduleVisualSpec, TILE_SIZE,
-    TileSilhouette, TileVisualSlot, TileVisualSpec, classify_station_alert, grid_to_local_center,
-    resolve_ship_world_transform, submodule_to_local_center, submodule_visual_spec,
-    sync_ship_visuals_system, sync_submodule_visuals_system, tile_visual_spec,
-    tile_visual_spec_for_context,
+    StationBadgeSpec, StationStatusBadgeSpec, StationStatusKind, SubmoduleAimPivot,
+    SubmoduleSilhouette, SubmoduleVisualRoot, SubmoduleVisualSpec, TILE_SIZE, TileSilhouette,
+    TileVisualSlot, TileVisualSpec, classify_station_alert, classify_station_status_with_weapon,
+    grid_to_local_center, resolve_ship_world_transform, submodule_to_local_center,
+    submodule_visual_spec, submodule_visual_spec_for_context, sync_ship_visuals_system,
+    sync_submodule_visuals_system, tile_visual_spec, tile_visual_spec_for_context,
 };
 pub use space_backdrop::{
     BACKDROP_GRID_HALF_LINES, BACKDROP_GRID_SPACING, BACKDROP_MAJOR_INTERVAL, BACKDROP_STAR_COUNT,
@@ -97,11 +124,13 @@ pub use tile_picker::{
 };
 
 use crate::systems::{
-    AssignCrewOrder, ClearBezierFlightPlan, SetBezierFlightPlan, SetSimClock, SimCommandSet,
-    ToggleDoor,
+    AssignCrewOrder, ClearBezierFlightPlan, SelectCombatTarget, SetBezierFlightPlan, SetSimClock,
+    SetWeaponFiringMode, SimCommandSet, ToggleDoor,
 };
 #[cfg(feature = "dev-tools")]
-use crate::systems::{DevHazardCommand, DevSwitchShipHullCommand};
+use crate::systems::{
+    DevClearDronesCommand, DevHazardCommand, DevSpawnDroneCommand, DevSwitchShipHullCommand,
+};
 use bevy::asset::AssetPlugin;
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
@@ -167,12 +196,38 @@ impl Plugin for UiPlugin {
         {
             app.add_message::<ClearBezierFlightPlan>();
         }
+        if !app
+            .world()
+            .contains_resource::<Messages<SelectCombatTarget>>()
+        {
+            app.add_message::<SelectCombatTarget>();
+        }
+        if !app
+            .world()
+            .contains_resource::<Messages<SetWeaponFiringMode>>()
+        {
+            app.add_message::<SetWeaponFiringMode>();
+        }
         #[cfg(feature = "dev-tools")]
         if !app
             .world()
             .contains_resource::<Messages<DevHazardCommand>>()
         {
             app.add_message::<DevHazardCommand>();
+        }
+        #[cfg(feature = "dev-tools")]
+        if !app
+            .world()
+            .contains_resource::<Messages<DevSpawnDroneCommand>>()
+        {
+            app.add_message::<DevSpawnDroneCommand>();
+        }
+        #[cfg(feature = "dev-tools")]
+        if !app
+            .world()
+            .contains_resource::<Messages<DevClearDronesCommand>>()
+        {
+            app.add_message::<DevClearDronesCommand>();
         }
         #[cfg(feature = "dev-tools")]
         if !app
@@ -191,6 +246,10 @@ impl Plugin for UiPlugin {
             .init_resource::<DiegeticOverlayState>()
             .init_resource::<RenderedShipRegistry>()
             .init_resource::<ShipRenderAssets>()
+            .init_resource::<CombatRenderAssets>()
+            .init_resource::<RenderedCombatRegistry>()
+            .init_resource::<ShieldFlashTracker>()
+            .init_resource::<WeaponCombatUiState>()
             .init_resource::<FlightRenderAssets>()
             .init_resource::<CrewRenderAssets>()
             .init_resource::<RenderedCrewRegistry>()
@@ -207,6 +266,7 @@ impl Plugin for UiPlugin {
                 spawn_main_camera_system,
                 spawn_sim_clock_hud_system,
                 spawn_flight_planner_hud_system,
+                spawn_tactical_combat_hud_system,
                 spawn_crew_status_hud_system,
                 spawn_tile_inspector_hud_system,
             ),
@@ -221,6 +281,7 @@ impl Plugin for UiPlugin {
                 camera_input_system,
                 flight_planner_input_system,
                 crew_pointer_picking_system,
+                combat_target_picking_system,
                 tile_pointer_picking_system,
                 sim_clock_hotkey_system,
             )
@@ -235,20 +296,32 @@ impl Plugin for UiPlugin {
             Update,
             (
                 (
-                    camera_apply_system,
-                    sync_space_backdrop_system,
-                    sync_hull_cutaway_system,
-                    sync_ship_visuals_system,
-                    animate_diegetic_overlays_system,
-                    sync_submodule_visuals_system,
-                    sync_crew_visuals_system,
-                    sync_flight_planner_visuals_system,
-                    sync_tile_reticles_system,
+                    (
+                        camera_apply_system,
+                        sync_space_backdrop_system,
+                        sync_hull_cutaway_system,
+                        sync_ship_visuals_system,
+                        animate_diegetic_overlays_system,
+                        sync_submodule_visuals_system,
+                        sync_ship_shield_visuals_system,
+                    )
+                        .chain(),
+                    (
+                        sync_ship_weapon_mounts_system,
+                        sync_drone_visuals_system,
+                        sync_projectile_visuals_system,
+                        sync_crew_visuals_system,
+                        sync_flight_planner_visuals_system,
+                        sync_target_reticle_system,
+                        sync_tile_reticles_system,
+                    )
+                        .chain(),
                 )
                     .chain(),
                 (
                     sync_sim_clock_hud_system,
                     sync_flight_planner_hud_system,
+                    sync_tactical_combat_hud_system,
                     sync_crew_status_hud_system,
                     sync_tile_inspector_hud_system,
                 )
