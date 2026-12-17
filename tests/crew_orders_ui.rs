@@ -8,7 +8,7 @@ use project_horizon::components::{
     PersistentId, ShipHull, ShipInteriorGrid, ShipTile, TileKind,
 };
 use project_horizon::resources::{DataRegistry, SimClock, SpeciesDef};
-use project_horizon::systems::{AssignCrewOrder, SimPlugin};
+use project_horizon::systems::{AssignCrewOrder, SetSimClock, SimPlugin};
 use project_horizon::ui::{
     CREW_PICK_RADIUS, CameraRig, CrewCancelOrderButton, CrewHudHeaderText, CrewHudOrderText,
     CrewHudStatsText, CrewOrderPathSegment, CrewOrderTargetGlyph, CrewSelectionRing,
@@ -21,6 +21,20 @@ use project_horizon::ui::{
 };
 use std::collections::HashMap;
 use std::time::Duration;
+
+fn setup_sim_ui_app(paused: bool) -> App {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+        1.0 / 60.0,
+    )));
+    app.update();
+    if paused {
+        app.world_mut().write_message(SetSimClock::SetPaused(true));
+        app.update();
+    }
+    app
+}
 
 fn read_all_messages<M: Message + Clone>(world: &World) -> Vec<M> {
     let messages = world.resource::<Messages<M>>();
@@ -434,9 +448,7 @@ fn ui_plugin_selects_crew_and_emits_orders_without_direct_sim_mutation() {
 
 #[test]
 fn right_drag_pans_camera_without_emitting_crew_order_and_hud_blocks_orders() {
-    let mut app = App::new();
-    app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
-    app.update();
+    let mut app = setup_sim_ui_app(true);
 
     let mut window = Window {
         resolution: (1280, 720).into(),
@@ -537,12 +549,7 @@ fn right_drag_pans_camera_without_emitting_crew_order_and_hud_blocks_orders() {
 
 #[test]
 fn sim_and_ui_end_to_end_crew_selection_paused_orders_paths_and_execution() {
-    let mut app = App::new();
-    app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
-    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
-        1.0 / 60.0,
-    )));
-    app.update();
+    let mut app = setup_sim_ui_app(false);
 
     let mut window = Window {
         resolution: (1280, 720).into(),
@@ -1074,9 +1081,7 @@ fn three_channel_crew_legibility_and_hud_species_and_health_display() {
     assert!(custom_summary.contains("50% [!] INJURED"));
 
     // End-to-end CrewStatusHudRoot displays Species display name and health / max_health.
-    let mut app = App::new();
-    app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
-    app.update();
+    let mut app = setup_sim_ui_app(true);
 
     let crew_entity = {
         let mut q = app.world_mut().query::<(Entity, &mut CrewMember)>();

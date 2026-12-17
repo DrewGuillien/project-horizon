@@ -1,6 +1,7 @@
 use bevy::ecs::message::MessageCursor;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
+use bevy::time::TimeUpdateStrategy;
 use bevy::ui_widgets::Activate;
 use project_horizon::components::{GridPos, ShipInteriorGrid, ShipTile, TileKind};
 use project_horizon::resources::{DataRegistry, SimClock};
@@ -8,7 +9,7 @@ use project_horizon::resources::{DataRegistry, SimClock};
 use project_horizon::systems::{DevHazardAction, DevHazardCommand, apply_dev_hazard_action};
 use project_horizon::systems::{SetSimClock, SimPlugin, ToggleDoor};
 use project_horizon::ui::{
-    ClockButtonKind, CrewStatusHudRoot, HudInputBlocker, MainCamera, SelectedTileState,
+    CameraRig, ClockButtonKind, CrewStatusHudRoot, HudInputBlocker, MainCamera, SelectedTileState,
     SimClockButton, SimClockElapsedText, SimClockHudRoot, SimClockStatusText, TILE_SIZE,
     TileInspectorHeaderText, TileInspectorHudRoot, TileInspectorTelemetryText,
     TileSelectionReticle, TileTarget, UiPlugin, format_sim_elapsed, format_tile_telemetry,
@@ -21,6 +22,54 @@ use project_horizon::ui::{
     DevActionButton, DevGasAdjustButton, DevPaletteAction, DevToolsDrawerBody, DevToolsState,
     DevToolsToggleButton,
 };
+use std::time::Duration;
+
+fn setup_sim_ui_app(paused: bool) -> App {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+        1.0 / 60.0,
+    )));
+    app.update();
+    if paused {
+        app.world_mut().write_message(SetSimClock::SetPaused(true));
+        app.update();
+    }
+    app
+}
+
+fn spawn_primary_window(app: &mut App) -> Entity {
+    let mut window = Window {
+        resolution: (1280, 720).into(),
+        ..default()
+    };
+    window.set_cursor_position(Some(Vec2::new(640.0, 360.0)));
+    app.world_mut()
+        .spawn((window, bevy::window::PrimaryWindow))
+        .id()
+}
+
+fn move_camera_and_cursor_to_world(app: &mut App, world_target: Vec2) {
+    {
+        let mut cam_q = app
+            .world_mut()
+            .query_filtered::<&mut Transform, With<MainCamera>>();
+        let mut cam_t = cam_q.single_mut(app.world_mut()).expect("MainCamera");
+        cam_t.translation.x = world_target.x;
+        cam_t.translation.y = world_target.y;
+    }
+    let mut rig = app.world_mut().resource_mut::<CameraRig>();
+    rig.target_position = world_target;
+    rig.initialized = false;
+
+    let mut win_q = app
+        .world_mut()
+        .query_filtered::<&mut Window, With<bevy::window::PrimaryWindow>>();
+    if let Ok(mut win) = win_q.single_mut(app.world_mut()) {
+        let center = Vec2::new(win.width() * 0.5, win.height() * 0.5);
+        win.set_cursor_position(Some(center));
+    }
+}
 
 fn read_all_messages<M: Message + Clone>(world: &World) -> Vec<M> {
     let messages = world.resource::<Messages<M>>();
@@ -161,9 +210,7 @@ fn ui_emits_sim_clock_commands_from_hotkeys_and_buttons_without_direct_mutation(
 
 #[test]
 fn sim_plugin_and_hud_update_sim_clock_and_display_badges_end_to_end() {
-    let mut app = App::new();
-    app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
-    app.update();
+    let mut app = setup_sim_ui_app(false);
 
     // Initial state: 1x running.
     {
@@ -270,9 +317,7 @@ fn tile_coordinate_picking_handles_ship_transforms_and_bounds() {
 
 #[test]
 fn clicking_selected_door_emits_toggle_door_and_hud_hover_blocks_picking() {
-    let mut app = App::new();
-    app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
-    app.update();
+    let mut app = setup_sim_ui_app(true);
 
     let (ship_entity, door_pos, door_initial_open, grid_w, grid_h) = {
         let mut q = app.world_mut().query::<(Entity, &ShipInteriorGrid)>();
@@ -287,23 +332,10 @@ fn clicking_selected_door_emits_toggle_door_and_hud_hover_blocks_picking() {
         (e, GridPos(x, y), g.tiles[idx].door_open, g.width, g.height)
     };
 
-    // Position camera directly over the door tile and place cursor at window center.
+    // Position camera + CameraRig directly over the door tile and place cursor at window center.
     let door_world = grid_to_local_center(door_pos.x(), door_pos.y(), grid_w, grid_h, TILE_SIZE);
-    {
-        let mut cam_q = app
-            .world_mut()
-            .query_filtered::<&mut Transform, With<MainCamera>>();
-        let mut cam_t = cam_q.single_mut(app.world_mut()).expect("MainCamera");
-        cam_t.translation.x = door_world.x;
-        cam_t.translation.y = door_world.y;
-    }
-
-    let mut window = Window {
-        resolution: (1280, 720).into(),
-        ..default()
-    };
-    window.set_cursor_position(Some(Vec2::new(640.0, 360.0)));
-    app.world_mut().spawn((window, bevy::window::PrimaryWindow));
+    spawn_primary_window(&mut app);
+    move_camera_and_cursor_to_world(&mut app, door_world);
 
     // First left click selects the door tile without toggling it yet.
     left_click_frame(&mut app);
@@ -470,9 +502,7 @@ fn dev_tools_palette_buttons_and_hotkeys_emit_commands_and_apply_tile_hazards() 
     assert!(untouched.conduit_intact);
 
     // 2. End-to-end with SimPlugin + UiPlugin: buttons & hotkeys mutate tiles via SimPlugin.
-    let mut app = App::new();
-    app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
-    app.update();
+    let mut app = setup_sim_ui_app(true);
 
     let (ship_entity, corridor_pos, door_pos) = {
         let mut q = app.world_mut().query::<(Entity, &ShipInteriorGrid)>();
@@ -668,9 +698,7 @@ fn tile_inspector_hud_displays_hovered_and_selected_nonzero_gas_breakdown() {
     assert!(with_defs.contains("CO2 12.5%"));
 
     // End-to-end non-dev-tools TileInspectorHudRoot reacts to hovered and selected tiles.
-    let mut app = App::new();
-    app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
-    app.update();
+    let mut app = setup_sim_ui_app(true);
 
     let (ship_entity, floor_pos, grid_w, grid_h) = {
         let mut q = app.world_mut().query::<(Entity, &ShipInteriorGrid)>();
@@ -710,25 +738,10 @@ fn tile_inspector_hud_displays_hovered_and_selected_nonzero_gas_breakdown() {
         assert_eq!(root_q.single(app.world()).unwrap().display, Display::None);
     }
 
-    // Position camera over `floor_pos` and spawn PrimaryWindow with cursor at center.
+    // Position camera + CameraRig over `floor_pos` and spawn PrimaryWindow with cursor at center.
     let floor_world = grid_to_local_center(floor_pos.x(), floor_pos.y(), grid_w, grid_h, TILE_SIZE);
-    {
-        let mut cam_q = app
-            .world_mut()
-            .query_filtered::<&mut Transform, With<MainCamera>>();
-        let mut cam_t = cam_q.single_mut(app.world_mut()).expect("MainCamera");
-        cam_t.translation.x = floor_world.x;
-        cam_t.translation.y = floor_world.y;
-    }
-    let mut window = Window {
-        resolution: (1280, 720).into(),
-        ..default()
-    };
-    window.set_cursor_position(Some(Vec2::new(640.0, 360.0)));
-    let window_entity = app
-        .world_mut()
-        .spawn((window, bevy::window::PrimaryWindow))
-        .id();
+    let window_entity = spawn_primary_window(&mut app);
+    move_camera_and_cursor_to_world(&mut app, floor_world);
     app.update();
 
     {
@@ -768,9 +781,7 @@ fn tile_inspector_hud_displays_hovered_and_selected_nonzero_gas_breakdown() {
 #[cfg(feature = "dev-tools")]
 #[test]
 fn dev_tools_multi_gas_controls_inject_and_vent_registered_gases_from_catalog() {
-    let mut app = App::new();
-    app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
-    app.update();
+    let mut app = setup_sim_ui_app(true);
 
     let (ship_entity, floor_pos, wall_pos) = {
         let mut q = app.world_mut().query::<(Entity, &ShipInteriorGrid)>();
