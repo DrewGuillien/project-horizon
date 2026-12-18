@@ -21,10 +21,10 @@ Every ship tile and submodule should support recognizable visual state progressi
 - Until `impl-art` sprite sheets are produced post-playtest, Phase 1 renders hulls, interior tiles, submodules, crew, doors, and hazards using crisp procedural 2D shapes, silhouette outlines, and distinct iconography paired with `hull_cutaway.wgsl` opacity blending—preserving clear distinction between `Floor`, `Corridor`, `HullWall`, `BulkheadDoor` (open/closed), `Airlock`, and `Hardpoint` tiles across all zoom levels.
 
 ## 5. Multi-Species Crew & Multi-Gas Visual Separation
-- **Three-Channel Crew Legibility:** Crew tokens on the interior grid and inspector portraits separate visual channels so none collide:
-  1. **Species (`SpeciesDef.silhouette_id`):** Governs the base body/head silhouette (starting with `"humanoid_standard"` procedural shapes in Phase 1; sprite-sheet variants added by `impl-art` post-Vertical-Slice).
-  2. **Department:** Governs the primary uniform/accent color (colorblind-safe palette).
-  3. **Rank (`Junior`, `Specialist`, `SeniorOfficer`):** Governs the outer frame/border weight and chevron/pip badge rather than overriding the species body silhouette.
+- **Uncluttered Crew Grid Tokens & Subtle Selection:**
+  1. **Species & Individuality (`SpeciesDef.silhouette_id`):** World-space crew tokens render the clean base body/head **Species silhouette** (extensible for future FTL-inspired procedural hair, face, and alien feature customizations so individuals read as unique and memorable) without bulky outer Rank rings/frames or protruding bars cluttering the tile.
+  2. **Subtle Selection & Hover Brackets:** Selected crew display **thin corner brackets + a soft under-glow disc** confined cleanly inside the tile bounds (cool ice-white / soft cyan at ~60–75% opacity, shifting to a distinct subtle accent in `Order Mode`, reserving yellow/gold for alerts and Senior Officer HUD badges). Hovering a crew member renders a cohesive low-profile hover ring and a **hover nameplate** above their head for rapid scanning without clicking.
+  3. **Department & Rank in the Selected Crew Dossier:** Full **Department**, **Rank (`Junior`, `Specialist`, `SeniorOfficer`)**, and **Crew Portrait** details live in the Selected Crew Dossier HUD card rather than competing for pixels inside the 2D tile.
 - **Multi-Gas Tile Readability:** Tiles keep a single clean primary breathable-gas level bar by default, pairing any toxic or non-breathable gas contamination with a distinct stippled/hatched pattern and gas code badge so color alone never carries atmospheric hazard state.
 
 ## 6. Phase 2 Space Flight, Bezier Splines, Shields & Deep Scars

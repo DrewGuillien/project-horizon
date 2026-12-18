@@ -30,6 +30,7 @@ Shared ubiquitous language for *Project Horizon*. Maintained by `exec-producer` 
 - **Senior Officer:** Department Head leading a functional department and mentoring assigned Junior Mentees.
 - **Junior Mentee:** Understudy assigned to a Senior Officer who gains accelerated skill XP and inherits behavioral traits during voyages and crises.
 - **Department Stance:** High-level priority rule issued to a department (e.g., prioritizing conduit repair over hull patching) during RTwP operations.
+- **Selected Crew Dossier (`CrewStatusHudRoot`):** Bottom-left HUD panel opened when a crew member is selected, displaying their Crew Portrait, Name, Species, Rank, Department, Health, Exertion, Order/Station controls, and extensible slots for Service Tenure ("Time with Crew") and In-Depth Health/Injury/Trait details—keeping dense metadata off the 2D interior tile grid.
 
 ## Space Flight & RTwP Combat
 - **Bezier Flight Plan (`BezierFlightPlan`):** Chained cubic Bezier route (`C1` entry tangent from ship velocity, draggable tangent handles, per-waypoint target speed, and Facing Mode: *Follow Tangent* vs *Lock Target Bearing*), plotted fluidly without a mode toggle via Right-click/drag outside the ship (Pen-tool pivot `p3` + forward anchor `D - P` whose distance sets intended `target_speed`, replacing by default or `Shift`-chaining) while paused or in real time.

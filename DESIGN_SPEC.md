@@ -397,7 +397,7 @@ pub struct CourierPacket {
 - Initialize Bevy workspace with `FixedUpdate` clock (`Pause`, `1x`, `4x`, `16x`) and RTwP time-control HUD.
 - Load `manufacturers.ron`, `hulls.ron`, `submodules.ron`, `gases.ron`, and `species.ron` (enforcing manufacturer category specialization and gas/species cross-references) to spawn a playable interior tile grid and multi-species-ready crew.
 - Implement deterministic multi-gas tile diffusion, proportional vacuum venting, closed `BulkheadDoor`/`Airlock` isolation, species-scaled gas consumption/byproducts/toxicity, fire propagation (via `supports_combustion` gases), and orthogonal conduit power flood-fill.
-- Implement A* pathfinding for crew members (scaled by species/trait modifiers), pause-friendly direct micro-orders, procedural colorblind-safe tile/overlay visuals (including species silhouettes + Dept colors + Rank badges), `hull_cutaway.wgsl` zoom transition, and `dev-tools` playtest hazard triggers.
+- Implement A* pathfinding for crew members (scaled by species/trait modifiers), pause-friendly direct micro-orders, procedural colorblind-safe tile/overlay visuals (clean species-silhouette crew tokens with subtle inside-tile selection brackets, hover nameplates, and a Selected Crew Dossier HUD for Portrait/Rank/Department/Health/Tenure details), `hull_cutaway.wgsl` zoom transition, and `dev-tools` playtest hazard triggers.
 
 #### Phase 2: Unified 2D Space Flight, Bezier Navigation & RTwP Combat
 
