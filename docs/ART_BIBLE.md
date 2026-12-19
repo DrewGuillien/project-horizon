@@ -18,7 +18,7 @@ Every ship tile and submodule should support recognizable visual state progressi
 - **Deep Scar (`deep_scar_level > 0`):** Persistent structural deformity/scar sprite overlay remaining visible until drydock overhaul.
 
 ## 4. Phase 1 Procedural Representation
-- Until `impl-art` sprite sheets are produced post-playtest, Phase 1 renders hulls, interior tiles, submodules, crew, doors, and hazards using crisp procedural 2D shapes, silhouette outlines, and distinct iconography paired with `hull_cutaway.wgsl` opacity blending—preserving clear distinction between `Floor`, `Corridor`, `HullWall`, `BulkheadDoor` (open/closed), `Airlock`, and `Hardpoint` tiles across all zoom levels.
+- Current procedural 2D shapes, silhouette outlines, and distinct iconography remain **untouched through Phases 2–4** until the Phase 5 Vertical Slice sprite replacement pass. Paired with `hull_cutaway.wgsl` opacity blending, they preserve clear distinction between `Floor`, `Corridor`, `HullWall`, `BulkheadDoor` (open/closed), `Airlock`, and `Hardpoint` tiles across all zoom levels.
 
 ## 5. Multi-Species Crew & Multi-Gas Visual Separation
 - **Uncluttered Crew Grid Tokens & Subtle Selection:**
@@ -42,10 +42,28 @@ To keep every completed feature runnable in `cargo run` before Vertical Slice po
 
 | Phase / Feature | Minimum Required Assets & Placeholders | Phase 5 Production Upgrade |
 |---|---|---|
-| **Phase 1: Grid, Gas, Fire, Power & Crew** | `manufacturers.ron`, `hulls.ron`, `submodules.ron`, `gases.ron`, `hull_cutaway.wgsl`, procedural tiles/crew/overlays. | Tile/submodule/crew sprite sheets replacing procedural primitives. |
-| **Phase 1: Multi-Species & Multi-Gas** | `species.ron` (`"human"`), procedural `"humanoid_standard"` token, hatched toxic-gas pattern + gas badges. | Multi-species sprite sheets & portrait variants. |
+| **Phase 1: Grid, Gas, Fire, Power & Crew** | `manufacturers.ron`, `hulls.ron`, `submodules.ron`, `gases.ron`, `hull_cutaway.wgsl`, procedural tiles/crew/overlays (untouched through Phases 2–4). | Phase 5 illustrated top-down 2D sprite replacement under `assets/sprites/tiles/` and `assets/sprites/submodules/` (bespoke manufacturer variants; procedural dynamic overlays retained). |
+| **Phase 1: Multi-Species & Multi-Gas** | `species.ron` (`"human"`), procedural `"humanoid_standard"` token, hatched toxic-gas pattern + gas badges. | Phase 5 illustrated crew grid tokens & Selected Crew Dossier portraits under `assets/sprites/crew/` (`"human"` active, extensible per `species.ron`); multi-gas stipple/badge overlays retained. |
 | **Phase 2: Hulls, Flight & Drones** | Box/geometric `.png` placeholders (`assets/sprites/ships/aegis_mule_mk1.png`, `ships/helios_gladius_mk1.png`, `drones/drone_stationary_target.png`, `drones/drone_patrol_turret.png`, `drones/drone_hostile_gunship.png`), procedural starfield dots, Bezier splines, velocity ghost, `Helm` placeholder console. | Detailed corporate hull roof/exterior sprite sheets & animated thrusters. |
 | **Phase 2: Shields, Weapons & Scars** | Procedural 4-arc shield shells, Kinetic/Thermal projectile tracers/bolts, target reticle, Deep Scar `1–3` & thermal overheat tile overlays. | Particle emitters, beam shaders & bespoke scar decals. |
 | **Phase 3: Command & Mentorship (Planned)** | `traits.ron`, procedural Department Stance icons & Senior→Junior mentorship link badges. | Officer portrait frames & trait badge icons. |
 | **Phase 4: 2-System Map & Economy (Planned)** | `commodities.ron`, placeholder station/Jump Gate/courier `.png` icons, procedural Sector Map & Market Ledger UI. | Bespoke station exterior sprites & system background art. |
-| **Phase 5: Persistence & Events (Planned)** | `events.ron`, save/load RON/bincode files, Narrative Event modal UI. | Final event illustration cards & audio/VFX polish. |
+| **Phase 5: Persistence & Events (Planned)** | `events.ron`, save/load RON/bincode files, Narrative Event modal UI. | Interior sprite replacement (`tiles/`, `submodules/`, `crew/` per Section 8), final event illustration cards & audio/VFX polish. |
+
+## 8. Phase 5 Illustrated Sprite Spec & Layering Order
+Before Vertical Slice completion (Phase 5), interior procedural placeholders are replaced with **top-down illustrated 2D industrial sprites** (`64×64` or `128×128` per tile, lowercase `snake_case` PNGs under `assets/sprites/`). Current procedural placeholders remain **untouched** until Phase 5.
+
+- **Manufacturer Differentiation:** Ship **bespoke manufacturer-specific sprite variants** for every corporate hull and submodule line (*Aegis-Vanguard Industrial*, *Helios Dynamics*, *Freeport Syndicate*, and *Civilian Contractors* utility modules)—do **not** rely on a single runtime-tinted base sprite.
+- **In-Scope Asset Sets:**
+  1. **Interior Structural Tiles (`assets/sprites/tiles/`):** `Floor`, `Corridor`, `HullWall`, `BulkheadDoor` (open/closed), `Airlock`, `Hardpoint`.
+  2. **Submodules (`assets/sprites/submodules/`):** All 11 categories (`Reactor`, `LifeSupport`, `Medbay`, `Helm`, `FireControl`, `Thruster`, `Shield`, `Weapon` fixed breech & turret-well, `CargoBay`, `BusAdapter`, `JumpDrive`). **`Reactor` vs. `Shield` must have unmistakably distinct silhouettes** at both interior and zoomed-out tactical distances (e.g., core containment cell + heat vents for `Reactor` vs. domed emitter coil + directional arc pylons for `Shield`).
+  3. **Crew Tokens & Portraits (`assets/sprites/crew/`):** Species grid tokens and Selected Crew Dossier portraits (`"human"` active for Vertical Slice, extensible per `species.ron`).
+- **Out of Scope:** Exterior ship roofs and drones remain on their existing Phase 2 track (`ships/`, `drones/`).
+- **Interior Cutaway Layering Order (bottom → top):**
+  1. Base structural tile sprite (`assets/sprites/tiles/`).
+  2. Power/bus conduit overlays & scorch/field-patch wear.
+  3. Submodule sprite (`assets/sprites/submodules/`, bespoke per manufacturer).
+  4. Persistent `Deep Scar` (`1–3`) structural deformity overlay & thermal overheat badge.
+  5. Crew grid token (`assets/sprites/crew/`), selection brackets, hover ring & hover nameplate.
+  6. Atmospheric gas tint/stipple/code badge & active fire VFX overlays.
+  7. Live rotating dorsal turret barrels (synced to `current_turret_angle`) & exterior `hull_cutaway.wgsl` roof fade.
