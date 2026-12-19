@@ -15,6 +15,14 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  docs-check:
+    name: Docs Consistency Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run docs check
+        run: python3 scripts/check_docs.py
+
   check-and-test:
     name: Build & Test (${{ matrix.os }})
     strategy:
