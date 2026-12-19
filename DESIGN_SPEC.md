@@ -131,9 +131,12 @@ horizon_game/
 │   │   ├── commodities.ron
 │   │   ├── traits.ron          # Deferred until Phase 3 command & mentorship
 │   │   └── events.ron
-│   ├── sprites/                # Phase 2 placeholder .png hulls/drones -> final sprite sheets in Phase 5
+│   ├── sprites/                # Phase 2 placeholder .png hulls/drones -> Phase 5 illustrated tiles/submodules/crew
 │   │   ├── ships/
-│   │   └── drones/
+│   │   ├── drones/
+│   │   ├── tiles/              # Phase 5 bespoke manufacturer interior structural tiles (64x64-128x128)
+│   │   ├── submodules/         # Phase 5 bespoke manufacturer submodule sprites (64x64-128x128)
+│   │   └── crew/               # Phase 5 species grid tokens & Selected Crew Dossier portraits
 │   └── shaders/
 │       └── hull_cutaway.wgsl
 └── src/
@@ -425,13 +428,14 @@ pub struct CourierPacket {
 - Finalize `serde` save/load snapshots preserving every tile scar, crew relationship/mentorship tree, market stockpile, and world flag.
 - Wire up the RON event deck (`events.ron`) to react dynamically to market cornering, faction standing, and crew composition.
 - Balance economy curves, O2 drain rates, and drydock scar repair costs across a multi-hour test playthrough.
+- Replace procedural interior tiles (`Floor`, `Corridor`, `HullWall`, `BulkheadDoor` open/closed, `Airlock`, `Hardpoint`), all 11 submodule categories (`Reactor`, `LifeSupport`, `Medbay`, `Helm`, `FireControl`, `Thruster`, `Shield`, `Weapon` fixed breech & turret-well, `CargoBay`, `BusAdapter`, `JumpDrive`), and crew species tokens/portraits with top-down illustrated 2D industrial sprites (`64x64`–`128x128` per tile) featuring **bespoke manufacturer-specific variants** (*Aegis-Vanguard*, *Helios Dynamics*, *Freeport Syndicate*, *Civilian Contractors*), layered beneath dynamic procedural overlays for gases, fires, conduits, selection brackets, hover nameplates, Deep Scars, and rotating turret barrels.
 
 ### 5.2 Runnable Milestones & Minimum Placeholder Asset Pipeline
 
 To allow hands-on testing via `cargo run` before the full Vertical Slice is complete, each completed gameplay milestone pairs authoritative simulation with minimum required `.ron` data, procedural overlays, and placeholder `.png` sprites:
 
 - **Compile-Safe Incremental Milestones:** ECS PRs introducing enum variants matched by `src/ui/` (e.g., `SubmoduleCategory::Helm`, `CrewOrder::ManStation`) must include minimal placeholder match arms so `UiPlugin` compiles and runs continuously between PRs.
-- **Phase 2 Placeholder `.png` Sprites (`assets/sprites/`):** Lightweight box/geometric `.png` sprites (`ships/aegis_mule_mk1.png`, `ships/helios_gladius_mk1.png`, `drones/drone_stationary_target.png`, `drones/drone_patrol_turret.png`, `drones/drone_hostile_gunship.png`) exercise Bevy `AssetServer` sprite loading and case-sensitive `snake_case` path validation early while `hull_cutaway.wgsl`, tiles, shields, projectiles, and scars remain procedural until Phase 5 art polish.
+- **Phase 2 Placeholder `.png` Sprites (`assets/sprites/`):** Lightweight box/geometric `.png` sprites (`ships/aegis_mule_mk1.png`, `ships/helios_gladius_mk1.png`, `drones/drone_stationary_target.png`, `drones/drone_patrol_turret.png`, `drones/drone_hostile_gunship.png`) exercise Bevy `AssetServer` sprite loading and case-sensitive `snake_case` path validation early. Current procedural interior tile, submodule, and crew placeholders remain untouched through Phases 2–4 and are replaced by bespoke manufacturer-specific illustrated 2D sprites (`64x64`–`128x128`) in Phase 5 before Vertical Slice completion.
 - **Decoupled Runnable Checkpoints:**
   1. *Phase 1 Multi-Species / Multi-Gas:* Runnable once species/gas UI & `dev-tools` gas injection land (`#26` → `#27`).
   2. *Phase 2 Ship Flight & Bezier Navigation:* Ship flight controls (`#33`) become interactively runnable upon completion of the full Tactical Space View & Bezier Planner (`#35`), including a starfield/spatial reference backdrop, camera-follow toggle, `CrewOrder::ManStation` ordering, placeholder hull sprites, and `dev-tools` hull switcher (`aegis_mule_mk1` / `helios_gladius_mk1`).
