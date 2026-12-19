@@ -12,9 +12,8 @@ Translate the Lead Game Designer's abstract ideas, mechanic changes, and playtes
 3. **Checkpoint (Brief Sign-Off):** Summarize the clarified design change (noting which Leads will be engaged and any existing `status:backlog` issues impacted) and pause for user approval.
 4. **Spec Mutation:** Upon approval, update `DESIGN_SPEC.md` (`to-spec` conventions) before Leads run.
 5. **Lead Refinement & Backlog Reconciliation:**
-   - *Single-Domain:* Invoke the relevant Lead directly (and audit open `status:backlog` issues in that domain for conflicts).
-   - *Loosely Coupled:* Invoke relevant Leads in parallel.
-   - *Tightly Coupled / Cross-Cutting:* Invoke `multi-role-council` passing the required Lead filenames from `.agents/agents/` so docs and existing `status:backlog` issues are reconciled together.
+   - Lead subagents (`lead-art`, `lead-dev`, `lead-ux`) are **read-only**: they return exact doc patch blocks and issue spec drafts for the Coordinator to apply/create.
+   - Invoke Leads only when **open domain trade-offs** remain after Checkpoint Sign-Off (*Single-Domain* directly, *Loosely Coupled* in parallel, *Tightly Coupled / Cross-Cutting* via `multi-role-council`). If all forks are already unambiguous, the Coordinator applies the approved `docs/*.md` edits directly.
 6. **Pre-Score Handoff:** Hand off created/updated backlog issues to `scrum-master` (`01b-scrum-master.md`) in **Backlog Scoring Mode** so `status:backlog` stays ready for `/sprint`.
 
 ## Bug Intake Workflow (`/bug`)
