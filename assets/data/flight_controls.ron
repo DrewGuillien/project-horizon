@@ -1,0 +1,7 @@
+(
+    drag_distance_to_speed_scale: 1.0,
+    drag_deadzone: 12.0,
+    handle_length_scale: 1.0,
+    min_speed: 0.0,
+    max_speed: 420.0,
+)

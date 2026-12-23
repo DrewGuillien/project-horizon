@@ -59,6 +59,8 @@ pub enum DataLoadError {
     InvalidSpeciesDefinition { species_id: String, reason: String },
     /// Drone definition has an invalid identifier, stats, or weapon loadout.
     InvalidDroneDefinition { drone_id: String, reason: String },
+    /// Flight control tuning configuration has invalid numeric bounds.
+    InvalidFlightControlConfig { reason: String },
     /// Submodule or other item referenced an unknown gas ID.
     UnknownGas {
         item_kind: &'static str,
@@ -128,6 +130,9 @@ impl fmt::Display for DataLoadError {
             }
             Self::InvalidDroneDefinition { drone_id, reason } => {
                 write!(f, "invalid drone definition `{drone_id}`: {reason}")
+            }
+            Self::InvalidFlightControlConfig { reason } => {
+                write!(f, "invalid flight control config: {reason}")
             }
             Self::UnknownGas {
                 item_kind,
@@ -360,7 +365,63 @@ pub struct DroneDef {
     pub sprite_path: Option<String>,
 }
 
-/// Validated in-memory catalog of manufacturers, hulls, submodules, gases, species, and drones.
+/// Pen-tool Bezier steering tuning parameters loaded from `flight_controls.ron` (ADR-010).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct FlightControlConfig {
+    /// Multiplier converting right-drag distance (world units) to target waypoint speed (units/s).
+    pub drag_distance_to_speed_scale: f32,
+    /// Minimum right-drag distance (world units) before creating tangent handles instead of a click waypoint.
+    pub drag_deadzone: f32,
+    /// Multiplier scaling drag vector length into Bezier control-handle arm length.
+    pub handle_length_scale: f32,
+    /// Minimum allowed target waypoint speed clamp (units/s).
+    pub min_speed: f32,
+    /// Maximum allowed target waypoint speed clamp (units/s).
+    pub max_speed: f32,
+}
+
+impl Default for FlightControlConfig {
+    fn default() -> Self {
+        Self {
+            drag_distance_to_speed_scale: 1.0,
+            drag_deadzone: 12.0,
+            handle_length_scale: 1.0,
+            min_speed: 0.0,
+            max_speed: 420.0,
+        }
+    }
+}
+
+/// Validates numeric bounds of a `FlightControlConfig` without panicking.
+pub fn validate_flight_control_config(config: &FlightControlConfig) -> Result<(), DataLoadError> {
+    let err = |reason: String| DataLoadError::InvalidFlightControlConfig { reason };
+    if !validate_non_negative_finite(config.drag_distance_to_speed_scale) {
+        return Err(err(
+            "drag_distance_to_speed_scale must be finite and >= 0.0".to_string(),
+        ));
+    }
+    if !validate_non_negative_finite(config.drag_deadzone) {
+        return Err(err("drag_deadzone must be finite and >= 0.0".to_string()));
+    }
+    if !validate_positive_finite(config.handle_length_scale) {
+        return Err(err(
+            "handle_length_scale must be finite and > 0.0".to_string()
+        ));
+    }
+    if !validate_non_negative_finite(config.min_speed) {
+        return Err(err("min_speed must be finite and >= 0.0".to_string()));
+    }
+    if !validate_non_negative_finite(config.max_speed) {
+        return Err(err("max_speed must be finite and >= 0.0".to_string()));
+    }
+    if config.min_speed > config.max_speed {
+        return Err(err("min_speed must be <= max_speed".to_string()));
+    }
+    Ok(())
+}
+
+/// Validated in-memory catalog of manufacturers, hulls, submodules, gases, species, drones,
+/// and flight control tuning parameters.
 #[derive(Resource, Debug, Clone, Default)]
 pub struct DataRegistry {
     pub manufacturers: HashMap<String, ManufacturerDef>,
@@ -369,6 +430,7 @@ pub struct DataRegistry {
     pub gases: HashMap<String, GasDef>,
     pub species: HashMap<String, SpeciesDef>,
     pub drones: HashMap<String, DroneDef>,
+    pub flight_controls: FlightControlConfig,
 }
 
 impl DataRegistry {
@@ -393,7 +455,8 @@ impl DataRegistry {
     }
 
     /// Loads and validates `manufacturers.ron`, `hulls.ron`, `submodules.ron`, `gases.ron`,
-    /// `species.ron`, and `drones.ron` from `dir`, verifying exact on-disk filename casing.
+    /// `species.ron`, `drones.ron`, and `flight_controls.ron` from `dir`, verifying exact
+    /// on-disk filename casing.
     pub fn load_from_dir_unvalidated_root(dir: &Path) -> Result<Self, DataLoadError> {
         let mfg_ron = read_exact_filename(dir, "manufacturers.ron")?;
         let hulls_ron = read_exact_filename(dir, "hulls.ron")?;
@@ -401,17 +464,19 @@ impl DataRegistry {
         let gases_ron = read_exact_filename(dir, "gases.ron")?;
         let species_ron = read_exact_filename(dir, "species.ron")?;
         let drones_ron = read_exact_filename(dir, "drones.ron")?;
-        Self::from_ron_strs_with_drones(
+        let flight_controls_ron = read_exact_filename(dir, "flight_controls.ron")?;
+        Self::from_ron_strs_with_flight_controls(
             &mfg_ron,
             &hulls_ron,
             &subs_ron,
             &gases_ron,
             &species_ron,
             &drones_ron,
+            &flight_controls_ron,
         )
     }
 
-    /// Parses and validates core catalog tables from RON strings (with an empty drones catalog).
+    /// Parses and validates core catalog tables from RON strings (with empty drones and default flight controls).
     pub fn from_ron_strs(
         manufacturers_ron: &str,
         hulls_ron: &str,
@@ -429,10 +494,10 @@ impl DataRegistry {
         )
     }
 
-    /// Parses and validates all catalog tables including `drones.ron` from RON strings,
-    /// enforcing ADR-003 manufacturer specialization, ADR-004 gas references, ADR-005 species
-    /// definitions, ADR-007/ADR-008 hardpoint & Phase 2 catalog rules, and Cross-Platform
-    /// Invariant 1 asset paths.
+    /// Parses and validates all catalog tables including `drones.ron` from RON strings
+    /// (using default `FlightControlConfig`), enforcing ADR-003 manufacturer specialization,
+    /// ADR-004 gas references, ADR-005 species definitions, ADR-007/ADR-008 hardpoint &
+    /// Phase 2 catalog rules, and Cross-Platform Invariant 1 asset paths.
     pub fn from_ron_strs_with_drones(
         manufacturers_ron: &str,
         hulls_ron: &str,
@@ -440,6 +505,37 @@ impl DataRegistry {
         gases_ron: &str,
         species_ron: &str,
         drones_ron: &str,
+    ) -> Result<Self, DataLoadError> {
+        let default_fc = FlightControlConfig::default();
+        let default_fc_ron = format!(
+            "(drag_distance_to_speed_scale: {}, drag_deadzone: {}, handle_length_scale: {}, min_speed: {}, max_speed: {})",
+            default_fc.drag_distance_to_speed_scale,
+            default_fc.drag_deadzone,
+            default_fc.handle_length_scale,
+            default_fc.min_speed,
+            default_fc.max_speed,
+        );
+        Self::from_ron_strs_with_flight_controls(
+            manufacturers_ron,
+            hulls_ron,
+            submodules_ron,
+            gases_ron,
+            species_ron,
+            drones_ron,
+            &default_fc_ron,
+        )
+    }
+
+    /// Parses and validates all catalog tables including `drones.ron` and `flight_controls.ron`
+    /// from RON strings, enforcing ADR-003..ADR-008, ADR-010, and Cross-Platform Invariant 1.
+    pub fn from_ron_strs_with_flight_controls(
+        manufacturers_ron: &str,
+        hulls_ron: &str,
+        submodules_ron: &str,
+        gases_ron: &str,
+        species_ron: &str,
+        drones_ron: &str,
+        flight_controls_ron: &str,
     ) -> Result<Self, DataLoadError> {
         let mfg_list: Vec<ManufacturerDef> =
             ron::from_str(manufacturers_ron).map_err(|err| DataLoadError::ParseError {
@@ -471,6 +567,11 @@ impl DataRegistry {
                 file: "drones.ron".to_string(),
                 message: err.to_string(),
             })?;
+        let flight_controls: FlightControlConfig =
+            ron::from_str(flight_controls_ron).map_err(|err| DataLoadError::ParseError {
+                file: "flight_controls.ron".to_string(),
+                message: err.to_string(),
+            })?;
 
         let manufacturers = build_manufacturer_map(mfg_list)?;
         let gases = build_gas_map(gas_list)?;
@@ -478,6 +579,7 @@ impl DataRegistry {
         let hulls = build_and_validate_hulls(hull_list, &manufacturers, &submodules)?;
         let species = build_and_validate_species(species_list, &gases)?;
         let drones = build_and_validate_drones(drone_list)?;
+        validate_flight_control_config(&flight_controls)?;
 
         Ok(Self {
             manufacturers,
@@ -486,6 +588,7 @@ impl DataRegistry {
             gases,
             species,
             drones,
+            flight_controls,
         })
     }
 
@@ -517,6 +620,11 @@ impl DataRegistry {
     /// Looks up a drone definition by ID.
     pub fn drone(&self, id: &str) -> Option<&DroneDef> {
         self.drones.get(id)
+    }
+
+    /// Returns the validated Pen-tool Bezier flight control configuration.
+    pub fn flight_controls(&self) -> &FlightControlConfig {
+        &self.flight_controls
     }
 }
 

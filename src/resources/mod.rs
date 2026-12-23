@@ -8,9 +8,9 @@ pub use crate::components::{
 };
 pub use catalog::{
     BrandSynergy, BreathableGasSpec, CrewRecommendation, DataLoadError, DataRegistry, DroneDef,
-    DroneWeaponDef, FactoryLoadoutEntry, GasByproductSpec, GasDef, HardpointDef, HullDef,
-    ManufacturerDef, NonMatchingPenalty, SpeciesDef, SubmoduleDef, ToxicGasSpec,
-    validate_asset_path,
+    DroneWeaponDef, FactoryLoadoutEntry, FlightControlConfig, GasByproductSpec, GasDef,
+    HardpointDef, HullDef, ManufacturerDef, NonMatchingPenalty, SpeciesDef, SubmoduleDef,
+    ToxicGasSpec, validate_asset_path, validate_flight_control_config,
 };
 
 use crate::components::PersistentId;
