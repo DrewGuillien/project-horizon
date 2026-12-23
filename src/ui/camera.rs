@@ -44,7 +44,7 @@ pub struct CameraConfig {
     pub zoom_smoothing: f32,
     pub pan_smoothing: f32,
     pub pan_half_extents: Vec2,
-    /// Logical cursor travel threshold (in px) distinguishing a right-click micro-order from a pan drag.
+    /// Logical cursor travel threshold (in px) distinguishing a right-click from a right-drag gesture.
     pub right_drag_deadzone_px: f32,
 }
 
@@ -434,15 +434,12 @@ pub fn camera_input_system(
         && exceeds_drag_deadzone(origin, cur, config.right_drag_deadzone_px)
     {
         rig.right_drag_exceeded_deadzone = true;
-        if rig.last_drag_cursor_logical.is_none() {
-            rig.last_drag_cursor_logical = Some(origin);
-        }
     }
 
+    // Middle-mouse drag pans the camera in all zoom states; Right-drag is reserved for Bezier steering.
     let middle_dragging = mouse_buttons.pressed(MouseButton::Middle);
-    let right_dragging = right_down && rig.right_drag_exceeded_deadzone;
 
-    if middle_dragging || right_dragging {
+    if middle_dragging {
         if let Some(current_cursor) = cursor_logical {
             if let Some(prev_cursor) = rig.last_drag_cursor_logical {
                 let delta_logical = current_cursor - prev_cursor;
@@ -451,7 +448,7 @@ pub fn camera_input_system(
             }
             rig.last_drag_cursor_logical = Some(current_cursor);
         }
-    } else if !right_down {
+    } else {
         rig.last_drag_cursor_logical = None;
     }
 
@@ -466,9 +463,6 @@ pub fn camera_input_system(
         rig.right_press_origin_logical = None;
         rig.right_drag_exceeded_deadzone = false;
         rig.right_button_was_down = false;
-        if !mouse_buttons.pressed(MouseButton::Middle) {
-            rig.last_drag_cursor_logical = None;
-        }
     }
 
     let mut total_scroll_lines = 0.0_f32;

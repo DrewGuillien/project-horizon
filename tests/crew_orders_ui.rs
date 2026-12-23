@@ -447,7 +447,7 @@ fn ui_plugin_selects_crew_and_emits_orders_without_direct_sim_mutation() {
 }
 
 #[test]
-fn right_drag_pans_camera_without_emitting_crew_order_and_hud_blocks_orders() {
+fn middle_drag_pans_camera_without_emitting_orders_and_hud_blocks_orders() {
     let mut app = setup_sim_ui_app(true);
 
     let mut window = Window {
@@ -486,8 +486,8 @@ fn right_drag_pans_camera_without_emitting_crew_order_and_hud_blocks_orders() {
         Some(crew_entity)
     );
 
-    // Simulate a right-mouse drag exceeding deadzone (30px > 6px).
-    let initial_target_pos = app.world().resource::<CameraRig>().target_position;
+    // Simulate a right-mouse drag exceeding deadzone (30px > 6px): must NOT pan camera or emit crew order.
+    let pre_right_drag_pos = app.world().resource::<CameraRig>().target_position;
     {
         let mut win_q = app
             .world_mut()
@@ -500,6 +500,44 @@ fn right_drag_pans_camera_without_emitting_crew_order_and_hud_blocks_orders() {
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
         .press(MouseButton::Right);
+    app.update();
+    {
+        let mut win_q = app
+            .world_mut()
+            .query_filtered::<&mut Window, With<bevy::window::PrimaryWindow>>();
+        win_q
+            .single_mut(app.world_mut())
+            .unwrap()
+            .set_cursor_position(Some(Vec2::new(670.0, 360.0)));
+    }
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .release(MouseButton::Right);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear();
+    assert_eq!(
+        app.world().resource::<CameraRig>().target_position,
+        pre_right_drag_pos
+    );
+    assert!(read_all_messages::<AssignCrewOrder>(app.world()).is_empty());
+
+    // Simulate a middle-mouse drag exceeding deadzone (30px): MUST pan camera without emitting orders.
+    let initial_target_pos = app.world().resource::<CameraRig>().target_position;
+    {
+        let mut win_q = app
+            .world_mut()
+            .query_filtered::<&mut Window, With<bevy::window::PrimaryWindow>>();
+        win_q
+            .single_mut(app.world_mut())
+            .unwrap()
+            .set_cursor_position(Some(Vec2::new(640.0, 360.0)));
+    }
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Middle);
     app.update();
 
     {
@@ -515,7 +553,7 @@ fn right_drag_pans_camera_without_emitting_crew_order_and_hud_blocks_orders() {
 
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
-        .release(MouseButton::Right);
+        .release(MouseButton::Middle);
     app.update();
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
@@ -531,6 +569,13 @@ fn right_drag_pans_camera_without_emitting_crew_order_and_hud_blocks_orders() {
             .unwrap()
             .current_order,
         CrewOrder::FollowDepartmentStance
+    );
+
+    // Recenter camera via C / Home.
+    tap_key(&mut app, KeyCode::KeyC);
+    assert_eq!(
+        app.world().resource::<CameraRig>().target_position,
+        Vec2::ZERO
     );
 
     // Right-clicking while a visible HudInputBlocker is hovered does NOT emit AssignCrewOrder.

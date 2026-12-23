@@ -19,16 +19,15 @@ use project_horizon::ui::{
     BACKDROP_GRID_SPACING, BACKDROP_STAR_COUNT, BACKDROP_STAR_SPAN, BackdropGridLine, BackdropRoot,
     BackdropStar, BezierDragTarget, CameraConfig, CameraFollowToggleButton, CameraFollowToggleText,
     CameraRig, ClearFlightPlanButton, CrewHudOrderText, CrewOrderPathSegment, CrewOrderTargetGlyph,
-    FacingModeToggleButton, FacingModeToggleText, FlightPlannerModeButton, FlightPlannerState,
-    FlightSplineContainer, HelmStationStatusText, HullExteriorSprite, MainCamera,
-    RenderedShipRegistry, SelectedCrewState, SelectedTileState, StationAlertKind,
-    SubmoduleVisualRoot, TILE_SIZE, UiPlugin, VelocityGhostRoot, WaypointSpeedButton,
-    active_trimmed_segments, adjust_waypoint_speed_command, append_waypoint_command,
-    bevy_asset_path, classify_station_alert, crew_world_position, deterministic_star_spec,
-    drag_bezier_handle_command, grid_to_local_center, hull_sprite_size, next_facing_mode,
-    order_for_tile_with_stations, order_visual_spec_with_target, pick_bezier_handle,
-    remove_waypoint_command, snap_grid_origin, speed_pip_count, velocity_ghost_spec,
-    world_to_ship_grid_pos, wrap_backdrop_coord,
+    FacingModeToggleButton, FacingModeToggleText, FlightPlannerState, FlightSplineContainer,
+    HelmStationStatusText, HullExteriorSprite, MainCamera, RenderedShipRegistry, SelectedCrewState,
+    SelectedTileState, StationAlertKind, SubmoduleVisualRoot, TILE_SIZE, UiPlugin,
+    VelocityGhostRoot, WaypointSpeedButton, active_trimmed_segments, adjust_waypoint_speed_command,
+    append_waypoint_command, bevy_asset_path, classify_station_alert, crew_world_position,
+    deterministic_star_spec, drag_bezier_handle_command, grid_to_local_center, hull_sprite_size,
+    next_facing_mode, order_for_tile_with_stations, order_visual_spec_with_target,
+    pick_bezier_handle, remove_waypoint_command, snap_grid_origin, speed_pip_count,
+    velocity_ghost_spec, world_to_ship_grid_pos, wrap_backdrop_coord,
 };
 #[cfg(feature = "dev-tools")]
 use project_horizon::ui::{DevHullSwitchButton, DevHullSwitchButtonText, TileTarget};
@@ -828,20 +827,22 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
         .id();
     ui_only.update();
 
-    // Turn Route Edit ON via [N] -> clicking over ship tile plots Bezier waypoint instead of picking tile.
-    tap_key(&mut ui_only, KeyCode::KeyN);
+    // With no planner_mode gate:
+    // - Left-click INSIDE ShipInteriorGrid bounds selects the tile and does NOT plot a waypoint.
+    // - Right-click OUTSIDE ShipInteriorGrid bounds emits SetBezierFlightPlan.
+    move_camera_and_cursor_to_world(&mut ui_only, Vec2::new(10.0, 10.0));
+    click_mouse_button(&mut ui_only, MouseButton::Left);
     assert!(
         ui_only
             .world()
-            .resource::<FlightPlannerState>()
-            .planner_mode
+            .resource::<SelectedTileState>()
+            .selected
+            .is_some()
     );
-    move_camera_and_cursor_to_world(&mut ui_only, Vec2::new(10.0, 10.0));
-    click_mouse_button(&mut ui_only, MouseButton::Left);
-    assert_eq!(
-        ui_only.world().resource::<SelectedTileState>().selected,
-        None
-    );
+    assert!(read_all_messages::<SetBezierFlightPlan>(ui_only.world()).is_empty());
+
+    move_camera_and_cursor_to_world(&mut ui_only, Vec2::new(320.0, 120.0));
+    click_mouse_button(&mut ui_only, MouseButton::Right);
     assert!(!read_all_messages::<SetBezierFlightPlan>(ui_only.world()).is_empty());
     assert!(
         !ui_only
@@ -880,21 +881,11 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
         .unwrap()
         .tile = helm_sub.grid_pos;
 
-    // Toggle Route Edit ON via HUD button while PAUSED.
-    let mode_btn = app
-        .world_mut()
-        .query_filtered::<Entity, With<FlightPlannerModeButton>>()
-        .single(app.world())
-        .unwrap();
-    app.world_mut().trigger(Activate { entity: mode_btn });
-    app.update();
-    assert!(app.world().resource::<FlightPlannerState>().planner_mode);
-
-    // Plot two waypoints while PAUSED.
-    move_camera_and_cursor_to_world(&mut app, Vec2::new(320.0, 120.0));
-    click_mouse_button(&mut app, MouseButton::Left);
-    move_camera_and_cursor_to_world(&mut app, Vec2::new(640.0, -80.0));
-    click_mouse_button(&mut app, MouseButton::Left);
+    // Flight planning is always-on with no toggle gate: plot two waypoints outside ship bounds via Right-click while PAUSED.
+    move_camera_and_cursor_to_world(&mut app, Vec2::new(480.0, 160.0));
+    click_mouse_button(&mut app, MouseButton::Right);
+    move_camera_and_cursor_to_world(&mut app, Vec2::new(840.0, -80.0));
+    click_mouse_button(&mut app, MouseButton::Right);
 
     let plan = app
         .world()
@@ -1021,15 +1012,12 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
         Visibility::Inherited
     );
 
-    // Escape while planner_mode == true closes planner mode without deselecting active crew.
+    // Left-clicking empty space outside bounds deselects active crew; Right-clicking inside bounds issues crew orders without planning.
     app.world_mut().resource_mut::<SelectedCrewState>().selected = Some(helm_crew);
-    assert!(app.world().resource::<FlightPlannerState>().planner_mode);
-    tap_key(&mut app, KeyCode::Escape);
-    assert!(!app.world().resource::<FlightPlannerState>().planner_mode);
-    assert_eq!(
-        app.world().resource::<SelectedCrewState>().selected,
-        Some(helm_crew)
-    );
+    let outside_empty = Vec2::new(-800.0, -800.0);
+    move_camera_and_cursor_to_world(&mut app, outside_empty);
+    click_mouse_button(&mut app, MouseButton::Left);
+    assert_eq!(app.world().resource::<SelectedCrewState>().selected, None);
 
     // Clear route via ClearFlightPlanButton -> emits ClearBezierFlightPlan and clears plan cleanly.
     let clear_btn = app
@@ -1052,19 +1040,17 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
     //    forward curve progress without snapping the ship backward.
     app.world_mut().write_message(SetSimClock::SetPaused(true));
     app.update();
-    tap_key(&mut app, KeyCode::KeyN);
-    assert!(app.world().resource::<FlightPlannerState>().planner_mode);
 
     let tf_now = *app.world().get::<SpaceTransform>(ship_entity).unwrap();
     let base = Vec2::new(tf_now.x as f32, tf_now.y as f32);
     for offset in [
-        Vec2::new(220.0, 0.0),
-        Vec2::new(520.0, 0.0),
-        Vec2::new(840.0, 0.0),
-        Vec2::new(1180.0, 40.0),
+        Vec2::new(600.0, 0.0),
+        Vec2::new(1200.0, 0.0),
+        Vec2::new(1800.0, 0.0),
+        Vec2::new(2400.0, 40.0),
     ] {
         move_camera_and_cursor_to_world(&mut app, base + offset);
-        click_mouse_button(&mut app, MouseButton::Left);
+        click_mouse_button(&mut app, MouseButton::Right);
     }
     assert_eq!(
         app.world()
@@ -1097,6 +1083,7 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
     );
 
     // 3a. Multi-frame drag while active_segment > 0 && segment_t > 0.4.
+    // Pick Control2 on the next segment (well outside the moving ship's ShipInteriorGrid bounds).
     let plan_before_drag = app
         .world()
         .get::<BezierFlightPlan>(ship_entity)
@@ -1105,7 +1092,8 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
     let start_pos = *app.world().get::<SpaceTransform>(ship_entity).unwrap();
     let trimmed_before_drag = active_trimmed_segments(&plan_before_drag);
     let active_seg_idx = usize::from(plan_before_drag.active_segment);
-    let orig_c2 = Vec2::from_array(plan_before_drag.segments[active_seg_idx].c2);
+    let drag_seg_idx = active_seg_idx + 1;
+    let orig_c2 = Vec2::from_array(plan_before_drag.segments[drag_seg_idx].c2);
     let drag_mid = orig_c2 + Vec2::new(0.0, 40.0);
     let drag_end = orig_c2 + Vec2::new(0.0, 80.0);
 
@@ -1117,13 +1105,13 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
     app.update();
     assert_eq!(
         app.world().resource::<FlightPlannerState>().active_drag,
-        Some(BezierDragTarget::Control2(0))
+        Some(BezierDragTarget::Control2(1))
     );
     assert_eq!(
         app.world()
             .resource::<FlightPlannerState>()
             .selected_waypoint,
-        Some(0)
+        Some(1)
     );
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
@@ -1134,14 +1122,14 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
     app.update();
     assert_eq!(
         app.world().resource::<FlightPlannerState>().active_drag,
-        Some(BezierDragTarget::Control2(0)),
+        Some(BezierDragTarget::Control2(1)),
         "drag must stay locked on frame 2 after active_segment resets to 0"
     );
     move_camera_and_cursor_to_world(&mut app, drag_end);
     app.update();
     assert_eq!(
         app.world().resource::<FlightPlannerState>().active_drag,
-        Some(BezierDragTarget::Control2(0))
+        Some(BezierDragTarget::Control2(1))
     );
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
@@ -1168,7 +1156,7 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
         plan_after_drag.segments[0].p0[0] >= trimmed_before_drag[0].p0[0] - 1.0,
         "trimmed p0 should preserve forward curve progress instead of snapping back"
     );
-    assert!((Vec2::from_array(plan_after_drag.segments[0].c2) - drag_end).length() < 1e-2);
+    assert!((Vec2::from_array(plan_after_drag.segments[1].c2) - drag_end).length() < 1e-2);
 
     // 3b. Append a waypoint while active_segment >= 1 && segment_t > 0.4.
     assert!(advance_until_mid_next_seg(&mut app));
@@ -1180,8 +1168,8 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
     let trimmed_before_append = active_trimmed_segments(&plan_before_append);
     let pos_before_append = *app.world().get::<SpaceTransform>(ship_entity).unwrap();
 
-    move_camera_and_cursor_to_world(&mut app, base + Vec2::new(1520.0, 90.0));
-    click_mouse_button(&mut app, MouseButton::Left);
+    move_camera_and_cursor_to_world(&mut app, base + Vec2::new(2800.0, 90.0));
+    click_mouse_button(&mut app, MouseButton::Right);
 
     let plan_after_append = app
         .world()
@@ -1261,7 +1249,6 @@ fn dev_tools_hull_switcher_swaps_between_mule_and_gladius_cleanly() {
     }
     {
         let mut planner = app.world_mut().resource_mut::<FlightPlannerState>();
-        planner.planner_mode = true;
         planner.tracked_ship = Some(initial_ship);
         planner.selected_waypoint = Some(0);
         planner.hovered_handle = Some(BezierDragTarget::Endpoint(0));

@@ -743,13 +743,99 @@ fn fixed_cannons_rotating_turrets_and_firing_arc_cones_render_across_triggers() 
         Visibility::Hidden
     );
 
-    // Trigger 3: Enabling Bezier Flight Planner mode (`[N]`) shows all weapon firing-arc cones & Fixed centerlines while paused.
-    tap_key(&mut app, KeyCode::KeyN);
-    assert!(app.world().resource::<FlightPlannerState>().planner_mode);
+    // Trigger 3: Actively Left-dragging a Bezier handle or Right-dragging a Bezier vector shows all weapon firing-arc cones while paused.
+    let wp_pos = Vec2::new(420.0, 120.0);
+    app.world_mut().write_message(
+        project_horizon::systems::SetBezierFlightPlan::from_waypoints(
+            ship_ent,
+            vec![project_horizon::systems::BezierWaypoint {
+                pos: wp_pos.to_array(),
+                target_speed: 120.0,
+            }],
+            project_horizon::components::FacingMode::FollowTangent,
+        ),
+    );
+    app.update();
+    move_camera_and_cursor_to_world(&mut app, wp_pos);
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Left);
+    app.update();
+    assert!(
+        app.world()
+            .resource::<FlightPlannerState>()
+            .active_drag
+            .is_some()
+    );
     for (_, _, _, cone_ent, _, _) in &mounts {
         assert_eq!(
             *app.world().get::<Visibility>(*cone_ent).unwrap(),
             Visibility::Inherited
+        );
+    }
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear_just_pressed(MouseButton::Left);
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .release(MouseButton::Left);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear();
+    for (_, _, _, cone_ent, _, _) in &mounts {
+        assert_eq!(
+            *app.world().get::<Visibility>(*cone_ent).unwrap(),
+            Visibility::Hidden
+        );
+    }
+
+    // Also shown while actively Right-dragging a Bezier vector (`right_drag_exceeded_deadzone`).
+    {
+        let mut win_q = app
+            .world_mut()
+            .query_filtered::<&mut Window, With<bevy::window::PrimaryWindow>>();
+        win_q
+            .single_mut(app.world_mut())
+            .unwrap()
+            .set_cursor_position(Some(Vec2::new(100.0, 100.0)));
+    }
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Right);
+    app.update();
+    {
+        let mut win_q = app
+            .world_mut()
+            .query_filtered::<&mut Window, With<bevy::window::PrimaryWindow>>();
+        win_q
+            .single_mut(app.world_mut())
+            .unwrap()
+            .set_cursor_position(Some(Vec2::new(140.0, 100.0)));
+    }
+    app.update();
+    assert!(
+        app.world()
+            .resource::<CameraRig>()
+            .right_drag_exceeded_deadzone
+    );
+    for (_, _, _, cone_ent, _, _) in &mounts {
+        assert_eq!(
+            *app.world().get::<Visibility>(*cone_ent).unwrap(),
+            Visibility::Inherited
+        );
+    }
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .release(MouseButton::Right);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear();
+    for (_, _, _, cone_ent, _, _) in &mounts {
+        assert_eq!(
+            *app.world().get::<Visibility>(*cone_ent).unwrap(),
+            Visibility::Hidden
         );
     }
 }
@@ -983,10 +1069,29 @@ fn drone_picking_weapons_strip_manning_and_status_badges_end_to_end() {
     );
     app.update();
 
-    // When FlightPlannerState.planner_mode is active, clicking the drone must NOT trigger SelectCombatTarget.
-    app.world_mut()
-        .resource_mut::<FlightPlannerState>()
-        .planner_mode = true;
+    // Outside ShipInteriorGrid bounds, Left-click prioritizes:
+    // Bezier handle/waypoint drag > hostile drone target selection > deselect crew/tile.
+    let crew_ent = app
+        .world_mut()
+        .query_filtered::<Entity, With<CrewMember>>()
+        .iter(app.world())
+        .next()
+        .expect("crew member");
+    app.world_mut().resource_mut::<SelectedCrewState>().selected = Some(crew_ent);
+
+    // Place a Bezier waypoint directly on top of the drone and Left-click it:
+    // handle drag MUST win over drone target selection AND must NOT deselect crew.
+    app.world_mut().write_message(
+        project_horizon::systems::SetBezierFlightPlan::from_waypoints(
+            ship_ent,
+            vec![project_horizon::systems::BezierWaypoint {
+                pos: [420.0, 0.0],
+                target_speed: 120.0,
+            }],
+            project_horizon::components::FacingMode::FollowTangent,
+        ),
+    );
+    app.update();
     move_camera_and_cursor_to_world(&mut app, Vec2::new(420.0, 0.0));
     click_mouse_button(&mut app, MouseButton::Left);
     assert_eq!(
@@ -996,9 +1101,18 @@ fn drone_picking_weapons_strip_manning_and_status_badges_end_to_end() {
             .selected_target,
         None
     );
+    assert_eq!(
+        app.world().resource::<SelectedCrewState>().selected,
+        Some(crew_ent)
+    );
+
+    // Clear the flight plan so no handle sits at the drone. Now Left-click selects the drone
+    // AND must NOT deselect the active crew member.
     app.world_mut()
-        .resource_mut::<FlightPlannerState>()
-        .planner_mode = false;
+        .write_message(project_horizon::systems::ClearBezierFlightPlan {
+            ship_entity: ship_ent,
+        });
+    app.update();
 
     // Click drone -> selects target, updates reticle & Tactical Strip target readout.
     move_camera_and_cursor_to_world(&mut app, Vec2::new(420.0, 0.0));

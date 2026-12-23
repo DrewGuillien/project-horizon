@@ -67,14 +67,14 @@ pub use dev_tools::{
 pub use flight_planner::{
     BezierDragTarget, CameraFollowToggleButton, CameraFollowToggleText, CameraZoomBadgeText,
     ClearFlightPlanButton, FacingModeToggleButton, FacingModeToggleText, FireControlStatusPill,
-    FireControlStatusText, FlightPlannerHudRoot, FlightPlannerModeButton, FlightPlannerModeText,
-    FlightPlannerState, FlightRenderAssets, FlightSplineContainer, FlightTelemetryText,
-    FlightVisualsRoot, HelmStationStatusPill, HelmStationStatusText, VelocityGhostRoot,
-    WaypointSpeedButton, WaypointSpeedText, active_trimmed_segments, adjust_waypoint_speed_command,
-    append_waypoint_command, drag_bezier_handle_command, flight_palette,
-    flight_planner_input_system, next_facing_mode, pick_bezier_handle, remove_waypoint_command,
-    spawn_flight_planner_hud_system, speed_pip_count, sync_flight_planner_hud_system,
-    sync_flight_planner_visuals_system, trim_bezier_segment_from_t, velocity_ghost_spec,
+    FireControlStatusText, FlightPlannerHudRoot, FlightPlannerState, FlightRenderAssets,
+    FlightSplineContainer, FlightTelemetryText, FlightVisualsRoot, HelmStationStatusPill,
+    HelmStationStatusText, VelocityGhostRoot, WaypointSpeedButton, WaypointSpeedText,
+    active_trimmed_segments, adjust_waypoint_speed_command, append_waypoint_command,
+    drag_bezier_handle_command, flight_palette, flight_planner_input_system, next_facing_mode,
+    pick_bezier_handle, remove_waypoint_command, spawn_flight_planner_hud_system, speed_pip_count,
+    sync_flight_planner_hud_system, sync_flight_planner_visuals_system, trim_bezier_segment_from_t,
+    velocity_ghost_spec,
 };
 pub use hud::{
     ClockButtonKind, SimClockBadgeSpec, SimClockButton, SimClockButtonLabel, SimClockElapsedText,
@@ -280,8 +280,8 @@ impl Plugin for UiPlugin {
             (
                 camera_input_system,
                 flight_planner_input_system,
-                crew_pointer_picking_system,
                 combat_target_picking_system,
+                crew_pointer_picking_system,
                 tile_pointer_picking_system,
                 sim_clock_hotkey_system,
             )

@@ -35,6 +35,7 @@ use crate::ui::ship_view::{
 };
 use crate::ui::tile_picker::{
     HudInputBlocker, HudPointerBlockers, SelectedTileState, primary_cursor_world_2d,
+    world_to_ship_grid_pos,
 };
 use bevy::asset::RenderAssetUsages;
 use bevy::ecs::entity::Entities;
@@ -775,9 +776,9 @@ pub struct WeaponModeButtonText {
     pub mode: WeaponFiringMode,
 }
 
-/// Handles pointer hovering and left-click target designation on `TargetDrone` entities,
-/// emitting `SelectCombatTarget` cleanly without colliding with HUD blockers, Bezier planner mode,
-/// or crew selection.
+/// Handles pointer hovering and left-click target designation on `TargetDrone` entities
+/// outside `ShipInteriorGrid` bounds, emitting `SelectCombatTarget` cleanly without colliding
+/// with HUD blockers, Bezier handle drags, or crew selection.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn combat_target_picking_system(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
@@ -787,7 +788,15 @@ pub fn combat_target_picking_system(
     hud_blockers: HudPointerBlockers,
     planner_state: Option<Res<FlightPlannerState>>,
     selected_crew: Option<Res<SelectedCrewState>>,
-    ships: Query<Entity, With<ShipHull>>,
+    ships: Query<
+        (
+            Entity,
+            Option<&ShipInteriorGrid>,
+            Option<&SpaceTransform>,
+            Option<&Transform>,
+        ),
+        With<ShipHull>,
+    >,
     drones: Query<(Entity, &PersistentId, &TargetDrone, &SpaceTransform)>,
     mut combat_ui: ResMut<WeaponCombatUiState>,
     mut target_writer: MessageWriter<SelectCombatTarget>,
@@ -800,7 +809,7 @@ pub fn combat_target_picking_system(
         combat_ui.hovered_drone = None;
     }
 
-    if hud_blockers.is_blocked() || planner_state.as_deref().is_some_and(|p| p.planner_mode) {
+    if hud_blockers.is_blocked() {
         combat_ui.hovered_drone = None;
         return;
     }
@@ -810,6 +819,19 @@ pub fn combat_target_picking_system(
         return;
     };
 
+    // Inside ShipInteriorGrid bounds, yield pointer input to interior crew/tile selection.
+    let inside_ship_bounds = ships.iter().any(|(_, maybe_grid, st, bt)| {
+        let Some(grid) = maybe_grid else {
+            return false;
+        };
+        let tf = resolve_ship_world_transform(st, bt);
+        world_to_ship_grid_pos(world_pos, &tf, grid.width, grid.height, TILE_SIZE).is_some()
+    });
+    if inside_ship_bounds {
+        combat_ui.hovered_drone = None;
+        return;
+    }
+
     let hovered = pick_drone_at_world_pos(
         world_pos,
         drones.iter().map(|(e, pid, d, tf)| (e, *pid, d, tf)),
@@ -817,11 +839,14 @@ pub fn combat_target_picking_system(
     );
     combat_ui.hovered_drone = hovered;
 
-    let left_consumed = selected_crew.is_some_and(|c| c.consumed_left_click);
+    let left_consumed = planner_state
+        .as_deref()
+        .is_some_and(|p| p.consumed_left_click)
+        || selected_crew.is_some_and(|c| c.consumed_left_click);
     if mouse_buttons.just_pressed(MouseButton::Left)
         && !left_consumed
         && let Some((_, drone_pid)) = hovered
-        && let Some(ship_entity) = ships.iter().next()
+        && let Some((ship_entity, _, _, _)) = ships.iter().next()
     {
         target_writer.write(SelectCombatTarget {
             ship_entity,
@@ -1843,6 +1868,7 @@ pub fn sync_ship_weapon_mounts_system(
     mut combat_registry: ResMut<RenderedCombatRegistry>,
     selected_tile: Res<SelectedTileState>,
     planner_state: Option<Res<FlightPlannerState>>,
+    rig: Option<Res<CameraRig>>,
     combat_ui: Res<WeaponCombatUiState>,
     ships: Query<(Entity, &PersistentId, &ShipHull, &ShipInteriorGrid)>,
     submodules: Query<(Entity, &PersistentId, &Submodule, &WeaponHardpointState)>,
@@ -1863,7 +1889,12 @@ pub fn sync_ship_weapon_mounts_system(
         ships_by_pid.insert(*pid, (ent, hull, grid));
     }
 
-    let planner_active = planner_state.as_deref().is_some_and(|p| p.planner_mode);
+    let dragging_bezier = planner_state
+        .as_deref()
+        .is_some_and(|p| p.active_drag.is_some())
+        || rig
+            .as_deref()
+            .is_some_and(|r| r.right_drag_exceeded_deadzone);
 
     for (sub_entity, sub_pid, sub, w_state) in &submodules {
         if sub.category != SubmoduleCategory::Weapon {
@@ -1966,7 +1997,7 @@ pub fn sync_ship_weapon_mounts_system(
             };
         }
 
-        let show_arc = planner_active
+        let show_arc = dragging_bezier
             || combat_ui.hovered_weapon == Some(*sub_pid)
             || combat_ui.selected_weapon == Some(*sub_pid)
             || tile_matches_weapon_submodule(selected_tile.hovered, ship_entity, hp, sub)
