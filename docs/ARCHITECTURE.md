@@ -19,6 +19,7 @@ Owned by `lead-dev` (`.agents/agents/02-lead-dev.md`). Governs ECS module bounda
 - `src/resources/` — Authoritative simulation resources (`SimClock`, `CourierPacket` queues, loaded RON registries including `gases.ron`, `species.ron`, `drones.ron`, and `flight_controls.ron`)
 - `src/systems/` — Fixed-timestep simulation systems (grid physics, crew AI/station manning, space flight/Bezier autopilot/turret slewing & combat, economy, galaxy/courier propagation)
 - `src/ui/` — RTwP HUD, Bezier route editor, weapon/shield tactical strip (arc cones & live barrels), diegetic overlays, and market ledgers *(Note: `src/ui/ship_view.rs` and `src/ui/crew_ui.rs` match `SubmoduleCategory`, `TileKind`, and `CrewOrder` exhaustively—update them whenever adding enum variants in `src/components/`.)*
+- **Module-Size Guideline:** When a single `.rs` file grows past ~1,500 lines, prefer splitting new or actively modified code into focused submodules separating **pure math/geometry/visual-spec logic**, **Bevy ECS sync systems**, and **HUD widget builders** (no big-bang refactor required for idle files).
 
 ## 3. Cross-Platform Invariants (Windows, Linux, macOS)
 1. **Case-Sensitive Asset Paths:** Enforce lowercase `snake_case` filenames under `assets/` and forward slashes (`/`) in all `.ron` definitions and `Path` lookups. Startup asset validation tests must verify exact filename casing so Windows NTFS never masks Linux/macOS failures.
