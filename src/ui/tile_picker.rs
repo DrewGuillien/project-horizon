@@ -225,7 +225,7 @@ pub fn tile_pointer_picking_system(
             .is_some()
     });
 
-    if hud_blockers.is_blocked() || planner_state.is_some_and(|p| p.planner_mode) {
+    if hud_blockers.is_blocked() {
         selected_state.hovered = None;
         return;
     }
@@ -247,7 +247,8 @@ pub fn tile_pointer_picking_system(
     );
     selected_state.hovered = hovered_target;
 
-    let left_click_consumed = selected_crew.is_some_and(|c| c.consumed_left_click)
+    let left_click_consumed = planner_state.is_some_and(|p| p.consumed_left_click)
+        || selected_crew.is_some_and(|c| c.consumed_left_click)
         || combat_ui.is_some_and(|c| c.consumed_left_click);
     if mouse_buttons.just_pressed(MouseButton::Left) && !left_click_consumed {
         if let Some(target) = hovered_target {

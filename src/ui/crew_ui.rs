@@ -13,6 +13,7 @@ use crate::components::{
 use crate::resources::{DataRegistry, SpeciesDef};
 use crate::systems::{AssignCrewOrder, is_mannable_station, tile_has_conduit};
 use crate::ui::camera::{CameraRig, MainCamera};
+use crate::ui::combat_ui::WeaponCombatUiState;
 use crate::ui::flight_planner::FlightPlannerState;
 use crate::ui::hud::hud_palette;
 use crate::ui::ship_view::{
@@ -812,6 +813,7 @@ pub fn crew_pointer_picking_system(
     crew: Query<(Entity, &CrewMember, &CrewLocation)>,
     hud_blockers: HudPointerBlockers,
     planner_state: Option<Res<FlightPlannerState>>,
+    combat_ui: Option<Res<WeaponCombatUiState>>,
     selected_tile: Option<Res<SelectedTileState>>,
     mut selected_crew: ResMut<SelectedCrewState>,
     mut order_writer: MessageWriter<AssignCrewOrder>,
@@ -824,14 +826,6 @@ pub fn crew_pointer_picking_system(
     {
         selected_crew.selected = None;
         selected_crew.order_mode = false;
-    }
-
-    if planner_state
-        .as_deref()
-        .is_some_and(|p| p.planner_mode || p.consumed_escape)
-    {
-        selected_crew.hovered = None;
-        return;
     }
 
     if keys.just_pressed(KeyCode::Escape) {
@@ -898,21 +892,32 @@ pub fn crew_pointer_picking_system(
             .map(|(e, grid, tf)| (*e, *grid, Some(tf))),
     );
 
-    if mouse_buttons.just_pressed(MouseButton::Left) {
+    let planner_consumed_left = planner_state
+        .as_deref()
+        .is_some_and(|p| p.consumed_left_click);
+    let combat_consumed_left = combat_ui.as_deref().is_some_and(|c| c.consumed_left_click);
+
+    if mouse_buttons.just_pressed(MouseButton::Left)
+        && !planner_consumed_left
+        && !combat_consumed_left
+    {
         if selected_crew.order_mode
             && let Some(crew_entity) = selected_crew.selected
         {
-            try_emit_tile_order(
-                crew_entity,
-                hovered_tile,
-                &ships,
-                &all_subs,
-                &crew,
-                &mut order_writer,
-            );
+            if hovered_tile.is_some() {
+                try_emit_tile_order(
+                    crew_entity,
+                    hovered_tile,
+                    &ships,
+                    &all_subs,
+                    &crew,
+                    &mut order_writer,
+                );
+                selected_crew.order_mode = false;
+                selected_crew.consumed_left_click = true;
+                return;
+            }
             selected_crew.order_mode = false;
-            selected_crew.consumed_left_click = true;
-            return;
         }
 
         if let Some(crew_entity) = hovered_crew {
@@ -925,6 +930,7 @@ pub fn crew_pointer_picking_system(
     }
 
     if rig.right_click_released
+        && hovered_tile.is_some()
         && let Some(crew_entity) = selected_crew.selected
         && try_emit_tile_order(
             crew_entity,

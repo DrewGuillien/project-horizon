@@ -17,10 +17,12 @@ use crate::systems::{
 use crate::ui::camera::{CameraRig, CameraZoomMode, MainCamera};
 use crate::ui::hud::hud_palette;
 use crate::ui::ship_view::{
-    ShipRenderAssets, StationAlertKind, StationBadgeSpec, classify_station_alert,
+    ShipRenderAssets, StationAlertKind, StationBadgeSpec, TILE_SIZE, classify_station_alert,
     resolve_ship_world_transform,
 };
-use crate::ui::tile_picker::{HudInputBlocker, HudPointerBlockers, primary_cursor_world_2d};
+use crate::ui::tile_picker::{
+    HudInputBlocker, HudPointerBlockers, primary_cursor_world_2d, world_to_ship_grid_pos,
+};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::text::{FontSize, FontWeight};
@@ -97,7 +99,6 @@ impl BezierDragTarget {
 /// Presentation-only state for the interactive Bezier Flight Planner.
 #[derive(Resource, Debug, Clone, PartialEq)]
 pub struct FlightPlannerState {
-    pub planner_mode: bool,
     pub default_target_speed: f32,
     /// Selected waypoint index rebased to `0..remaining_segments` (relative to `plan.active_segment`).
     pub selected_waypoint: Option<usize>,
@@ -107,21 +108,20 @@ pub struct FlightPlannerState {
     pub active_drag: Option<BezierDragTarget>,
     pub desired_facing_mode: FacingMode,
     pub tracked_ship: Option<Entity>,
-    /// Set for one frame when `Escape` exits/cancels flight planner mode so crew picking skips it.
-    pub consumed_escape: bool,
+    /// Set for one frame when a Bezier handle/waypoint drag consumes a Left-click outside ship bounds.
+    pub consumed_left_click: bool,
 }
 
 impl Default for FlightPlannerState {
     fn default() -> Self {
         Self {
-            planner_mode: false,
             default_target_speed: DEFAULT_WAYPOINT_SPEED,
             selected_waypoint: None,
             hovered_handle: None,
             active_drag: None,
             desired_facing_mode: FacingMode::FollowTangent,
             tracked_ship: None,
-            consumed_escape: false,
+            consumed_left_click: false,
         }
     }
 }
@@ -570,7 +570,6 @@ struct SplineRenderSignature {
     segments_bits: Vec<[u32; 9]>,
     facing_mode: FacingMode,
     target_pos_bits: Option<[u32; 2]>,
-    planner_mode: bool,
     selected_waypoint: Option<usize>,
     hovered_handle: Option<BezierDragTarget>,
     active_drag: Option<BezierDragTarget>,
@@ -589,12 +588,6 @@ pub struct CameraFollowToggleText;
 
 #[derive(Component, Debug, Clone, Copy)]
 pub struct CameraZoomBadgeText;
-
-#[derive(Component, Debug, Clone, Copy)]
-pub struct FlightPlannerModeButton;
-
-#[derive(Component, Debug, Clone, Copy)]
-pub struct FlightPlannerModeText;
 
 #[derive(Component, Debug, Clone, Copy)]
 pub struct FacingModeToggleButton;
@@ -639,11 +632,11 @@ type ActiveFlightShip<'a> = (
     Option<&'a CombatTargetState>,
 );
 
-/// Handles `[N]` planner mode toggle, Bezier waypoint placement, control handle dragging,
-/// and waypoint removal while cleanly guarding pointer input from tile/crew picking.
+/// Handles always-on Bezier waypoint placement, control handle dragging, and waypoint removal,
+/// arbitrating pointer input by `ShipInteriorGrid` bounds so interior clicks route cleanly to
+/// crew/tile systems while exterior clicks route to the flight planner and target picking.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn flight_planner_input_system(
-    keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &Transform, &GlobalTransform), With<MainCamera>>,
@@ -655,15 +648,17 @@ pub fn flight_planner_input_system(
         &SpaceVelocity,
         &BezierFlightPlan,
         Option<&CombatTargetState>,
+        Option<&ShipInteriorGrid>,
+        Option<&Transform>,
     )>,
     mut planner_state: ResMut<FlightPlannerState>,
     mut set_writer: MessageWriter<SetBezierFlightPlan>,
     mut clear_writer: MessageWriter<ClearBezierFlightPlan>,
 ) {
-    planner_state.consumed_escape = false;
+    planner_state.consumed_left_click = false;
 
     let active_ship = ships.iter().next();
-    let Some((ship_entity, ship_tf, ship_vel, plan, target_state)) = active_ship else {
+    let Some((ship_entity, ship_tf, ship_vel, plan, target_state, _, _)) = active_ship else {
         planner_state.sync_tracked_ship(None);
         return;
     };
@@ -684,30 +679,6 @@ pub fn flight_planner_input_system(
         planner_state.active_drag = None;
     }
 
-    if keys.just_pressed(KeyCode::KeyN) {
-        planner_state.planner_mode = !planner_state.planner_mode;
-        if !planner_state.planner_mode {
-            planner_state.active_drag = None;
-            planner_state.hovered_handle = None;
-        }
-    }
-
-    if keys.just_pressed(KeyCode::Escape) && planner_state.planner_mode {
-        planner_state.consumed_escape = true;
-        if planner_state.active_drag.is_some() {
-            planner_state.active_drag = None;
-        } else {
-            planner_state.planner_mode = false;
-            planner_state.hovered_handle = None;
-        }
-    }
-
-    if !planner_state.planner_mode {
-        planner_state.active_drag = None;
-        planner_state.hovered_handle = None;
-        return;
-    }
-
     if !mouse_buttons.pressed(MouseButton::Left) && !mouse_buttons.just_pressed(MouseButton::Left) {
         planner_state.active_drag = None;
     }
@@ -722,29 +693,81 @@ pub fn flight_planner_input_system(
         return;
     };
 
-    let pick_radius = 18.0 * rig.current_scale.clamp(0.65, 3.5);
-    let raw_hovered = pick_bezier_handle(world_pos, plan, pick_radius);
-    planner_state.hovered_handle = raw_hovered.map(|h| h.rebase(start_idx));
-
     let selected_target = target_state.and_then(|t| t.selected_target);
     let effective_facing = match planner_state.desired_facing_mode {
         FacingMode::FollowTangent => FacingMode::FollowTangent,
         FacingMode::LockTargetBearing(_) => FacingMode::LockTargetBearing(selected_target),
     };
 
-    if mouse_buttons.just_pressed(MouseButton::Left) {
-        if let Some(raw_handle) = raw_hovered {
-            let rebased = raw_handle.rebase(start_idx);
-            planner_state.active_drag = Some(rebased);
-            planner_state.selected_waypoint = Some(rebased.segment_index());
-            if start_idx > 0 || (plan.segment_t.is_finite() && plan.segment_t > 0.01) {
-                let trimmed = active_trimmed_segments(plan);
-                if !trimmed.is_empty() {
-                    set_writer.write(SetBezierFlightPlan::from_segments(
-                        ship_entity,
-                        trimmed,
-                        effective_facing,
-                    ));
+    // Continue an already-started Bezier handle drag even if the cursor passes over the ship.
+    if mouse_buttons.pressed(MouseButton::Left)
+        && let Some(drag_target) = planner_state.active_drag
+        && let Some(cmd) = drag_bezier_handle_command(
+            ship_entity,
+            ship_tf,
+            ship_vel,
+            plan,
+            drag_target.offset(start_idx),
+            world_pos,
+            effective_facing,
+        )
+    {
+        planner_state.consumed_left_click = true;
+        set_writer.write(cmd);
+        return;
+    }
+
+    // Inside ShipInteriorGrid bounds, yield pointer input to crew/tile selection & orders.
+    let inside_ship_bounds = ships.iter().any(|(_, st, _, _, _, maybe_grid, maybe_bt)| {
+        let Some(grid) = maybe_grid else {
+            return false;
+        };
+        let tf = resolve_ship_world_transform(Some(st), maybe_bt);
+        world_to_ship_grid_pos(world_pos, &tf, grid.width, grid.height, TILE_SIZE).is_some()
+    });
+    if inside_ship_bounds {
+        planner_state.hovered_handle = None;
+        return;
+    }
+
+    // Outside ShipInteriorGrid bounds:
+    // - Left-click prioritizes Bezier handle/waypoint drag (yielding to drone picking/deselect otherwise).
+    // - Right-click removes a hovered waypoint handle or appends a waypoint on empty space.
+    let pick_radius = 18.0 * rig.current_scale.clamp(0.65, 3.5);
+    let raw_hovered = pick_bezier_handle(world_pos, plan, pick_radius);
+    planner_state.hovered_handle = raw_hovered.map(|h| h.rebase(start_idx));
+
+    if mouse_buttons.just_pressed(MouseButton::Left)
+        && let Some(raw_handle) = raw_hovered
+    {
+        let rebased = raw_handle.rebase(start_idx);
+        planner_state.active_drag = Some(rebased);
+        planner_state.selected_waypoint = Some(rebased.segment_index());
+        planner_state.consumed_left_click = true;
+        if start_idx > 0 || (plan.segment_t.is_finite() && plan.segment_t > 0.01) {
+            let trimmed = active_trimmed_segments(plan);
+            if !trimmed.is_empty() {
+                set_writer.write(SetBezierFlightPlan::from_segments(
+                    ship_entity,
+                    trimmed,
+                    effective_facing,
+                ));
+            }
+        }
+    }
+
+    if rig.right_click_released {
+        if let Some(BezierDragTarget::Endpoint(seg_idx)) = raw_hovered
+            && let Some(outcome) =
+                remove_waypoint_command(ship_entity, plan, seg_idx, effective_facing)
+        {
+            match outcome {
+                Ok(cmd) => {
+                    set_writer.write(cmd);
+                }
+                Err(cmd) => {
+                    clear_writer.write(cmd);
+                    planner_state.selected_waypoint = None;
                 }
             }
         } else {
@@ -759,34 +782,6 @@ pub fn flight_planner_input_system(
             );
             planner_state.selected_waypoint = Some(remaining_len);
             set_writer.write(cmd);
-        }
-    } else if mouse_buttons.pressed(MouseButton::Left)
-        && let Some(drag_target) = planner_state.active_drag
-        && let Some(cmd) = drag_bezier_handle_command(
-            ship_entity,
-            ship_tf,
-            ship_vel,
-            plan,
-            drag_target.offset(start_idx),
-            world_pos,
-            effective_facing,
-        )
-    {
-        set_writer.write(cmd);
-    }
-
-    if rig.right_click_released
-        && let Some(BezierDragTarget::Endpoint(seg_idx)) = raw_hovered
-        && let Some(outcome) = remove_waypoint_command(ship_entity, plan, seg_idx, effective_facing)
-    {
-        match outcome {
-            Ok(cmd) => {
-                set_writer.write(cmd);
-            }
-            Err(cmd) => {
-                clear_writer.write(cmd);
-                planner_state.selected_waypoint = None;
-            }
         }
     }
 }
@@ -1049,7 +1044,6 @@ fn build_spline_signature(
         segments_bits,
         facing_mode: plan.facing_mode,
         target_pos_bits: target_world.map(|v| [v.x.to_bits(), v.y.to_bits()]),
-        planner_mode: planner_state.planner_mode,
         selected_waypoint: planner_state.selected_waypoint,
         hovered_handle: planner_state.hovered_handle,
         active_drag: planner_state.active_drag,
@@ -1130,48 +1124,46 @@ fn rebuild_spline_visuals(
                 node_sz * 0.95,
             );
 
-            // Tangent control arms and draggable handles (prominent in Route Edit mode).
-            if planner_state.planner_mode {
-                let p0 = Vec2::from_array(seg.p0);
-                let c1 = Vec2::from_array(seg.c1);
-                let c2 = Vec2::from_array(seg.c2);
-                let p1 = Vec2::from_array(seg.p1);
-                spawn_segment_bar(
-                    parent,
-                    assets,
-                    arm_mat.clone(),
-                    p0,
-                    c1,
-                    handle_arm_w,
-                    Z_BEZIER_SPLINE,
-                );
-                spawn_segment_bar(
-                    parent,
-                    assets,
-                    arm_mat.clone(),
-                    p1,
-                    c2,
-                    handle_arm_w,
-                    Z_BEZIER_SPLINE,
-                );
+            // Tangent control arms and draggable handles are always available on active plans.
+            let p0 = Vec2::from_array(seg.p0);
+            let c1 = Vec2::from_array(seg.c1);
+            let c2 = Vec2::from_array(seg.c2);
+            let p1 = Vec2::from_array(seg.p1);
+            spawn_segment_bar(
+                parent,
+                assets,
+                arm_mat.clone(),
+                p0,
+                c1,
+                handle_arm_w,
+                Z_BEZIER_SPLINE,
+            );
+            spawn_segment_bar(
+                parent,
+                assets,
+                arm_mat.clone(),
+                p1,
+                c2,
+                handle_arm_w,
+                Z_BEZIER_SPLINE,
+            );
 
-                for (target, pt) in [
-                    (BezierDragTarget::Control1(rel_idx), c1),
-                    (BezierDragTarget::Control2(rel_idx), c2),
-                ] {
-                    let highlighted = planner_state.active_drag == Some(target)
-                        || planner_state.hovered_handle == Some(target);
-                    parent.spawn((
-                        Mesh2d(assets.rhombus.clone()),
-                        MeshMaterial2d(if highlighted {
-                            hi_mat.clone()
-                        } else {
-                            handle_mat.clone()
-                        }),
-                        Transform::from_xyz(pt.x, pt.y, Z_BEZIER_HANDLE)
-                            .with_scale(Vec3::new(handle_sz, handle_sz, 1.0)),
-                    ));
-                }
+            for (target, pt) in [
+                (BezierDragTarget::Control1(rel_idx), c1),
+                (BezierDragTarget::Control2(rel_idx), c2),
+            ] {
+                let highlighted = planner_state.active_drag == Some(target)
+                    || planner_state.hovered_handle == Some(target);
+                parent.spawn((
+                    Mesh2d(assets.rhombus.clone()),
+                    MeshMaterial2d(if highlighted {
+                        hi_mat.clone()
+                    } else {
+                        handle_mat.clone()
+                    }),
+                    Transform::from_xyz(pt.x, pt.y, Z_BEZIER_HANDLE)
+                        .with_scale(Vec3::new(handle_sz, handle_sz, 1.0)),
+                ));
             }
 
             // Waypoint endpoint node, speed pips, and compact speed readout.
@@ -1417,7 +1409,6 @@ pub fn spawn_flight_planner_hud_system(
                         },
                         TextColor(hud_palette::TEXT_MUTED),
                     ));
-                    spawn_route_mode_button(row);
                     spawn_facing_button(row);
                     spawn_speed_controls(row);
                     spawn_clear_route_button(row);
@@ -1479,43 +1470,6 @@ fn spawn_follow_button(row: &mut ChildSpawnerCommands<'_>) {
         btn.spawn((
             CameraFollowToggleText,
             Text::new("[F] Follow: ON"),
-            TextFont {
-                font_size: FontSize::Px(12.0),
-                weight: FontWeight::BOLD,
-                ..default()
-            },
-            TextColor(hud_palette::TEXT_PRIMARY),
-        ));
-    });
-}
-
-fn spawn_route_mode_button(row: &mut ChildSpawnerCommands<'_>) {
-    row.spawn((
-        Button,
-        Hovered::default(),
-        FlightPlannerModeButton,
-        Node {
-            padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
-            border: UiRect::all(Val::Px(1.0)),
-            border_radius: BorderRadius::all(Val::Px(4.0)),
-            ..default()
-        },
-        BackgroundColor(hud_palette::BTN_IDLE_BG),
-        BorderColor::all(hud_palette::BTN_IDLE_BORDER),
-        observe(
-            |_activate: On<Activate>, mut state: ResMut<FlightPlannerState>| {
-                state.planner_mode = !state.planner_mode;
-                if !state.planner_mode {
-                    state.active_drag = None;
-                    state.hovered_handle = None;
-                }
-            },
-        ),
-    ))
-    .with_children(|btn| {
-        btn.spawn((
-            FlightPlannerModeText,
-            Text::new("[N] Route Edit: OFF"),
             TextFont {
                 font_size: FontSize::Px(12.0),
                 weight: FontWeight::BOLD,
@@ -1793,23 +1747,6 @@ pub fn sync_flight_planner_hud_system(
         ),
         (
             With<CameraFollowToggleButton>,
-            Without<FlightPlannerModeButton>,
-            Without<FacingModeToggleButton>,
-            Without<ClearFlightPlanButton>,
-            Without<HelmStationStatusPill>,
-            Without<FireControlStatusPill>,
-        ),
-    >,
-    mut mode_btn_q: Query<
-        (
-            &Hovered,
-            Has<Pressed>,
-            &mut BackgroundColor,
-            &mut BorderColor,
-        ),
-        (
-            With<FlightPlannerModeButton>,
-            Without<CameraFollowToggleButton>,
             Without<FacingModeToggleButton>,
             Without<ClearFlightPlanButton>,
             Without<HelmStationStatusPill>,
@@ -1826,7 +1763,6 @@ pub fn sync_flight_planner_hud_system(
         (
             With<FacingModeToggleButton>,
             Without<CameraFollowToggleButton>,
-            Without<FlightPlannerModeButton>,
             Without<ClearFlightPlanButton>,
             Without<HelmStationStatusPill>,
             Without<FireControlStatusPill>,
@@ -1842,7 +1778,6 @@ pub fn sync_flight_planner_hud_system(
         (
             With<ClearFlightPlanButton>,
             Without<CameraFollowToggleButton>,
-            Without<FlightPlannerModeButton>,
             Without<FacingModeToggleButton>,
             Without<HelmStationStatusPill>,
             Without<FireControlStatusPill>,
@@ -1854,7 +1789,6 @@ pub fn sync_flight_planner_hud_system(
             With<HelmStationStatusPill>,
             Without<FireControlStatusPill>,
             Without<CameraFollowToggleButton>,
-            Without<FlightPlannerModeButton>,
             Without<FacingModeToggleButton>,
             Without<ClearFlightPlanButton>,
         ),
@@ -1865,7 +1799,6 @@ pub fn sync_flight_planner_hud_system(
             With<FireControlStatusPill>,
             Without<HelmStationStatusPill>,
             Without<CameraFollowToggleButton>,
-            Without<FlightPlannerModeButton>,
             Without<FacingModeToggleButton>,
             Without<ClearFlightPlanButton>,
         ),
@@ -1873,7 +1806,6 @@ pub fn sync_flight_planner_hud_system(
     mut text_sets: ParamSet<(
         Query<&mut Text, With<CameraFollowToggleText>>,
         Query<&mut Text, With<CameraZoomBadgeText>>,
-        Query<&mut Text, With<FlightPlannerModeText>>,
         Query<&mut Text, With<FacingModeToggleText>>,
         Query<&mut Text, With<WaypointSpeedText>>,
         Query<&mut Text, With<HelmStationStatusText>>,
@@ -1909,25 +1841,6 @@ pub fn sync_flight_planner_hud_system(
         t.0 = zoom_label.to_string();
     }
 
-    for (hovered, pressed, mut bg, mut border) in &mut mode_btn_q {
-        let (b, br) = style_toggle_button(
-            planner_state.planner_mode,
-            hud_palette::SPEED_4X_BG,
-            hud_palette::SPEED_4X_BORDER,
-            hovered.get(),
-            pressed,
-        );
-        bg.0 = b;
-        *border = BorderColor::all(br);
-    }
-    for mut t in &mut text_sets.p2() {
-        t.0 = if planner_state.planner_mode {
-            "[N] ROUTE EDIT: ON".to_string()
-        } else {
-            "[N] Route Edit: OFF".to_string()
-        };
-    }
-
     let active_ship = ships.iter().next();
     let active_plan = active_ship.and_then(|s| s.6);
     let active_facing = active_plan
@@ -1947,7 +1860,7 @@ pub fn sync_flight_planner_hud_system(
         bg.0 = b;
         *border = BorderColor::all(br);
     }
-    for mut t in &mut text_sets.p3() {
+    for mut t in &mut text_sets.p2() {
         t.0 = match active_facing {
             FacingMode::FollowTangent => "Facing: [>] Tangent".to_string(),
             FacingMode::LockTargetBearing(Some(_)) => "Facing: [+] Lock Target".to_string(),
@@ -1982,7 +1895,7 @@ pub fn sync_flight_planner_hud_system(
             p.segments.get(idx).map(|s| s.target_speed)
         })
         .unwrap_or(planner_state.default_target_speed);
-    for mut t in &mut text_sets.p4() {
+    for mut t in &mut text_sets.p3() {
         t.0 = if display_speed <= 0.0 {
             "STOP (0)".to_string()
         } else {
@@ -2046,7 +1959,7 @@ pub fn sync_flight_planner_hud_system(
         bg.0 = helm_bg;
         *border = BorderColor::all(helm_border);
     }
-    for mut t in &mut text_sets.p5() {
+    for mut t in &mut text_sets.p4() {
         t.0 = format!("HELM: {helm_txt}");
     }
 
@@ -2055,11 +1968,11 @@ pub fn sync_flight_planner_hud_system(
         bg.0 = fc_bg;
         *border = BorderColor::all(fc_border);
     }
-    for mut t in &mut text_sets.p6() {
+    for mut t in &mut text_sets.p5() {
         t.0 = format!("FIRE CTRL: {fc_txt}");
     }
 
-    for mut t in &mut text_sets.p7() {
+    for mut t in &mut text_sets.p6() {
         t.0 = telemetry_str.clone();
     }
 }
