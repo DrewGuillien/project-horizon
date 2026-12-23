@@ -5,8 +5,9 @@ use project_horizon::components::{
     PersistentId, ShipHull, ShipInteriorGrid, ShipTile, Submodule, TileKind, WeaponRole,
 };
 use project_horizon::resources::{
-    BreathableGasSpec, DataLoadError, DataRegistry, GasByproductSpec, HullClass,
-    PersistentIdGenerator, SpeciesDef, SubmoduleCategory, ToxicGasSpec, validate_asset_path,
+    BreathableGasSpec, DataLoadError, DataRegistry, FlightControlConfig, GasByproductSpec,
+    HullClass, PersistentIdGenerator, SpeciesDef, SubmoduleCategory, ToxicGasSpec,
+    validate_asset_path, validate_flight_control_config,
 };
 use project_horizon::systems::{STARTER_HULL_ID, SimPlugin, SpawnShipError, spawn_ship};
 use project_horizon::ui::UiPlugin;
@@ -1762,4 +1763,221 @@ fn phase2_placeholder_sprites_exist_with_rgba_alpha_and_snake_case_paths() {
             "`{rel_path}` must contain both transparent background and opaque sprite pixels"
         );
     }
+}
+
+#[test]
+fn flight_control_config_loads_from_default_catalog_and_round_trips() {
+    let registry = DataRegistry::load_default().expect("load default DataRegistry");
+    let fc = registry.flight_controls();
+    assert!(validate_flight_control_config(fc).is_ok());
+    assert_eq!(*fc, FlightControlConfig::default());
+
+    let ron_str = ron::to_string(fc).expect("serialize FlightControlConfig to RON");
+    let decoded_ron: FlightControlConfig =
+        ron::from_str(&ron_str).expect("deserialize FlightControlConfig from RON");
+    assert_eq!(decoded_ron, *fc);
+
+    let bytes = bincode::serde::encode_to_vec(fc, bincode::config::standard())
+        .expect("serialize FlightControlConfig to bincode");
+    let (decoded_bin, _): (FlightControlConfig, usize) =
+        bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
+            .expect("deserialize FlightControlConfig from bincode");
+    assert_eq!(decoded_bin, *fc);
+}
+
+#[test]
+fn flight_control_config_validation_accepts_healthy_boundaries_and_rejects_invalid_bounds() {
+    let boundary = FlightControlConfig {
+        drag_distance_to_speed_scale: 0.0,
+        drag_deadzone: 0.0,
+        handle_length_scale: f32::MIN_POSITIVE,
+        min_speed: 0.0,
+        max_speed: 0.0,
+    };
+    assert!(validate_flight_control_config(&boundary).is_ok());
+
+    let invalid_cases = [
+        (
+            "nan drag_distance_to_speed_scale",
+            FlightControlConfig {
+                drag_distance_to_speed_scale: f32::NAN,
+                ..FlightControlConfig::default()
+            },
+        ),
+        (
+            "inf drag_distance_to_speed_scale",
+            FlightControlConfig {
+                drag_distance_to_speed_scale: f32::INFINITY,
+                ..FlightControlConfig::default()
+            },
+        ),
+        (
+            "negative drag_distance_to_speed_scale",
+            FlightControlConfig {
+                drag_distance_to_speed_scale: -0.1,
+                ..FlightControlConfig::default()
+            },
+        ),
+        (
+            "nan drag_deadzone",
+            FlightControlConfig {
+                drag_deadzone: f32::NAN,
+                ..FlightControlConfig::default()
+            },
+        ),
+        (
+            "negative drag_deadzone",
+            FlightControlConfig {
+                drag_deadzone: -1.0,
+                ..FlightControlConfig::default()
+            },
+        ),
+        (
+            "zero handle_length_scale",
+            FlightControlConfig {
+                handle_length_scale: 0.0,
+                ..FlightControlConfig::default()
+            },
+        ),
+        (
+            "negative handle_length_scale",
+            FlightControlConfig {
+                handle_length_scale: -1.0,
+                ..FlightControlConfig::default()
+            },
+        ),
+        (
+            "inf handle_length_scale",
+            FlightControlConfig {
+                handle_length_scale: f32::INFINITY,
+                ..FlightControlConfig::default()
+            },
+        ),
+        (
+            "nan handle_length_scale",
+            FlightControlConfig {
+                handle_length_scale: f32::NAN,
+                ..FlightControlConfig::default()
+            },
+        ),
+        (
+            "negative min_speed",
+            FlightControlConfig {
+                min_speed: -5.0,
+                ..FlightControlConfig::default()
+            },
+        ),
+        (
+            "nan min_speed",
+            FlightControlConfig {
+                min_speed: f32::NAN,
+                ..FlightControlConfig::default()
+            },
+        ),
+        (
+            "negative max_speed",
+            FlightControlConfig {
+                max_speed: -5.0,
+                ..FlightControlConfig::default()
+            },
+        ),
+        (
+            "inf max_speed",
+            FlightControlConfig {
+                max_speed: f32::INFINITY,
+                ..FlightControlConfig::default()
+            },
+        ),
+        (
+            "min_speed greater than max_speed",
+            FlightControlConfig {
+                min_speed: 200.0,
+                max_speed: 100.0,
+                ..FlightControlConfig::default()
+            },
+        ),
+    ];
+
+    for (label, cfg) in invalid_cases {
+        let err = validate_flight_control_config(&cfg)
+            .expect_err(&format!("expected `{label}` to fail validation"));
+        assert!(
+            matches!(err, DataLoadError::InvalidFlightControlConfig { .. }),
+            "expected InvalidFlightControlConfig for `{label}`, got {err:?}"
+        );
+    }
+
+    let err = DataRegistry::from_ron_strs_with_flight_controls(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+        "[]",
+        "(drag_distance_to_speed_scale: 1.0, drag_deadzone: 12.0, handle_length_scale: 0.0, min_speed: 0.0, max_speed: 420.0)",
+    )
+    .expect_err("zero handle_length_scale must fail catalog load");
+    assert!(matches!(
+        err,
+        DataLoadError::InvalidFlightControlConfig { .. }
+    ));
+
+    let err = DataRegistry::from_ron_strs_with_flight_controls(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+        "[]",
+        "(not valid ron",
+    )
+    .expect_err("malformed flight_controls.ron must return ParseError");
+    assert!(matches!(err, DataLoadError::ParseError { file, .. } if file == "flight_controls.ron"));
+}
+
+#[test]
+fn missing_or_miscased_flight_controls_ron_fails_without_panicking() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_nanos();
+    let temp_dir = std::env::temp_dir().join(format!("horizon_fc_missing_{unique}"));
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+    std::fs::write(temp_dir.join("manufacturers.ron"), VALID_MANUFACTURERS_RON)
+        .expect("write manufacturers.ron");
+    std::fs::write(temp_dir.join("hulls.ron"), VALID_HULLS_RON).expect("write hulls.ron");
+    std::fs::write(temp_dir.join("submodules.ron"), VALID_SUBMODULES_RON)
+        .expect("write submodules.ron");
+    std::fs::write(temp_dir.join("gases.ron"), VALID_GASES_RON).expect("write gases.ron");
+    std::fs::write(temp_dir.join("species.ron"), VALID_SPECIES_RON).expect("write species.ron");
+    std::fs::write(temp_dir.join("drones.ron"), "[]").expect("write drones.ron");
+
+    let err = DataRegistry::load_from_dir_unvalidated_root(&temp_dir)
+        .expect_err("missing flight_controls.ron must return IoError");
+    assert!(matches!(err, DataLoadError::IoError { .. }));
+
+    std::fs::write(
+        temp_dir.join("Flight_Controls.ron"),
+        "(drag_distance_to_speed_scale: 1.0, drag_deadzone: 12.0, handle_length_scale: 1.0, min_speed: 0.0, max_speed: 420.0)",
+    )
+    .expect("write Flight_Controls.ron");
+    let err = DataRegistry::load_from_dir_unvalidated_root(&temp_dir)
+        .expect_err("miscased Flight_Controls.ron must return IoError");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    assert!(matches!(err, DataLoadError::IoError { .. }));
+}
+
+#[test]
+fn headless_sim_plugin_loads_valid_flight_control_config() {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins).add_plugins(SimPlugin);
+    app.update();
+
+    let registry = app
+        .world()
+        .get_resource::<DataRegistry>()
+        .expect("SimPlugin startup must load DataRegistry");
+    assert!(validate_flight_control_config(registry.flight_controls()).is_ok());
+    assert!(registry.flight_controls().max_speed >= registry.flight_controls().min_speed);
+    assert!(registry.flight_controls().handle_length_scale > 0.0);
 }
