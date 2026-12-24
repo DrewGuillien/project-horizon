@@ -35,3 +35,17 @@ cargo clippy --all-targets -- -D warnings
 cargo test --workspace
 cargo run
 ```
+
+## Troubleshooting
+
+### Linux Wayland (Vulkan Swapchain Resize / Maximize)
+
+Under native Wayland (`sctk_adwaita`) with Vulkan in Bevy `0.20.1` / `wgpu`, resizing or maximizing the window can trigger an upstream surface-loss bug (`ERROR_SURFACE_LOST_KHR` with empty `caps.present_modes`, panicking inside `bevy_render-0.20.1/src/view/window/mod.rs:503`) or leave a faint pre-maximized frame border.
+
+If you encounter this on Linux, run via XWayland or the OpenGL backend instead:
+
+```sh
+WINIT_UNIX_BACKEND=x11 cargo run
+# or
+WGPU_BACKEND=gl cargo run
+```
