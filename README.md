@@ -38,14 +38,29 @@ cargo run
 
 ## Troubleshooting
 
-### Linux Wayland (Vulkan Swapchain Resize / Maximize)
+### Linux Wayland (WSLg Maximize Border & Vulkan Swapchain Resize)
 
-Under native Wayland (`sctk_adwaita`) with Vulkan in Bevy `0.20.1` / `wgpu`, resizing or maximizing the window can trigger an upstream surface-loss bug (`ERROR_SURFACE_LOST_KHR` with empty `caps.present_modes`, panicking inside `bevy_render-0.20.1/src/view/window/mod.rs:503`) or leave a faint pre-maximized frame border.
+The game launches in borderless fullscreen by default; press `ESC` for the pause menu (`Resume`, `Save (WIP)`, `Settings`, `Quit`) or `F11` to toggle between borderless fullscreen and windowed mode (`1280×720` default, resizable down to `640×360`). Display and cursor preferences (`Hardware` vs. `Software` overlay; defaults to `Software` on WSLg) persist automatically in `settings.ron` (`$XDG_CONFIG_HOME/project_horizon/`, `%APPDATA%\project_horizon\`, or `~/Library/Application Support/project_horizon/`).
 
-If you encounter this on Linux, run via XWayland or the OpenGL backend instead:
+Under native Wayland (`sctk-adwaita 0.10.1`) with Bevy `0.20.1` / `winit 0.30.13` / `wgpu`:
+
+- Maximizing a windowed-mode window on WSLg can leave pre-maximized 1px `wl_subsurface` border outlines stuck over the window (`microsoft/wslg#1521`).
+- Resizing with Vulkan can trigger an upstream surface-loss bug (`ERROR_SURFACE_LOST_KHR` with empty `caps.present_modes`, panicking inside `bevy_render-0.20.1/src/view/window/mod.rs:503`).
+
+On Linux, `src/main.rs` automatically prefers X11/XWayland when `DISPLAY` and `libxkbcommon-x11.so.0` are both available (since `WINIT_UNIX_BACKEND` was removed in `winit 0.29`). If you see a note about missing `libxkbcommon-x11.so.0` on Ubuntu/Debian/WSL2, install it:
 
 ```sh
-WINIT_UNIX_BACKEND=x11 cargo run
+sudo apt install libxkbcommon-x11-0
+```
+
+If you need to control the backend manually:
+
+```sh
+# Opt back into native Wayland
+PROJECT_HORIZON_WAYLAND=1 cargo run
+
+# Manually force X11/XWayland or OpenGL backend
+env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET cargo run
 # or
 WGPU_BACKEND=gl cargo run
 ```

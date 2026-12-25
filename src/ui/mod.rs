@@ -3,12 +3,14 @@
 pub mod camera;
 pub mod combat_ui;
 pub mod crew_ui;
+pub mod cursor;
 #[cfg(feature = "dev-tools")]
 pub mod dev_tools;
 pub mod flight_planner;
 pub mod hud;
 pub mod hull_cutaway;
 pub mod overlays;
+pub mod pause_menu;
 pub mod ship_view;
 pub mod space_backdrop;
 pub mod tile_picker;
@@ -53,6 +55,12 @@ pub use crew_ui::{
     pick_crew_at_world_pos, rank_tag, resolve_species_display_name, spawn_crew_status_hud_system,
     species_badge_tag, species_silhouette_for_id, sync_crew_status_hud_system,
     sync_crew_visuals_system,
+};
+pub use cursor::{
+    CUSTOM_CURSOR_DISPLAY_SIZE_PX, CUSTOM_CURSOR_HOTSPOT_PX, CUSTOM_CURSOR_TEXTURE_SIZE,
+    CUSTOM_HARDWARE_CURSOR_TEXTURE_SIZE, CursorMode, CustomCursorAssets, CustomCursorRoot,
+    build_custom_cursor_rgba, cursor_node_position, hardware_custom_cursor_icon,
+    spawn_custom_cursor_system, sync_custom_cursor_system,
 };
 #[cfg(feature = "dev-tools")]
 pub use dev_tools::{
@@ -100,6 +108,12 @@ pub use overlays::{
     normalized_o2_fill, resolve_tile_and_submodule_telemetry, sorted_nonzero_tile_gases,
     submodule_heat_pct, venting_chevron_pose, weapon_firing_mode_label, weapon_mount_tag,
     weapon_role_tag,
+};
+pub use pause_menu::{
+    CursorModeSettingText, DisplayModeSettingText, PauseMenuButton, PauseMenuButtonKind,
+    PauseMenuMainPanel, PauseMenuOverlayRoot, PauseMenuScreen, PauseMenuSettingsPanel,
+    PauseMenuState, open_pause_menu, pause_menu_input_system, resume_from_pause_menu,
+    spawn_pause_menu_system, sync_pause_menu_system,
 };
 pub use ship_view::{
     ConduitState, RenderedShipRegistry, ShipRenderAssets, ShipVisualRoot, StationAlertKind,
@@ -241,8 +255,24 @@ impl Plugin for UiPlugin {
             app.insert_resource(ClearColor(Color::srgb(0.02, 0.03, 0.06)));
         }
 
+        if !app
+            .world()
+            .contains_resource::<crate::resources::PlayerSettings>()
+        {
+            let default_settings = crate::resources::PlayerSettings::default_for_env();
+            app.insert_resource(default_settings);
+        }
+        let initial_cursor_mode = app
+            .world()
+            .resource::<crate::resources::PlayerSettings>()
+            .cursor_mode;
+        if !app.world().contains_resource::<CursorMode>() {
+            app.insert_resource(initial_cursor_mode);
+        }
+
         app.init_resource::<CameraConfig>()
             .init_resource::<CameraRig>()
+            .init_resource::<PauseMenuState>()
             .init_resource::<DiegeticOverlayState>()
             .init_resource::<RenderedShipRegistry>()
             .init_resource::<ShipRenderAssets>()
@@ -269,6 +299,8 @@ impl Plugin for UiPlugin {
                 spawn_tactical_combat_hud_system,
                 spawn_crew_status_hud_system,
                 spawn_tile_inspector_hud_system,
+                spawn_pause_menu_system,
+                spawn_custom_cursor_system,
             ),
         );
 
@@ -281,6 +313,7 @@ impl Plugin for UiPlugin {
                 camera_input_system,
                 flight_planner_input_system,
                 combat_target_picking_system,
+                pause_menu_input_system,
                 crew_pointer_picking_system,
                 tile_pointer_picking_system,
                 sim_clock_hotkey_system,
@@ -324,6 +357,8 @@ impl Plugin for UiPlugin {
                     sync_tactical_combat_hud_system,
                     sync_crew_status_hud_system,
                     sync_tile_inspector_hud_system,
+                    sync_pause_menu_system,
+                    sync_custom_cursor_system,
                 )
                     .chain(),
             )

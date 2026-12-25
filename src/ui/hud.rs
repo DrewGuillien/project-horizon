@@ -353,8 +353,12 @@ pub fn spawn_sim_clock_hud_system(
 /// Reads `Space`/`1`/`2`/`3` hotkeys and emits `SetSimClock` commands without mutating `SimClock`.
 pub fn sim_clock_hotkey_system(
     keys: Res<ButtonInput<KeyCode>>,
+    pause_menu: Option<Res<crate::ui::pause_menu::PauseMenuState>>,
     mut writer: MessageWriter<SetSimClock>,
 ) {
+    if pause_menu.as_deref().is_some_and(|s| s.is_open()) {
+        return;
+    }
     if let Some(cmd) = clock_command_from_keys(&keys) {
         writer.write(cmd);
     }
