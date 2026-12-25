@@ -102,16 +102,22 @@ pub const fn default_cursor_mode_for_env(is_wsl: bool) -> CursorMode {
 
 /// Best-effort detection for Windows Subsystem for Linux (WSLg).
 pub fn is_wsl_environment() -> bool {
-    if std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some() {
-        return true;
-    }
     #[cfg(target_os = "linux")]
     {
+        if std::env::var_os("WSL_DISTRO_NAME").is_some()
+            || std::env::var_os("WSL_INTEROP").is_some()
+        {
+            return true;
+        }
         if let Ok(osrelease) = fs::read_to_string("/proc/sys/kernel/osrelease") {
             return osrelease.to_ascii_lowercase().contains("microsoft");
         }
+        false
     }
-    false
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 /// Persisted player preferences resource (separate from save-game state).
