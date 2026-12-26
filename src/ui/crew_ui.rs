@@ -816,6 +816,7 @@ pub fn crew_pointer_picking_system(
     combat_ui: Option<Res<WeaponCombatUiState>>,
     selected_tile: Option<Res<SelectedTileState>>,
     mut selected_crew: ResMut<SelectedCrewState>,
+    pause_menu: Option<Res<crate::ui::pause_menu::PauseMenuState>>,
     mut order_writer: MessageWriter<AssignCrewOrder>,
 ) {
     selected_crew.consumed_left_click = false;
@@ -828,12 +829,11 @@ pub fn crew_pointer_picking_system(
         selected_crew.order_mode = false;
     }
 
-    if keys.just_pressed(KeyCode::Escape) {
-        if selected_crew.order_mode {
-            selected_crew.order_mode = false;
-        } else {
-            selected_crew.selected = None;
-        }
+    let pause_consumed_escape = pause_menu
+        .as_deref()
+        .is_some_and(|m| m.is_open() || m.consumed_escape);
+    if keys.just_pressed(KeyCode::Escape) && !pause_consumed_escape && selected_crew.order_mode {
+        selected_crew.order_mode = false;
     }
 
     if keys.just_pressed(KeyCode::KeyM) && selected_crew.selected.is_some() {

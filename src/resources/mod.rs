@@ -1,6 +1,7 @@
 //! Authoritative simulation resources for Project Horizon.
 
 pub mod catalog;
+pub mod settings;
 
 pub use crate::components::{
     AllowedMountKind, CrewStatModifiers, DamageProfile, DroneBehavior, HullClass, MountKind,
@@ -11,6 +12,12 @@ pub use catalog::{
     DroneWeaponDef, FactoryLoadoutEntry, FlightControlConfig, GasByproductSpec, GasDef,
     HardpointDef, HullDef, ManufacturerDef, NonMatchingPenalty, SpeciesDef, SubmoduleDef,
     ToxicGasSpec, validate_asset_path, validate_flight_control_config,
+};
+pub use settings::{
+    CursorMode, DisplayMode, PlayerSettings, SETTINGS_APP_DIR, SETTINGS_FILE_NAME,
+    default_cursor_mode_for_env, is_wsl_environment, load_player_settings,
+    load_player_settings_from_path, resolve_settings_path, save_player_settings,
+    save_player_settings_to_path, settings_path_from_env,
 };
 
 use crate::components::PersistentId;
