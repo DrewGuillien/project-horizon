@@ -183,41 +183,6 @@ pub(crate) fn spawn_ship_with_details(
             }
         }
 
-        if let Some(shield_spec) = &sub_def.shield_spec {
-            let temp_sub = Submodule {
-                def_id: sub_def.id.clone(),
-                display_name: sub_def.display_name.clone(),
-                manufacturer_id: sub_def.manufacturer_id.clone(),
-                category: sub_def.category,
-                ship_id: ship_pid,
-                grid_pos: entry.grid_pos,
-                footprint: sub_def.footprint,
-                power_output_mw: sub_def.power_output_mw,
-                power_draw_mw: sub_def.power_draw_mw,
-                gas_generation: HashMap::new(),
-                gas_scrubbing: HashMap::new(),
-                supports_automation: sub_def.supports_automation,
-                hardpoint_id: entry.hardpoint_id.clone(),
-                active: true,
-                health: 100.0,
-                thermal: ThermalState::default(),
-            };
-            let syn_mult = submodule_brand_synergy_multiplier(
-                &hull_def.manufacturer_id,
-                &temp_sub,
-                sub_def,
-                &[],
-            );
-            shield_max += shield_spec.max_arc_capacity.max(0.0);
-            shield_recharge += shield_spec.recharge_per_sec.max(0.0) * syn_mult;
-            shield_delay = if shield_count == 0 {
-                shield_spec.recharge_delay_secs.max(0.0)
-            } else {
-                shield_delay.min(shield_spec.recharge_delay_secs.max(0.0))
-            };
-            shield_count += 1;
-        }
-
         let weapon_state = if sub_def.category == SubmoduleCategory::Weapon {
             let hp_id = entry.hardpoint_id.clone().unwrap_or_default();
             let initial_facing = hull_def
@@ -260,6 +225,26 @@ pub(crate) fn spawn_ship_with_details(
             },
             weapon_state,
         ));
+    }
+
+    let sub_refs: Vec<&Submodule> = spawned_submodules.iter().map(|(_, sub, _)| sub).collect();
+    for &sub in &sub_refs {
+        let Some(sub_def) = registry.submodule(&sub.def_id) else {
+            continue;
+        };
+        let Some(shield_spec) = &sub_def.shield_spec else {
+            continue;
+        };
+        let syn_mult =
+            submodule_brand_synergy_multiplier(&hull_def.manufacturer_id, sub, sub_def, &sub_refs);
+        shield_max += shield_spec.max_arc_capacity.max(0.0);
+        shield_recharge += shield_spec.recharge_per_sec.max(0.0) * syn_mult;
+        shield_delay = if shield_count == 0 {
+            shield_spec.recharge_delay_secs.max(0.0)
+        } else {
+            shield_delay.min(shield_spec.recharge_delay_secs.max(0.0))
+        };
+        shield_count += 1;
     }
 
     for (sub_pid, sub, weapon_state) in spawned_submodules {

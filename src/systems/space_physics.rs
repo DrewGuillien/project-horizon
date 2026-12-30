@@ -10,7 +10,9 @@ use crate::components::{
     WeaponFiringMode, WeaponHardpointState, WeaponRole, WeaponSpec, WeaponStatusFlags,
 };
 use crate::resources::{DataRegistry, DroneWeaponDef, PersistentIdGenerator, SimClock};
-use crate::systems::atmosphere::{compute_substeps, sanitize_nonneg, valid_grid_dimensions};
+use crate::systems::atmosphere::{
+    AtmosphereFireConfig, compute_substeps, sanitize_nonneg, valid_grid_dimensions,
+};
 use crate::systems::commands::BezierWaypoint;
 use crate::systems::crew::is_tile_walkable;
 pub use crate::systems::power::is_submodule_powered_and_intact;
@@ -1975,6 +1977,7 @@ fn step_ships_substep(
     pending_projectiles: &mut Vec<(PersistentId, Projectile)>,
     registry: Option<&DataRegistry>,
     config: &SpaceFlightConfig,
+    atmo_config: &AtmosphereFireConfig,
     id_gen: &mut PersistentIdGenerator,
     step_dt: f32,
 ) {
@@ -2077,7 +2080,16 @@ fn step_ships_substep(
                 .copied()
                 .unwrap_or((**sub_pid, 0.0, 1.0, false));
 
-            step_submodule_thermal(sub, grid, base_heat, heat_mult, is_generating, step_dt);
+            step_submodule_thermal(
+                sub,
+                grid,
+                base_heat,
+                heat_mult,
+                is_generating,
+                step_dt,
+                atmo_config,
+                registry.map(|r| &r.gases),
+            );
 
             if sub.category != SubmoduleCategory::Weapon {
                 continue;
@@ -2389,6 +2401,7 @@ pub fn space_flight_system(
     time: Res<Time<Fixed>>,
     clock: Res<SimClock>,
     config: Res<SpaceFlightConfig>,
+    atmo_config: Option<Res<AtmosphereFireConfig>>,
     registry: Option<Res<DataRegistry>>,
     mut id_gen: ResMut<PersistentIdGenerator>,
     mut ships: Query<(
@@ -2459,6 +2472,9 @@ pub fn space_flight_system(
     let mut pending_projectiles: Vec<(PersistentId, Projectile)> = Vec::new();
     let mut destroyed_drones: HashSet<Entity> = HashSet::new();
 
+    let default_atmo_config = AtmosphereFireConfig::default();
+    let atmo_cfg = atmo_config.as_deref().unwrap_or(&default_atmo_config);
+
     for _ in 0..total_steps {
         let (ship_candidates, drone_candidates) = collect_step_candidates(
             &ship_items,
@@ -2479,6 +2495,7 @@ pub fn space_flight_system(
             &mut pending_projectiles,
             registry.as_deref(),
             &config,
+            atmo_cfg,
             &mut id_gen,
             step_dt,
         );

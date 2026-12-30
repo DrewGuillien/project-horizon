@@ -7,13 +7,15 @@ use project_horizon::components::{
     TargetDrone, ThermalState, TileKind, WeaponFiringMode, WeaponHardpointState, WeaponRole,
     WeaponStatusFlags,
 };
-use project_horizon::resources::{DataRegistry, PersistentIdGenerator, SimClock};
+use project_horizon::resources::{
+    DataRegistry, FactoryLoadoutEntry, GasDef, PersistentIdGenerator, SimClock,
+};
 use project_horizon::systems::{
-    AssignCrewOrder, BezierWaypoint, SelectCombatTarget, SetBezierFlightPlan, SetSimClock,
-    SetWeaponFiringMode, SimPlugin, apply_shield_and_hull_damage, effective_weapon_swivel_arc_deg,
-    gunnery_reload_multiplier, gunnery_slew_multiplier, recompute_ship_power,
-    slew_turret_angle_deg, spawn_drone, spawn_ship, spawn_ship_at_pose, step_shield_arcs,
-    step_submodule_thermal, submodule_thermal_multipliers,
+    AssignCrewOrder, AtmosphereFireConfig, BezierWaypoint, SelectCombatTarget, SetBezierFlightPlan,
+    SetSimClock, SetWeaponFiringMode, SimPlugin, apply_shield_and_hull_damage,
+    effective_weapon_swivel_arc_deg, gunnery_reload_multiplier, gunnery_slew_multiplier,
+    recompute_ship_power, slew_turret_angle_deg, spawn_drone, spawn_ship, spawn_ship_at_pose,
+    step_shield_arcs, step_submodule_thermal, submodule_thermal_multipliers,
 };
 #[cfg(feature = "dev-tools")]
 use project_horizon::systems::{
@@ -950,6 +952,7 @@ fn thermal_load_applies_mismatch_penalty_bus_adapter_mitigation_synergy_and_tile
     assert!((synergy_out_mult - 1.15).abs() < 1e-4);
 
     // 4. Unadapted Helios reactor on Aegis hull climbs to overheat and ignites occupied tile fire!
+    let atmo_cfg = AtmosphereFireConfig::default();
     let mut ever_overheated = false;
     for _ in 0..1600 {
         step_submodule_thermal(
@@ -959,6 +962,8 @@ fn thermal_load_applies_mismatch_penalty_bus_adapter_mitigation_synergy_and_tile
             mismatch_heat_mult,
             true,
             1.0 / 32.0,
+            &atmo_cfg,
+            Some(&registry.gases),
         );
         if reactor.thermal.overheated {
             ever_overheated = true;
@@ -982,6 +987,8 @@ fn thermal_load_applies_mismatch_penalty_bus_adapter_mitigation_synergy_and_tile
             synergy_heat_mult,
             true,
             1.0 / 32.0,
+            &atmo_cfg,
+            Some(&registry.gases),
         );
     }
     assert!(
@@ -997,7 +1004,16 @@ fn thermal_load_applies_mismatch_penalty_bus_adapter_mitigation_synergy_and_tile
         height: u16::MAX,
     };
     huge_sub.thermal.overheated = true;
-    step_submodule_thermal(&mut huge_sub, &mut grid, 10.0, 1.0, true, 0.1);
+    step_submodule_thermal(
+        &mut huge_sub,
+        &mut grid,
+        10.0,
+        1.0,
+        true,
+        0.1,
+        &atmo_cfg,
+        Some(&registry.gases),
+    );
 }
 
 #[test]
@@ -1336,5 +1352,308 @@ fn dev_tools_drone_spawn_clear_and_hull_switch_between_mule_and_gladius() {
     assert_eq!(
         app.world().get::<ShipHull>(gladius_ent).unwrap().hull_id,
         "helios_gladius_mk1"
+    );
+}
+
+#[test]
+fn overheat_ignition_uses_supports_combustion_and_config_threshold() {
+    let mut app = setup_sim_app(false, 1);
+
+    // Register a custom combustible gas and raise the combustion threshold above 15%.
+    let mut registry = app.world().resource::<DataRegistry>().clone();
+    registry.gases.insert(
+        "chlorine_oxidizer".to_string(),
+        GasDef {
+            id: "chlorine_oxidizer".to_string(),
+            display_name: "Chlorine Oxidizer".to_string(),
+            supports_combustion: true,
+            diffusion_rate_mult: 1.0,
+        },
+    );
+    app.insert_resource(registry);
+    app.insert_resource(AtmosphereFireConfig {
+        fire_combustion_min_o2_pct: 30.0,
+        ..AtmosphereFireConfig::default()
+    });
+
+    let (ship_ent, ship_pid) = starter_ship(&mut app);
+
+    // Place an already-overheated reactor on tile (2, 2) with 100% custom combustible gas (no oxygen).
+    let target_tile = GridPos(2, 2);
+    {
+        let mut q = app.world_mut().query::<&mut Submodule>();
+        for mut sub in q.iter_mut(app.world_mut()) {
+            if sub.ship_id == ship_pid && sub.category == SubmoduleCategory::Reactor {
+                sub.grid_pos = target_tile;
+                sub.thermal.heat = sub.thermal.max_heat;
+                sub.thermal.overheated = true;
+            }
+        }
+    }
+    {
+        let mut grid = app
+            .world_mut()
+            .get_mut::<ShipInteriorGrid>(ship_ent)
+            .unwrap();
+        for tile in &mut grid.tiles {
+            tile.gases.clear();
+            tile.fire_intensity = 0.0;
+        }
+        grid.get_mut(target_tile.x(), target_tile.y())
+            .unwrap()
+            .set_gas_pct("chlorine_oxidizer", 100.0);
+    }
+
+    // Run one fixed tick: custom combustible gas should ignite fire.
+    app.update();
+    let fire_with_custom = app
+        .world()
+        .get::<ShipInteriorGrid>(ship_ent)
+        .unwrap()
+        .get(target_tile.x(), target_tile.y())
+        .unwrap()
+        .fire_intensity;
+    assert!(
+        fire_with_custom > 0.0,
+        "overheated submodule must ignite tile with custom supports_combustion gas"
+    );
+
+    // Repeat with 20% oxygen (above legacy 15%, below configured 30%): must NOT ignite.
+    {
+        let mut grid = app
+            .world_mut()
+            .get_mut::<ShipInteriorGrid>(ship_ent)
+            .unwrap();
+        for tile in &mut grid.tiles {
+            tile.gases.clear();
+            tile.fire_intensity = 0.0;
+        }
+        grid.get_mut(target_tile.x(), target_tile.y())
+            .unwrap()
+            .set_gas_pct("oxygen", 20.0);
+    }
+    {
+        let mut q = app.world_mut().query::<&mut Submodule>();
+        for mut sub in q.iter_mut(app.world_mut()) {
+            if sub.ship_id == ship_pid && sub.category == SubmoduleCategory::Reactor {
+                sub.thermal.heat = sub.thermal.max_heat;
+                sub.thermal.overheated = true;
+            }
+        }
+    }
+    app.update();
+    let fire_below_cfg_threshold = app
+        .world()
+        .get::<ShipInteriorGrid>(ship_ent)
+        .unwrap()
+        .get(target_tile.x(), target_tile.y())
+        .unwrap()
+        .fire_intensity;
+    assert_eq!(
+        fire_below_cfg_threshold, 0.0,
+        "overheated submodule must not ignite below AtmosphereFireConfig::fire_combustion_min_o2_pct"
+    );
+
+    // Direct unit checks on step_submodule_thermal for non-combustible atmosphere,
+    // combined combustible gases, and `gas_defs: None` fallback.
+    let mut gas_defs = DataRegistry::load_default().unwrap().gases;
+    gas_defs.insert(
+        "fluorine".to_string(),
+        GasDef {
+            id: "fluorine".to_string(),
+            display_name: "Fluorine".to_string(),
+            supports_combustion: true,
+            diffusion_rate_mult: 1.0,
+        },
+    );
+    let make_overheated_sub = || Submodule {
+        def_id: "helios_reactor_m2".to_string(),
+        display_name: "Test Reactor".to_string(),
+        manufacturer_id: "helios_dynamics".to_string(),
+        category: SubmoduleCategory::Reactor,
+        ship_id: ship_pid,
+        grid_pos: GridPos(0, 0),
+        footprint: GridSize {
+            width: 1,
+            height: 1,
+        },
+        power_output_mw: 10.0,
+        power_draw_mw: 0.0,
+        gas_generation: HashMap::new(),
+        gas_scrubbing: HashMap::new(),
+        supports_automation: false,
+        hardpoint_id: None,
+        active: true,
+        health: 100.0,
+        thermal: ThermalState {
+            heat: 100.0,
+            max_heat: 100.0,
+            overheated: true,
+        },
+    };
+    let make_single_tile_grid = |gases: &[(&str, f32)]| {
+        let mut tile = ShipTile {
+            kind: TileKind::Floor,
+            door_open: true,
+            gases: HashMap::new(),
+            fire_intensity: 0.0,
+            power_connected: true,
+            conduit_intact: true,
+            breach_severity: 0.0,
+            deep_scar_level: 0,
+            submodule_id: None,
+        };
+        for &(id, pct) in gases {
+            tile.set_gas_pct(id, pct);
+        }
+        ShipInteriorGrid {
+            width: 1,
+            height: 1,
+            tiles: vec![tile],
+        }
+    };
+    let cfg_15 = AtmosphereFireConfig {
+        fire_combustion_min_o2_pct: 15.0,
+        ..AtmosphereFireConfig::default()
+    };
+
+    // Non-combustible atmosphere (100% nitrogen) must NOT ignite.
+    let mut n2_grid = make_single_tile_grid(&[("nitrogen", 100.0)]);
+    let mut sub = make_overheated_sub();
+    step_submodule_thermal(
+        &mut sub,
+        &mut n2_grid,
+        0.0,
+        1.0,
+        false,
+        0.1,
+        &cfg_15,
+        Some(&gas_defs),
+    );
+    assert_eq!(n2_grid.get(0, 0).unwrap().fire_intensity, 0.0);
+
+    // Combined combustible gases (8% oxygen + 8% fluorine = 16% >= 15%) must ignite.
+    let mut mix_grid = make_single_tile_grid(&[("oxygen", 8.0), ("fluorine", 8.0)]);
+    let mut sub = make_overheated_sub();
+    step_submodule_thermal(
+        &mut sub,
+        &mut mix_grid,
+        0.0,
+        1.0,
+        false,
+        0.1,
+        &cfg_15,
+        Some(&gas_defs),
+    );
+    assert!(mix_grid.get(0, 0).unwrap().fire_intensity > 0.0);
+
+    // `gas_defs: None` falls back to `"oxygen"` against config threshold.
+    let mut fallback_custom_grid = make_single_tile_grid(&[("fluorine", 100.0)]);
+    let mut sub = make_overheated_sub();
+    step_submodule_thermal(
+        &mut sub,
+        &mut fallback_custom_grid,
+        0.0,
+        1.0,
+        false,
+        0.1,
+        &cfg_15,
+        None,
+    );
+    assert_eq!(fallback_custom_grid.get(0, 0).unwrap().fire_intensity, 0.0);
+
+    let mut fallback_o2_grid = make_single_tile_grid(&[("oxygen", 20.0)]);
+    let mut sub = make_overheated_sub();
+    step_submodule_thermal(
+        &mut sub,
+        &mut fallback_o2_grid,
+        0.0,
+        1.0,
+        false,
+        0.1,
+        &cfg_15,
+        None,
+    );
+    assert!(fallback_o2_grid.get(0, 0).unwrap().fire_intensity > 0.0);
+}
+
+#[test]
+fn spawn_ship_shield_synergy_matches_non_hull_reactor() {
+    let mut registry = DataRegistry::load_default().unwrap();
+    let mut hybrid_hull = registry.hull("aegis_mule_mk1").unwrap().clone();
+    hybrid_hull.id = "test_aegis_hybrid_helios".to_string();
+    hybrid_hull.manufacturer_id = "aegis_vanguard".to_string();
+    hybrid_hull.grid_size = GridSize {
+        width: 6,
+        height: 5,
+    };
+    hybrid_hull.layout = vec![
+        "######".to_string(),
+        "#....#".to_string(),
+        "#....#".to_string(),
+        "#....#".to_string(),
+        "######".to_string(),
+    ];
+    hybrid_hull.hardpoints.clear();
+    // List helios_shield_m1 BEFORE helios_reactor_m2 so spawn synergy must consider all
+    // spawned submodules, not just previously processed entries. Include bus_adapter_universal
+    // so FixedUpdate sync also applies the full Helios brand synergy.
+    hybrid_hull.factory_loadout = vec![
+        FactoryLoadoutEntry {
+            submodule_id: "helios_shield_m1".to_string(),
+            grid_pos: GridPos(1, 1),
+            hardpoint_id: None,
+        },
+        FactoryLoadoutEntry {
+            submodule_id: "bus_adapter_universal".to_string(),
+            grid_pos: GridPos(2, 1),
+            hardpoint_id: None,
+        },
+        FactoryLoadoutEntry {
+            submodule_id: "helios_reactor_m2".to_string(),
+            grid_pos: GridPos(3, 1),
+            hardpoint_id: None,
+        },
+    ];
+    registry.hulls.insert(hybrid_hull.id.clone(), hybrid_hull);
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, SimPlugin));
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+        FIXED_STEP_SECS,
+    )));
+    app.insert_resource(SimClock {
+        paused: false,
+        speed_multiplier: 1,
+        total_elapsed_seconds: 0.0,
+    });
+    app.insert_resource(registry.clone());
+
+    let mut id_gen = PersistentIdGenerator::default();
+    let ship_ent = spawn_ship(
+        &mut app.world_mut().commands(),
+        &registry,
+        "test_aegis_hybrid_helios",
+        &mut id_gen,
+    )
+    .expect("hybrid hull spawns cleanly");
+    app.insert_resource(id_gen);
+    app.world_mut().flush();
+
+    let expected_recharge = 12.0 * 1.15;
+    let spawn_shields = app.world().get::<ShieldArcs>(ship_ent).unwrap().clone();
+    assert!(
+        (spawn_shields.recharge_per_sec - expected_recharge).abs() < 1e-4,
+        "expected spawn-time recharge {expected_recharge}, got {}",
+        spawn_shields.recharge_per_sec
+    );
+
+    // After the first FixedUpdate sync, recharge_per_sec must remain identical.
+    app.update();
+    let synced_shields = app.world().get::<ShieldArcs>(ship_ent).unwrap().clone();
+    assert!(
+        (synced_shields.recharge_per_sec - expected_recharge).abs() < 1e-4,
+        "expected synced recharge {expected_recharge}, got {}",
+        synced_shields.recharge_per_sec
     );
 }
