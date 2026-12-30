@@ -1,8 +1,8 @@
 //! Deterministic `FixedUpdate` physical conduit power flood-fill and Life Support coupling.
 
 use crate::components::{
-    DEFAULT_SUBMODULE_MAX_HEAT, PersistentId, ShipHull, ShipInteriorGrid, ShipPowerPolicy,
-    Submodule, SubmoduleCategory, ThermalState,
+    DEFAULT_SUBMODULE_MAX_HEAT, GridPos, GridSize, PersistentId, ShipHull, ShipInteriorGrid,
+    ShipPowerPolicy, Submodule, SubmoduleCategory, ThermalState,
 };
 use crate::resources::{DataRegistry, GasDef, SimClock, SubmoduleDef};
 use crate::systems::atmosphere::{
@@ -12,7 +12,7 @@ use crate::systems::atmosphere::{
 };
 use bevy::prelude::*;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 /// Output and fire-rate multiplier applied when a `Submodule` is overheated (`ADR-007`).
 pub const OVERHEAT_THROTTLE_MULT: f32 = 0.5;
@@ -115,35 +115,295 @@ pub fn submodule_power_state(grid: &ShipInteriorGrid, sub: &Submodule) -> Submod
     SubmodulePowerState::Powered
 }
 
+/// Lightweight runtime diagnostic counters for `power_flood_fill_system`.
+///
+/// Tracks executed BFS recomputations vs. skipped evaluations across ticks.
+/// Never serialized into save snapshots.
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PowerFloodFillStats {
+    /// Number of ship power-budget BFS recomputations executed.
+    pub recompute_count: u64,
+    /// Number of ship evaluations skipped because no power-topology input changed.
+    pub skipped_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SubmodulePowerKey {
+    pid: PersistentId,
+    ship_id: PersistentId,
+    category: SubmoduleCategory,
+    grid_pos: GridPos,
+    footprint: GridSize,
+    active: bool,
+    intact: bool,
+    power_output_bits: u32,
+    power_draw_bits: u32,
+}
+
+impl SubmodulePowerKey {
+    fn from_submodule(pid: PersistentId, sub: &Submodule) -> Self {
+        let output = sanitize_nonneg(sub.power_output_mw);
+        let draw = sanitize_nonneg(sub.power_draw_mw);
+        Self {
+            pid,
+            ship_id: sub.ship_id,
+            category: sub.category,
+            grid_pos: sub.grid_pos,
+            footprint: sub.footprint,
+            active: sub.active,
+            intact: sub.health.is_finite() && sub.health > 0.0,
+            power_output_bits: if output == 0.0 { 0.0_f32 } else { output }.to_bits(),
+            power_draw_bits: if draw == 0.0 { 0.0_f32 } else { draw }.to_bits(),
+        }
+    }
+}
+
+struct ShipPowerCache {
+    ship_pid: Option<PersistentId>,
+    grid_dims: (u16, u16, usize),
+    conduit_bits: Vec<u64>,
+    policy: ShipPowerPolicy,
+    sub_keys: Vec<SubmodulePowerKey>,
+}
+
+/// Internal per-system cache for `power_flood_fill_system` dirty-flag topology tracking.
+///
+/// Reuses scratch buffers so unchanged ticks (including atmosphere, fire, and thermal
+/// mutations on `ShipInteriorGrid`/`Submodule`) perform zero heap allocations.
+#[derive(Default)]
+pub struct PowerFloodFillCache {
+    ships: HashMap<Entity, ShipPowerCache>,
+    scratch_subs: Vec<(Entity, SubmodulePowerKey)>,
+    scratch_dirty_ships: Vec<Entity>,
+    scratch_dirty_pids: Vec<PersistentId>,
+    scratch_policy_removed: HashSet<Entity>,
+    scratch_pid_removed: HashSet<Entity>,
+}
+
+fn fill_conduit_bits(grid: &ShipInteriorGrid, out: &mut Vec<u64>) {
+    let words = grid.tiles.len().div_ceil(64);
+    out.clear();
+    out.resize(words, 0);
+    for (idx, tile) in grid.tiles.iter().enumerate() {
+        if tile.conduit_intact {
+            out[idx / 64] |= 1_u64 << (idx % 64);
+        }
+    }
+}
+
+fn conduit_bits_match(grid: &ShipInteriorGrid, cached: &[u64]) -> bool {
+    if grid.tiles.len().div_ceil(64) != cached.len() {
+        return false;
+    }
+    for (word_idx, chunk) in grid.tiles.chunks(64).enumerate() {
+        let mut word = 0_u64;
+        for (bit_idx, tile) in chunk.iter().enumerate() {
+            if tile.conduit_intact {
+                word |= 1_u64 << bit_idx;
+            }
+        }
+        if word != cached[word_idx] {
+            return false;
+        }
+    }
+    true
+}
+
+fn ship_sub_keys_slice(
+    sorted_subs: &[(Entity, SubmodulePowerKey)],
+    ship_pid: Option<PersistentId>,
+) -> &[(Entity, SubmodulePowerKey)] {
+    let Some(ship_pid) = ship_pid else {
+        return &[];
+    };
+    let start = sorted_subs.partition_point(|(_, k)| k.ship_id.0 < ship_pid.0);
+    let end = start + sorted_subs[start..].partition_point(|(_, k)| k.ship_id.0 == ship_pid.0);
+    &sorted_subs[start..end]
+}
+
+fn sub_keys_match(live: &[(Entity, SubmodulePowerKey)], cached: &[SubmodulePowerKey]) -> bool {
+    live.len() == cached.len() && live.iter().zip(cached).all(|((_, l), c)| l == c)
+}
+
+type PowerShipQueryItem<'a> = (
+    Entity,
+    Option<Ref<'a, PersistentId>>,
+    &'a mut ShipInteriorGrid,
+    Option<Ref<'a, ShipPowerPolicy>>,
+);
+
 /// `FixedUpdate` system computing `ShipTile::power_connected` and per-island MW priority
 /// load-shedding (`Submodule::power_shed`) for every ship grid.
 ///
-/// Writes to `ShipTile::power_connected` and `Submodule::power_shed` are guarded by inequality
-/// checks so steady-state ticks avoid spurious Bevy change detection.
+/// Tracks per-ship power-topology inputs (grid dimensions, `conduit_intact`, `ShipPowerPolicy`,
+/// ship `PersistentId`, and submodule placement/active/alive/MW fields) so unchanged ticks—and
+/// unrelated atmosphere, fire, or thermal updates—skip BFS flood-fill allocations entirely.
+/// Never gates on `SimClock::paused`, so topology edits take effect immediately while paused.
+#[allow(clippy::too_many_arguments)]
 pub fn power_flood_fill_system(
-    mut ships: Query<(
-        Option<&PersistentId>,
-        &mut ShipInteriorGrid,
-        Option<&ShipPowerPolicy>,
-    )>,
-    mut submodules: Query<(&PersistentId, &mut Submodule)>,
+    mut ships: Query<PowerShipQueryItem<'_>>,
+    mut submodules: Query<(Entity, Ref<PersistentId>, &mut Submodule)>,
+    mut removed_ships: RemovedComponents<ShipInteriorGrid>,
+    mut removed_submodules: RemovedComponents<Submodule>,
+    mut removed_policies: RemovedComponents<ShipPowerPolicy>,
+    mut removed_pids: RemovedComponents<PersistentId>,
+    mut cache: Local<PowerFloodFillCache>,
+    mut stats: Option<ResMut<PowerFloodFillStats>>,
 ) {
     let default_policy = ShipPowerPolicy::default();
-    let mut all_subs: Vec<(PersistentId, Mut<'_, Submodule>)> = submodules
-        .iter_mut()
-        .map(|(pid, sub)| (*pid, sub))
-        .collect();
-    all_subs.sort_by_key(|(pid, _)| pid.0);
+    let cache = &mut *cache;
 
-    for (ship_pid, mut grid, policy_opt) in &mut ships {
-        let policy = policy_opt.unwrap_or(&default_policy);
+    // Drain all removal streams unconditionally so buffers never accumulate.
+    for ship_ent in removed_ships.read() {
+        cache.ships.remove(&ship_ent);
+    }
+    let any_sub_removed = removed_submodules.read().count() > 0;
+    cache.scratch_policy_removed.clear();
+    cache.scratch_policy_removed.extend(removed_policies.read());
+    cache.scratch_pid_removed.clear();
+    cache.scratch_pid_removed.extend(removed_pids.read());
+
+    let any_pid_removed = !cache.scratch_pid_removed.is_empty();
+    let any_sub_changed = any_sub_removed
+        || any_pid_removed
+        || submodules
+            .iter_mut()
+            .any(|(_, pid, sub)| pid.is_changed() || sub.is_changed());
+
+    let any_new_or_pid_dirty = ships.iter().any(|(ship_ent, ship_pid_opt, _, _)| {
+        let Some(cached) = cache.ships.get(&ship_ent) else {
+            return true;
+        };
+        if cache.scratch_pid_removed.contains(&ship_ent) {
+            cached.ship_pid.is_some()
+        } else if let Some(pid_ref) = &ship_pid_opt {
+            pid_ref.is_changed() && Some(**pid_ref) != cached.ship_pid
+        } else {
+            false
+        }
+    });
+
+    let subs_snapshot_ready = any_sub_changed || any_new_or_pid_dirty;
+    if subs_snapshot_ready {
+        cache.scratch_subs.clear();
+        for (ent, pid, sub) in &submodules {
+            cache
+                .scratch_subs
+                .push((ent, SubmodulePowerKey::from_submodule(*pid, sub)));
+        }
+        cache
+            .scratch_subs
+            .sort_unstable_by_key(|(ent, k)| (k.ship_id.0, k.pid.0, *ent));
+    }
+
+    cache.scratch_dirty_ships.clear();
+    cache.scratch_dirty_pids.clear();
+    let mut skipped_count = 0_u64;
+
+    for (ship_ent, ship_pid_opt, grid, policy_opt) in &mut ships {
+        let current_pid = ship_pid_opt.as_ref().map(|p| **p);
+        let is_dirty = match cache.ships.get(&ship_ent) {
+            None => true,
+            Some(cached) => {
+                let pid_dirty = if cache.scratch_pid_removed.contains(&ship_ent) {
+                    cached.ship_pid.is_some()
+                } else if let Some(pid_ref) = &ship_pid_opt {
+                    pid_ref.is_changed() && current_pid != cached.ship_pid
+                } else {
+                    false
+                };
+
+                let grid_dirty = grid.is_changed()
+                    && ((grid.width, grid.height, grid.tiles.len()) != cached.grid_dims
+                        || !conduit_bits_match(&grid, &cached.conduit_bits));
+
+                let policy_dirty = if cache.scratch_policy_removed.contains(&ship_ent) {
+                    cached.policy != default_policy
+                } else if let Some(policy_ref) = &policy_opt {
+                    policy_ref.is_changed() && **policy_ref != cached.policy
+                } else {
+                    false
+                };
+
+                let subs_dirty = subs_snapshot_ready
+                    && !sub_keys_match(
+                        ship_sub_keys_slice(&cache.scratch_subs, current_pid),
+                        &cached.sub_keys,
+                    );
+
+                pid_dirty || grid_dirty || policy_dirty || subs_dirty
+            }
+        };
+
+        if is_dirty {
+            cache.scratch_dirty_ships.push(ship_ent);
+            if let Some(pid) = current_pid
+                && !cache.scratch_dirty_pids.contains(&pid)
+            {
+                cache.scratch_dirty_pids.push(pid);
+            }
+        } else {
+            skipped_count += 1;
+        }
+    }
+
+    if cache.scratch_dirty_ships.is_empty() {
+        if let Some(ref mut stats) = stats {
+            stats.skipped_count += skipped_count;
+        }
+        return;
+    }
+
+    let mut all_subs: Vec<(PersistentId, Entity, Mut<'_, Submodule>)> = submodules
+        .iter_mut()
+        .filter(|(_, _, sub)| cache.scratch_dirty_pids.contains(&sub.ship_id))
+        .map(|(ent, pid, sub)| (*pid, ent, sub))
+        .collect();
+    all_subs.sort_by_key(|(pid, ent, _)| (pid.0, *ent));
+
+    let mut recomputed_count = 0_u64;
+    for &ship_ent in &cache.scratch_dirty_ships {
+        let Ok((_, ship_pid_opt, mut grid, policy_opt)) = ships.get_mut(ship_ent) else {
+            continue;
+        };
+        let ship_pid = ship_pid_opt.as_ref().map(|p| **p);
+        let policy = policy_opt.as_deref().unwrap_or(&default_policy);
         let mut ship_subs: Vec<(PersistentId, &mut Submodule)> = all_subs
             .iter_mut()
-            .filter_map(|(pid, sub)| {
-                (ship_pid.copied() == Some(sub.ship_id)).then_some((*pid, sub.as_mut()))
+            .filter_map(|(pid, _, sub)| {
+                (ship_pid == Some(sub.ship_id)).then_some((*pid, sub.as_mut()))
             })
             .collect();
-        recompute_ship_power_budget_mut(&mut grid, ship_pid.copied(), policy, &mut ship_subs);
+        recompute_ship_power_budget_mut(&mut grid, ship_pid, policy, &mut ship_subs);
+
+        let entry = cache
+            .ships
+            .entry(ship_ent)
+            .or_insert_with(|| ShipPowerCache {
+                ship_pid,
+                grid_dims: (0, 0, 0),
+                conduit_bits: Vec::new(),
+                policy: ShipPowerPolicy::default(),
+                sub_keys: Vec::new(),
+            });
+        entry.ship_pid = ship_pid;
+        entry.grid_dims = (grid.width, grid.height, grid.tiles.len());
+        fill_conduit_bits(&grid, &mut entry.conduit_bits);
+        if entry.policy != *policy {
+            entry.policy.clone_from(policy);
+        }
+        if subs_snapshot_ready {
+            let live_subs = ship_sub_keys_slice(&cache.scratch_subs, ship_pid);
+            entry.sub_keys.clear();
+            entry.sub_keys.extend(live_subs.iter().map(|(_, k)| *k));
+        }
+
+        recomputed_count += 1;
+    }
+
+    if let Some(ref mut stats) = stats {
+        stats.recompute_count += recomputed_count;
+        stats.skipped_count += skipped_count;
     }
 }
 

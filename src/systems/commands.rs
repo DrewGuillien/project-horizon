@@ -456,16 +456,69 @@ pub fn apply_door_commands_system(
     }
 }
 
-/// Consumes `DevHazardCommand` messages (`dev-tools`) and applies playtester hazard mutations.
+/// Consumes `DevHazardCommand` messages (`dev-tools`) and applies playtester hazard mutations,
+/// immediately recomputing ship power budgets when a conduit is cut or restored so paused (`0x`)
+/// updates take effect on the same frame.
 #[cfg(feature = "dev-tools")]
 pub fn apply_dev_hazard_commands_system(
     mut commands: MessageReader<DevHazardCommand>,
-    mut grids: Query<&mut ShipInteriorGrid>,
+    mut ships: Query<(
+        Option<&PersistentId>,
+        &mut ShipInteriorGrid,
+        Option<&ShipPowerPolicy>,
+    )>,
+    mut submodules: Query<(&PersistentId, &mut Submodule)>,
 ) {
+    let mut dirty_ships: HashSet<Entity> = HashSet::new();
+
     for cmd in commands.read() {
-        if let Ok(mut grid) = grids.get_mut(cmd.ship_entity) {
-            apply_dev_hazard_action(&mut grid, cmd.tile, &cmd.action);
+        let Ok((_, mut grid, _)) = ships.get_mut(cmd.ship_entity) else {
+            continue;
+        };
+        let conduit_action = matches!(
+            cmd.action,
+            DevHazardAction::ToggleConduit | DevHazardAction::ClearTileHazards
+        );
+        let prev_conduit = conduit_action
+            .then(|| {
+                grid.get(cmd.tile.x(), cmd.tile.y())
+                    .map(|t| t.conduit_intact)
+            })
+            .flatten();
+        if apply_dev_hazard_action(&mut grid, cmd.tile, &cmd.action)
+            && let Some(was_intact) = prev_conduit
+            && grid
+                .get(cmd.tile.x(), cmd.tile.y())
+                .is_some_and(|t| t.conduit_intact != was_intact)
+        {
+            dirty_ships.insert(cmd.ship_entity);
         }
+    }
+
+    if dirty_ships.is_empty() {
+        return;
+    }
+
+    let default_policy = ShipPowerPolicy::default();
+    let mut all_subs: Vec<(PersistentId, Mut<'_, Submodule>)> = submodules
+        .iter_mut()
+        .map(|(pid, sub)| (*pid, sub))
+        .collect();
+    all_subs.sort_by_key(|(pid, _)| pid.0);
+
+    for ship_ent in dirty_ships {
+        let Ok((ship_pid_opt, mut grid, policy_opt)) = ships.get_mut(ship_ent) else {
+            continue;
+        };
+        let ship_pid = ship_pid_opt.copied();
+        let policy = policy_opt.unwrap_or(&default_policy);
+        let mut ship_subs: Vec<(PersistentId, &mut Submodule)> = all_subs
+            .iter_mut()
+            .filter_map(|(pid, sub)| {
+                (ship_pid == Some(sub.ship_id)).then_some((*pid, sub.as_mut()))
+            })
+            .collect();
+        recompute_ship_power_budget(&mut grid, ship_pid, policy, &mut ship_subs);
     }
 }
 
