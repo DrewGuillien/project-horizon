@@ -373,25 +373,12 @@ pub fn spawn_drone(
 }
 
 fn default_tile_for_kind(kind: TileKind) -> ShipTile {
-    let is_pressurized = kind.is_pressurized();
-    let has_conduit = kind.supports_conduit();
-    let door_open = matches!(kind, TileKind::BulkheadDoor);
-    let mut gases = HashMap::new();
-    if is_pressurized {
-        gases.insert("oxygen".to_string(), 100.0);
+    let mut tile = ShipTile::new(kind);
+    tile.door_open = matches!(kind, TileKind::BulkheadDoor);
+    if kind.is_pressurized() {
+        tile.gases.insert("oxygen".to_string(), 100.0);
     }
-
-    ShipTile {
-        kind,
-        door_open,
-        gases,
-        fire_intensity: 0.0,
-        power_connected: false,
-        conduit_intact: has_conduit,
-        breach_severity: 0.0,
-        deep_scar_level: 0,
-        submodule_id: None,
-    }
+    tile
 }
 
 /// Startup system that loads and validates the RON data catalog into `DataRegistry` if absent.

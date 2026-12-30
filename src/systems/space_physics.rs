@@ -7,11 +7,12 @@ use crate::components::{
     DamageProfile, DroneBehavior, FacingMode, GridPos, HardpointMount, HullClass, MountKind,
     PersistentId, Projectile, ShieldArcKind, ShieldArcs, ShipHull, ShipInteriorGrid, SkillType,
     SpaceTransform, SpaceVelocity, Submodule, SubmoduleCategory, TargetDrone, ThrusterSpec,
-    WeaponFiringMode, WeaponHardpointState, WeaponRole, WeaponSpec, WeaponStatusFlags,
+    TileKind, WeaponFiringMode, WeaponHardpointState, WeaponRole, WeaponSpec, WeaponStatusFlags,
 };
-use crate::resources::{DataRegistry, DroneWeaponDef, PersistentIdGenerator, SimClock};
+use crate::resources::{DataRegistry, DroneWeaponDef, GasDef, PersistentIdGenerator, SimClock};
 use crate::systems::atmosphere::{
-    AtmosphereFireConfig, compute_substeps, sanitize_nonneg, valid_grid_dimensions,
+    AtmosphereFireConfig, compute_substeps, is_tile_permeable, sanitize_nonneg, sanitize_pct,
+    tile_oxidizer_pct, valid_grid_dimensions,
 };
 use crate::systems::commands::BezierWaypoint;
 use crate::systems::crew::is_tile_walkable;
@@ -32,6 +33,16 @@ const PD_ORDNANCE_INTERCEPT_RADIUS: f32 = 18.0;
 const DRONE_PATROL_ORBIT_RADIUS: f32 = 160.0;
 const GUNSHIP_ENGAGE_MIN_DIST: f32 = 340.0;
 const GUNSHIP_ENGAGE_MAX_DIST: f32 = 520.0;
+
+const MAX_RAYCAST_STEPS: usize = 4096;
+const ARMOR_CHIP_INTEGRITY_FACTOR: f32 = 0.25;
+const BREACH_ENERGY_SCALE: f32 = 0.025;
+const KINETIC_BREACH_MULT: f32 = 1.0;
+const THERMAL_BREACH_MULT: f32 = 0.75;
+const THERMAL_FIRE_ENERGY_SCALE: f32 = 1.5;
+const KINETIC_FIRE_ENERGY_SCALE: f32 = 0.25;
+const KINETIC_CONDUIT_SEVER_THRESHOLD: f32 = 4.0;
+const THERMAL_CONDUIT_SEVER_THRESHOLD: f32 = 35.0;
 
 const FALLBACK_THRUSTER_SPEC: ThrusterSpec = ThrusterSpec {
     thrust_kn: 400.0,
@@ -1795,6 +1806,353 @@ fn step_drone_flight(
     }
 }
 
+/// Summary of tile, submodule, breach, fire, and conduit effects from a penetrating raycast.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PenetrationReport {
+    pub tiles_hit: Vec<GridPos>,
+    pub submodules_damaged: Vec<PersistentId>,
+    pub remaining_energy: f32,
+    pub total_tile_damage: f32,
+    pub total_submodule_damage: f32,
+    pub breaches_caused: u32,
+    pub fires_ignited: u32,
+    pub conduits_severed: u32,
+}
+
+fn slab_intersect_aabb(
+    origin: [f32; 2],
+    dir: [f32; 2],
+    min_b: [f32; 2],
+    max_b: [f32; 2],
+    t_min_init: f32,
+    t_max_init: f32,
+) -> Option<(f32, f32)> {
+    let mut t_min = t_min_init;
+    let mut t_max = t_max_init;
+    for axis in 0..2 {
+        let o = origin[axis];
+        let d = dir[axis];
+        let lo = min_b[axis];
+        let hi = max_b[axis];
+        if d.abs() <= 1e-8 {
+            if o < lo || o > hi {
+                return None;
+            }
+        } else {
+            let inv_d = 1.0 / d;
+            let mut t1 = (lo - o) * inv_d;
+            let mut t2 = (hi - o) * inv_d;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            t_min = t_min.max(t1);
+            t_max = t_max.min(t2);
+            if t_min > t_max {
+                return None;
+            }
+        }
+    }
+    if t_min.is_finite() && t_max.is_finite() {
+        Some((t_min, t_max))
+    } else {
+        None
+    }
+}
+
+/// Converts a world-space point and direction into ship-local continuous `ShipInteriorGrid`
+/// coordinates (`tile (x, y)` spans `[x, x + 1) x [y, y + 1)`), inverting ship translation and rotation.
+pub fn world_to_grid_ray(
+    world_point: [f64; 2],
+    world_dir: [f32; 2],
+    ship_tf: &SpaceTransform,
+    grid: &ShipInteriorGrid,
+) -> Option<([f32; 2], [f32; 2])> {
+    if valid_grid_dimensions(grid).is_none()
+        || !ship_tf.x.is_finite()
+        || !ship_tf.y.is_finite()
+        || !ship_tf.rotation.is_finite()
+        || !world_point[0].is_finite()
+        || !world_point[1].is_finite()
+        || !world_dir[0].is_finite()
+        || !world_dir[1].is_finite()
+    {
+        return None;
+    }
+
+    let dir_len = (world_dir[0] * world_dir[0] + world_dir[1] * world_dir[1]).sqrt();
+    if !dir_len.is_finite() || dir_len <= 1e-6 {
+        return None;
+    }
+    let ndx = world_dir[0] / dir_len;
+    let ndy = world_dir[1] / dir_len;
+
+    let dx = (world_point[0] - ship_tf.x) as f32;
+    let dy = (world_point[1] - ship_tf.y) as f32;
+    let (sin_r, cos_r) = ship_tf.rotation.sin_cos();
+
+    let lx = dx * cos_r + dy * sin_r;
+    let ly = -dx * sin_r + dy * cos_r;
+    let dlx = ndx * cos_r + ndy * sin_r;
+    let dly = -ndx * sin_r + ndy * cos_r;
+
+    let gx = lx / TILE_WORLD_SIZE + f32::from(grid.width) * 0.5;
+    let gy = f32::from(grid.height) * 0.5 - ly / TILE_WORLD_SIZE;
+    let dgx = dlx;
+    let dgy = -dly;
+
+    if !gx.is_finite() || !gy.is_finite() || !dgx.is_finite() || !dgy.is_finite() {
+        return None;
+    }
+    Some(([gx, gy], [dgx, dgy]))
+}
+
+/// Traverses grid cells along a ray using bounded Amanatides-Woo DDA.
+/// Returns cells in deterministic entry-to-exit order, clamped to `width`/`height` with finite/NaN guards.
+pub fn raycast_grid_cells(
+    origin: [f32; 2],
+    dir: [f32; 2],
+    width: u16,
+    height: u16,
+) -> Vec<GridPos> {
+    if width == 0
+        || height == 0
+        || !origin[0].is_finite()
+        || !origin[1].is_finite()
+        || !dir[0].is_finite()
+        || !dir[1].is_finite()
+    {
+        return Vec::new();
+    }
+
+    let len = (dir[0] * dir[0] + dir[1] * dir[1]).sqrt();
+    if !len.is_finite() || len <= 1e-6 {
+        return Vec::new();
+    }
+    let dx = dir[0] / len;
+    let dy = dir[1] / len;
+
+    let wf = f32::from(width);
+    let hf = f32::from(height);
+    let Some((t_enter, t_exit)) =
+        slab_intersect_aabb(origin, [dx, dy], [0.0, 0.0], [wf, hf], 0.0, f32::INFINITY)
+    else {
+        return Vec::new();
+    };
+
+    let eps = if t_exit > t_enter {
+        1e-4_f32.min((t_exit - t_enter) * 0.25)
+    } else {
+        0.0
+    };
+    let t_start = t_enter + eps;
+    let start_x = origin[0] + dx * t_start;
+    let start_y = origin[1] + dy * t_start;
+
+    let wi = i32::from(width);
+    let hi = i32::from(height);
+    let mut cx = (start_x.floor() as i32).clamp(0, wi - 1);
+    let mut cy = (start_y.floor() as i32).clamp(0, hi - 1);
+
+    let (step_x, mut t_max_x, t_delta_x) = if dx > 1e-7 {
+        let next_bound = (cx + 1) as f32;
+        (1, (next_bound - start_x) / dx, 1.0 / dx)
+    } else if dx < -1e-7 {
+        let next_bound = cx as f32;
+        (-1, (next_bound - start_x) / dx, -1.0 / dx)
+    } else {
+        (0, f32::INFINITY, f32::INFINITY)
+    };
+
+    let (step_y, mut t_max_y, t_delta_y) = if dy > 1e-7 {
+        let next_bound = (cy + 1) as f32;
+        (1, (next_bound - start_y) / dy, 1.0 / dy)
+    } else if dy < -1e-7 {
+        let next_bound = cy as f32;
+        (-1, (next_bound - start_y) / dy, -1.0 / dy)
+    } else {
+        (0, f32::INFINITY, f32::INFINITY)
+    };
+
+    if t_max_x.is_nan() {
+        t_max_x = f32::INFINITY;
+    }
+    if t_max_y.is_nan() {
+        t_max_y = f32::INFINITY;
+    }
+
+    let max_steps = usize::from(width)
+        .saturating_add(usize::from(height))
+        .min(MAX_RAYCAST_STEPS);
+    let mut visited = Vec::with_capacity(max_steps.min(32));
+
+    for _ in 0..max_steps {
+        if cx < 0 || cy < 0 || cx >= wi || cy >= hi {
+            break;
+        }
+        visited.push(GridPos(cx as u16, cy as u16));
+
+        if !t_max_x.is_finite() && !t_max_y.is_finite() {
+            break;
+        }
+        if t_max_x <= t_max_y {
+            if step_x == 0 {
+                break;
+            }
+            cx += step_x;
+            t_max_x += t_delta_x;
+        } else {
+            if step_y == 0 {
+                break;
+            }
+            cy += step_y;
+            t_max_y += t_delta_y;
+        }
+    }
+
+    visited
+}
+
+/// Applies exterior-to-interior projectile penetration across `ShipInteriorGrid` tiles and submodules.
+///
+/// Leaves `deep_scar_level` untouched (deferred to Issue #57).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_projectile_interior_raycast(
+    ship_pid: PersistentId,
+    grid: &mut ShipInteriorGrid,
+    ship_tf: &SpaceTransform,
+    world_impact_point: [f64; 2],
+    world_dir: [f32; 2],
+    penetrating_energy: f32,
+    armor_penetration: f32,
+    damage_profile: DamageProfile,
+    submodules: &mut [(&PersistentId, &mut Submodule)],
+    gas_defs: Option<&HashMap<String, GasDef>>,
+    min_fire_oxidizer_pct: f32,
+) -> PenetrationReport {
+    let mut report = PenetrationReport::default();
+    let mut energy = sanitize_nonneg(penetrating_energy);
+    if energy <= 0.0 {
+        return report;
+    }
+
+    let Some((origin, dir)) = world_to_grid_ray(world_impact_point, world_dir, ship_tf, grid)
+    else {
+        return report;
+    };
+
+    let cells = raycast_grid_cells(origin, dir, grid.width, grid.height);
+    if cells.is_empty() {
+        return report;
+    }
+
+    let pen = if armor_penetration.is_finite() {
+        armor_penetration.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let min_ox = sanitize_pct(min_fire_oxidizer_pct);
+
+    for pos in cells {
+        if energy <= 0.0 {
+            break;
+        }
+        let Some(tile) = grid.get_mut(pos.x(), pos.y()) else {
+            continue;
+        };
+
+        let cur_integrity = sanitize_nonneg(tile.integrity);
+        let max_integrity = sanitize_nonneg(tile.max_integrity);
+        let base_armor = sanitize_nonneg(tile.armor);
+        let integrity_ratio = if max_integrity > 0.0 {
+            (cur_integrity / max_integrity).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let effective_armor = base_armor * integrity_ratio * (1.0 - pen);
+        let absorbed_by_armor = energy.min(effective_armor);
+        let post_armor_energy = (energy - absorbed_by_armor).max(0.0);
+
+        let pass_through_cost = match tile.kind {
+            TileKind::HullWall | TileKind::Hardpoint => 10.0 * (1.0 - pen * 0.60),
+            TileKind::Airlock | TileKind::BulkheadDoor => 10.0 * (1.0 - pen * 0.50),
+            TileKind::Floor | TileKind::Corridor => 8.0 * (1.0 - pen * 0.50),
+        };
+        let tile_damage = post_armor_energy.min(pass_through_cost);
+        let armor_chip = absorbed_by_armor * ARMOR_CHIP_INTEGRITY_FACTOR;
+        let total_loss = tile_damage + armor_chip;
+
+        tile.integrity = (cur_integrity - total_loss).max(0.0);
+        report.tiles_hit.push(pos);
+        report.total_tile_damage += total_loss;
+        energy = (post_armor_energy - tile_damage).max(0.0);
+
+        if post_armor_energy > 0.0 {
+            // Breach severity (clamped 0.0..=1.0).
+            let breach_mult = match damage_profile {
+                DamageProfile::Kinetic => KINETIC_BREACH_MULT,
+                DamageProfile::Thermal => THERMAL_BREACH_MULT,
+            };
+            let prev_breach = if tile.breach_severity.is_finite() {
+                tile.breach_severity.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let breach_delta =
+                (post_armor_energy * BREACH_ENERGY_SCALE * breach_mult).clamp(0.0, 1.0);
+            if breach_delta > 0.0 {
+                tile.breach_severity = (prev_breach + breach_delta).clamp(0.0, 1.0);
+                report.breaches_caused += 1;
+            }
+
+            // Fire ignition (amplified for Thermal, gated on permeable tiles & oxidizer threshold).
+            if is_tile_permeable(tile) && tile_oxidizer_pct(tile, gas_defs) >= min_ox {
+                let fire_scale = match damage_profile {
+                    DamageProfile::Thermal => THERMAL_FIRE_ENERGY_SCALE,
+                    DamageProfile::Kinetic => KINETIC_FIRE_ENERGY_SCALE,
+                };
+                let fire_delta = (post_armor_energy * fire_scale).clamp(0.0, 100.0);
+                if fire_delta > 0.0 {
+                    let prev_fire = sanitize_pct(tile.fire_intensity);
+                    tile.fire_intensity = (prev_fire + fire_delta).clamp(0.0, 100.0);
+                    report.fires_ignited += 1;
+                }
+            }
+
+            // Conduit severing (amplified for Kinetic).
+            if tile.kind.supports_conduit() && tile.conduit_intact {
+                let sever_threshold = match damage_profile {
+                    DamageProfile::Kinetic => KINETIC_CONDUIT_SEVER_THRESHOLD,
+                    DamageProfile::Thermal => THERMAL_CONDUIT_SEVER_THRESHOLD,
+                };
+                if post_armor_energy >= sever_threshold {
+                    tile.conduit_intact = false;
+                    report.conduits_severed += 1;
+                }
+            }
+
+            // Damage installed submodule on traversed tile.
+            if let Some(tile_sub_pid) = tile.submodule_id
+                && tile_damage > 0.0
+                && let Some((_, sub)) = submodules
+                    .iter_mut()
+                    .find(|(pid, s)| s.ship_id == ship_pid && **pid == tile_sub_pid)
+            {
+                let cur_hp = sanitize_nonneg(sub.health);
+                let next_hp = (cur_hp - tile_damage).max(0.0);
+                let applied = cur_hp - next_hp;
+                sub.health = next_hp;
+                report.total_submodule_damage += applied;
+                if !report.submodules_damaged.contains(&tile_sub_pid) {
+                    report.submodules_damaged.push(tile_sub_pid);
+                }
+            }
+        }
+    }
+
+    report.remaining_energy = energy;
+    report
+}
+
 fn segment_intersects_circle(
     p0: [f64; 2],
     p1: [f64; 2],
@@ -1820,22 +2178,9 @@ fn segment_intersects_circle(
     }
 }
 
-fn point_in_ship_obb(
-    point: [f64; 2],
-    ship_tf: &SpaceTransform,
-    half_w: f32,
-    half_h: f32,
-) -> Option<f32> {
-    let dx = (point[0] - ship_tf.x) as f32;
-    let dy = (point[1] - ship_tf.y) as f32;
-    let (sin_r, cos_r) = ship_tf.rotation.sin_cos();
-    let lx = dx * cos_r + dy * sin_r;
-    let ly = -dx * sin_r + dy * cos_r;
-    if lx.abs() <= half_w && ly.abs() <= half_h {
-        Some(ly.atan2(lx))
-    } else {
-        None
-    }
+struct ShipObbHit {
+    world_entry: [f64; 2],
+    local_impact_angle_rad: f32,
 }
 
 fn segment_intersects_ship_obb(
@@ -1843,19 +2188,52 @@ fn segment_intersects_ship_obb(
     p1: [f64; 2],
     ship_tf: &SpaceTransform,
     grid: &ShipInteriorGrid,
-) -> Option<f32> {
-    let half_w = (f32::from(grid.width.max(1)) * TILE_WORLD_SIZE * 0.5).max(24.0);
-    let half_h = (f32::from(grid.height.max(1)) * TILE_WORLD_SIZE * 0.5).max(24.0);
-    for frac in [0.0_f64, 0.25, 0.5, 0.75, 1.0] {
-        let pt = [
-            p0[0] + (p1[0] - p0[0]) * frac,
-            p0[1] + (p1[1] - p0[1]) * frac,
-        ];
-        if let Some(angle) = point_in_ship_obb(pt, ship_tf, half_w, half_h) {
-            return Some(angle);
-        }
+) -> Option<ShipObbHit> {
+    if valid_grid_dimensions(grid).is_none()
+        || !ship_tf.x.is_finite()
+        || !ship_tf.y.is_finite()
+        || !ship_tf.rotation.is_finite()
+        || !p0[0].is_finite()
+        || !p0[1].is_finite()
+        || !p1[0].is_finite()
+        || !p1[1].is_finite()
+    {
+        return None;
     }
-    None
+    let half_w = (f32::from(grid.width) * TILE_WORLD_SIZE * 0.5).max(24.0);
+    let half_h = (f32::from(grid.height) * TILE_WORLD_SIZE * 0.5).max(24.0);
+    let (sin_r, cos_r) = ship_tf.rotation.sin_cos();
+
+    let dx0 = (p0[0] - ship_tf.x) as f32;
+    let dy0 = (p0[1] - ship_tf.y) as f32;
+    let lx0 = dx0 * cos_r + dy0 * sin_r;
+    let ly0 = -dx0 * sin_r + dy0 * cos_r;
+
+    let dx1 = (p1[0] - ship_tf.x) as f32;
+    let dy1 = (p1[1] - ship_tf.y) as f32;
+    let lx1 = dx1 * cos_r + dy1 * sin_r;
+    let ly1 = -dx1 * sin_r + dy1 * cos_r;
+
+    let seg_dir = [lx1 - lx0, ly1 - ly0];
+    let (t_enter, _) = slab_intersect_aabb(
+        [lx0, ly0],
+        seg_dir,
+        [-half_w, -half_h],
+        [half_w, half_h],
+        0.0,
+        1.0,
+    )?;
+    let t_hit = t_enter.clamp(0.0, 1.0);
+    let hit_lx = lx0 + seg_dir[0] * t_hit;
+    let hit_ly = ly0 + seg_dir[1] * t_hit;
+    let world_entry = [
+        p0[0] + (p1[0] - p0[0]) * f64::from(t_hit),
+        p0[1] + (p1[1] - p0[1]) * f64::from(t_hit),
+    ];
+    Some(ShipObbHit {
+        world_entry,
+        local_impact_angle_rad: hit_ly.atan2(hit_lx),
+    })
 }
 
 type ShipRow<'a> = (
@@ -2205,6 +2583,7 @@ fn step_drones_substep(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_projectile_against_targets(
     proj: &mut Projectile,
     p0: [f64; 2],
@@ -2213,6 +2592,8 @@ fn step_projectile_against_targets(
     destroyed_drones: &mut HashSet<Entity>,
     ship_items: &mut [ShipRow<'_>],
     sub_items: &mut [SubmoduleRow<'_>],
+    gas_defs: Option<&HashMap<String, GasDef>>,
+    min_fire_oxidizer_pct: f32,
 ) -> bool {
     for (drone_ent, drone_pid, drone, d_tf, _, d_shields) in drone_items {
         if destroyed_drones.contains(drone_ent)
@@ -2244,12 +2625,12 @@ fn step_projectile_against_targets(
         if hull.current_hull_hp <= 0.0 || **ship_pid == proj.owner_id {
             continue;
         }
-        if let Some(local_ang) = segment_intersects_ship_obb(p0, p1, s_tf, grid) {
+        if let Some(obb_hit) = segment_intersects_ship_obb(p0, p1, s_tf, grid) {
             let hull_dmg = if let Some(s_shields) = s_shields_opt.as_deref_mut() {
                 let (_, hd) = apply_shield_and_hull_damage(
                     s_shields,
                     &mut hull.current_hull_hp,
-                    local_ang,
+                    obb_hit.local_impact_angle_rad,
                     proj.damage,
                     proj.shield_penetration_mult,
                     proj.shield_drain_mult,
@@ -2260,6 +2641,26 @@ fn step_projectile_against_targets(
                 hull.current_hull_hp = (hull.current_hull_hp - dmg).max(0.0);
                 dmg
             };
+            if hull_dmg > 0.0 {
+                let mut ship_subs: Vec<(&PersistentId, &mut Submodule)> = sub_items
+                    .iter_mut()
+                    .filter(|(_, s, _)| s.ship_id == **ship_pid)
+                    .map(|(p, s, _)| (*p, &mut **s))
+                    .collect();
+                apply_projectile_interior_raycast(
+                    **ship_pid,
+                    grid,
+                    s_tf,
+                    obb_hit.world_entry,
+                    [proj.vx, proj.vy],
+                    hull_dmg,
+                    proj.armor_penetration,
+                    proj.damage_profile,
+                    &mut ship_subs,
+                    gas_defs,
+                    min_fire_oxidizer_pct,
+                );
+            }
             if proj.heat_impulse > 0.0 {
                 let heat_scale = if hull_dmg > 0.0 { 1.0 } else { 0.35 };
                 let impulse = proj.heat_impulse * heat_scale;
@@ -2286,6 +2687,8 @@ fn step_projectiles_substep(
     destroyed_drones: &mut HashSet<Entity>,
     ship_items: &mut [ShipRow<'_>],
     sub_items: &mut [SubmoduleRow<'_>],
+    gas_defs: Option<&HashMap<String, GasDef>>,
+    min_fire_oxidizer_pct: f32,
     step_dt: f32,
 ) {
     let mut all_projs: Vec<ActiveProjectile> =
@@ -2371,6 +2774,8 @@ fn step_projectiles_substep(
                 destroyed_drones,
                 ship_items,
                 sub_items,
+                gas_defs,
+                min_fire_oxidizer_pct,
             )
         };
         all_projs[idx].proj = proj;
@@ -2519,6 +2924,8 @@ pub fn space_flight_system(
             &mut destroyed_drones,
             &mut ship_items,
             &mut sub_items,
+            registry.as_deref().map(|r| &r.gases),
+            atmo_cfg.fire_combustion_min_o2_pct,
             step_dt,
         );
     }

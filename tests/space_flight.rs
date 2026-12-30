@@ -818,6 +818,9 @@ fn u16_max_submodule_footprint_bounds_never_panic() {
             breach_severity: 0.0,
             deep_scar_level: 0,
             submodule_id: None,
+            integrity: TileKind::Floor.default_max_integrity(),
+            max_integrity: TileKind::Floor.default_max_integrity(),
+            armor: TileKind::Floor.default_armor(),
         };
         4
     ];

@@ -868,6 +868,9 @@ fn thermal_load_applies_mismatch_penalty_bus_adapter_mitigation_synergy_and_tile
             breach_severity: 0.0,
             deep_scar_level: 0,
             submodule_id: None,
+            integrity: TileKind::Floor.default_max_integrity(),
+            max_integrity: TileKind::Floor.default_max_integrity(),
+            armor: TileKind::Floor.default_armor(),
         };
         ShipInteriorGrid {
             width: w,
@@ -1502,6 +1505,9 @@ fn overheat_ignition_uses_supports_combustion_and_config_threshold() {
             breach_severity: 0.0,
             deep_scar_level: 0,
             submodule_id: None,
+            integrity: TileKind::Floor.default_max_integrity(),
+            max_integrity: TileKind::Floor.default_max_integrity(),
+            armor: TileKind::Floor.default_armor(),
         };
         for &(id, pct) in gases {
             tile.set_gas_pct(id, pct);

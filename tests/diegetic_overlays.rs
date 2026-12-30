@@ -37,6 +37,9 @@ fn sample_tile(kind: TileKind) -> ShipTile {
         breach_severity: 0.0,
         deep_scar_level: 0,
         submodule_id: None,
+        integrity: kind.default_max_integrity(),
+        max_integrity: kind.default_max_integrity(),
+        armor: kind.default_armor(),
     }
 }
 

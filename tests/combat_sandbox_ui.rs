@@ -377,6 +377,9 @@ fn pure_combat_ui_helpers_and_non_color_telemetry() {
         breach_severity: 0.0,
         deep_scar_level: 0,
         submodule_id: Some(PersistentId(11)),
+        integrity: TileKind::Floor.default_max_integrity(),
+        max_integrity: TileKind::Floor.default_max_integrity(),
+        armor: TileKind::Floor.default_armor(),
     };
     let grid = ShipInteriorGrid {
         width: 12,
@@ -1007,6 +1010,9 @@ fn drone_picking_weapons_strip_manning_and_status_badges_end_to_end() {
                         breach_severity: 0.0,
                         deep_scar_level: 0,
                         submodule_id: None,
+                        integrity: TileKind::Floor.default_max_integrity(),
+                        max_integrity: TileKind::Floor.default_max_integrity(),
+                        armor: TileKind::Floor.default_armor(),
                     };
                     16
                 ],

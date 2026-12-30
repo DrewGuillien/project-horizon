@@ -25,6 +25,9 @@ fn bulkhead_door_tile_ron_and_bincode_round_trip() {
         breach_severity: 0.0,
         deep_scar_level: 0,
         submodule_id: Some(PersistentId(42)),
+        integrity: 72.5,
+        max_integrity: 80.0,
+        armor: 5.0,
     };
     tile.set_gas_pct("oxygen", 98.5);
     tile.set_gas_pct("nitrogen", 1.5);
@@ -41,6 +44,9 @@ fn bulkhead_door_tile_ron_and_bincode_round_trip() {
     assert_eq!(decoded_ron.gas_pct("nitrogen"), 1.5);
     assert_eq!(decoded_ron.gas_pct("carbon_dioxide"), 0.0);
     assert_eq!(decoded_ron.submodule_id, Some(PersistentId(42)));
+    assert_eq!(decoded_ron.integrity, 72.5);
+    assert_eq!(decoded_ron.max_integrity, 80.0);
+    assert_eq!(decoded_ron.armor, 5.0);
 
     let bytes = bincode::serde::encode_to_vec(&tile, bincode::config::standard())
         .expect("serialize ShipTile to bincode");
@@ -52,6 +58,9 @@ fn bulkhead_door_tile_ron_and_bincode_round_trip() {
     assert_eq!(decoded_bin.gas_pct("oxygen"), 98.5);
     assert_eq!(decoded_bin.gas_pct("nitrogen"), 1.5);
     assert_eq!(decoded_bin.submodule_id, Some(PersistentId(42)));
+    assert_eq!(decoded_bin.integrity, 72.5);
+    assert_eq!(decoded_bin.max_integrity, 80.0);
+    assert_eq!(decoded_bin.armor, 5.0);
 }
 
 #[test]
@@ -72,6 +81,9 @@ fn legacy_ship_tile_ron_without_door_open_or_gases_uses_defaults() {
     assert!(!decoded.door_open);
     assert!(decoded.gases.is_empty());
     assert_eq!(decoded.gas_pct("oxygen"), 0.0);
+    assert_eq!(decoded.integrity, 100.0);
+    assert_eq!(decoded.max_integrity, 100.0);
+    assert_eq!(decoded.armor, 0.0);
 }
 
 #[test]
