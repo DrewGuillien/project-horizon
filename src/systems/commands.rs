@@ -13,6 +13,8 @@ use crate::components::{Projectile, ShipHull, SubmoduleCategory, TargetDrone, Th
 use crate::resources::{DataRegistry, SimClock, SpeciesDef};
 #[cfg(feature = "dev-tools")]
 use crate::resources::{PersistentIdGenerator, SubmoduleDef};
+#[cfg(feature = "dev-tools")]
+use crate::systems::atmosphere::valid_grid_dimensions;
 use crate::systems::crew::{
     CrewSimConfig, compute_crew_order_path_for_species, resolve_station_target_tile_for_species,
 };
@@ -807,6 +809,24 @@ fn is_free_floor_candidate(
     true
 }
 
+/// Resolves the `SubmoduleDef` used by `DevToggleCrossBrandMismatchCommand` if it produces a
+/// genuine non-exempt cross-brand mismatch on `hull`.
+///
+/// Returns `None` when `registry` is unavailable, `DEV_MISMATCH_SUBMODULE_ID` is missing, its
+/// manufacturer has `cross_brand_penalty_exempt: true`, or it matches `hull.manufacturer_id`.
+#[cfg(feature = "dev-tools")]
+pub fn dev_mismatch_submodule_def<'a>(
+    registry: Option<&'a DataRegistry>,
+    hull: &ShipHull,
+) -> Option<&'a SubmoduleDef> {
+    let registry = registry?;
+    let sub_def = registry.submodule(DEV_MISMATCH_SUBMODULE_ID)?;
+    let is_exempt = registry
+        .manufacturer(&sub_def.manufacturer_id)
+        .is_some_and(|m| m.cross_brand_penalty_exempt);
+    (!is_exempt && sub_def.manufacturer_id != hull.manufacturer_id).then_some(sub_def)
+}
+
 /// Selects a deterministic unoccupied pressurized `Floor` tile for a `1x1` `dev-tools` submodule.
 ///
 /// Prefers `preferred_tile` when free and conduit-intact, then powered/intact/unbreached floor
@@ -816,6 +836,8 @@ pub fn find_free_pressurized_floor_tile(
     grid: &ShipInteriorGrid,
     preferred_tile: Option<GridPos>,
 ) -> Option<GridPos> {
+    let _ = valid_grid_dimensions(grid)?;
+
     if let Some(pos) = preferred_tile
         && is_free_floor_candidate(grid, pos, false, true)
     {
@@ -914,26 +936,17 @@ pub fn apply_dev_toggle_cross_brand_mismatch_commands_system(
             continue;
         }
 
-        let Some(registry) = registry.as_deref() else {
-            warn!("DevToggleCrossBrandMismatchCommand ignored: DataRegistry unavailable");
+        let Some(sub_def) = dev_mismatch_submodule_def(registry.as_deref(), hull) else {
+            if registry.is_none() {
+                warn!("DevToggleCrossBrandMismatchCommand ignored: DataRegistry unavailable");
+            } else {
+                warn!(
+                    "DevToggleCrossBrandMismatchCommand ignored: `{DEV_MISMATCH_SUBMODULE_ID}` does not produce a non-exempt mismatch on hull `{}` (`{}`)",
+                    hull.hull_id, hull.manufacturer_id
+                );
+            }
             continue;
         };
-        let Some(sub_def) = registry.submodule(DEV_MISMATCH_SUBMODULE_ID) else {
-            warn!(
-                "DevToggleCrossBrandMismatchCommand ignored: missing submodule `{DEV_MISMATCH_SUBMODULE_ID}`"
-            );
-            continue;
-        };
-        let is_exempt = registry
-            .manufacturer(&sub_def.manufacturer_id)
-            .is_some_and(|m| m.cross_brand_penalty_exempt);
-        if is_exempt || sub_def.manufacturer_id == hull.manufacturer_id {
-            warn!(
-                "DevToggleCrossBrandMismatchCommand ignored: `{}` does not mismatch hull `{}` (`{}`)",
-                sub_def.id, hull.hull_id, hull.manufacturer_id
-            );
-            continue;
-        }
         let Some(pos) = find_free_pressurized_floor_tile(&grid, cmd.preferred_tile) else {
             warn!(
                 "DevToggleCrossBrandMismatchCommand ignored: no free pressurized floor tile on `{}`",

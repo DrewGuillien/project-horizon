@@ -29,7 +29,8 @@ pub use commands::{
     apply_dev_hazard_action, apply_dev_hazard_commands_system,
     apply_dev_spawn_drone_commands_system, apply_dev_switch_ship_hull_commands_system,
     apply_dev_toggle_bus_adapter_commands_system,
-    apply_dev_toggle_cross_brand_mismatch_commands_system, find_free_pressurized_floor_tile,
+    apply_dev_toggle_cross_brand_mismatch_commands_system, dev_mismatch_submodule_def,
+    find_free_pressurized_floor_tile,
 };
 pub use crew::{
     CrewSimConfig, compute_crew_order_path, compute_crew_order_path_for_species,

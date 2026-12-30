@@ -9,10 +9,10 @@ use crate::components::{
 };
 use crate::resources::{DataRegistry, GasDef};
 use crate::systems::{
-    DEV_MISMATCH_SUBMODULE_ID, DevClearDronesCommand, DevHazardAction, DevHazardCommand,
-    DevSpawnDroneCommand, DevSwitchShipHullCommand, DevTestBusAdapterSubmodule,
-    DevTestMismatchSubmodule, DevToggleBusAdapterCommand, DevToggleCrossBrandMismatchCommand,
-    ToggleDoor, tile_has_conduit, tile_has_door,
+    DevClearDronesCommand, DevHazardAction, DevHazardCommand, DevSpawnDroneCommand,
+    DevSwitchShipHullCommand, DevTestBusAdapterSubmodule, DevTestMismatchSubmodule,
+    DevToggleBusAdapterCommand, DevToggleCrossBrandMismatchCommand, ToggleDoor,
+    dev_mismatch_submodule_def, tile_has_conduit, tile_has_door,
 };
 use crate::ui::hud::hud_palette;
 use crate::ui::overlays::{gas_abbreviation, resolve_tile_and_submodule_telemetry};
@@ -1182,21 +1182,28 @@ pub fn sync_dev_brand_sandbox_system(
             (is_dev_mismatch && sub.ship_id == ship_pid).then_some(sub.grid_pos)
         })
     });
-    let mismatch_can_inject = match (active_hull, catalog.as_deref()) {
-        (Some(hull), Some(reg)) => reg.submodule(DEV_MISMATCH_SUBMODULE_ID).is_some_and(|def| {
-            let is_exempt = reg
-                .manufacturer(&def.manufacturer_id)
-                .is_some_and(|m| m.cross_brand_penalty_exempt);
-            !is_exempt && def.manufacturer_id != hull.manufacturer_id
-        }),
-        (Some(hull), None) => hull.manufacturer_id != "helios_dynamics",
-        _ => false,
-    };
+    let mismatch_def =
+        active_hull.and_then(|hull| dev_mismatch_submodule_def(catalog.as_deref(), hull));
+    let mismatch_can_inject = mismatch_def.is_some();
     let mismatch_applicable = mismatch_pos.is_some() || mismatch_can_inject;
     let mismatch_active = mismatch_pos.is_some();
+    let mismatch_mult_label = mismatch_def.map_or(1.20_f32, |def| {
+        let extra = def.non_matching_penalty.extra_heat_multiplier;
+        if extra.is_finite() && extra > 0.0 {
+            extra
+        } else {
+            1.0
+        }
+    });
     let mismatch_label = match mismatch_pos {
-        Some(pos) => format!("Mismatch 1.20x: Remove @({}, {})", pos.x(), pos.y()),
-        None if mismatch_can_inject => "Mismatch 1.20x: Inject (Helios)".to_string(),
+        Some(pos) => format!(
+            "Mismatch {mismatch_mult_label:.2}x: Remove @({}, {})",
+            pos.x(),
+            pos.y()
+        ),
+        None if mismatch_can_inject => {
+            format!("Mismatch {mismatch_mult_label:.2}x: Inject (Helios)")
+        }
         None => "Mismatch 1.20x (Non-Helios hull)".to_string(),
     };
     for (mut text, mut color) in &mut text_sets.p0() {

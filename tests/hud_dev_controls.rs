@@ -14,7 +14,7 @@ use project_horizon::systems::{
     DEV_BUS_ADAPTER_SUBMODULE_ID, DEV_MISMATCH_SUBMODULE_ID, DevHazardAction, DevHazardCommand,
     DevSwitchShipHullCommand, DevTestBusAdapterSubmodule, DevTestMismatchSubmodule,
     DevToggleBusAdapterCommand, DevToggleCrossBrandMismatchCommand, apply_dev_hazard_action,
-    find_free_pressurized_floor_tile, submodule_thermal_multipliers,
+    dev_mismatch_submodule_def, find_free_pressurized_floor_tile, submodule_thermal_multipliers,
 };
 use project_horizon::systems::{SetSimClock, SimPlugin, ToggleDoor};
 use project_horizon::ui::{
@@ -1901,4 +1901,45 @@ fn factory_hulls_remain_free_of_dev_mismatch_and_bus_adapter_loadouts() {
             .iter()
             .any(|e| e.submodule_id == DEV_BUS_ADAPTER_SUBMODULE_ID)
     );
+}
+
+#[cfg(feature = "dev-tools")]
+#[test]
+fn dev_mismatch_helpers_guard_malformed_grids_and_missing_registry() {
+    let malformed = ShipInteriorGrid {
+        width: u16::MAX,
+        height: u16::MAX,
+        tiles: vec![make_sample_tile(TileKind::Floor, false)],
+    };
+    assert_eq!(find_free_pressurized_floor_tile(&malformed, None), None);
+    assert_eq!(
+        find_free_pressurized_floor_tile(&malformed, Some(GridPos(0, 0))),
+        None
+    );
+
+    let registry = DataRegistry::load_default().expect("starter catalog loads");
+    let aegis_hull = ShipHull {
+        hull_id: "aegis_mule_mk1".to_string(),
+        display_name: "Mule".to_string(),
+        manufacturer_id: "aegis_vanguard".to_string(),
+        hull_class: project_horizon::components::HullClass::LightCourier,
+        base_hull_hp: 450.0,
+        current_hull_hp: 450.0,
+        mass_tons: 180.0,
+        hardpoints: Vec::new(),
+    };
+    let helios_hull = ShipHull {
+        hull_id: "helios_gladius_mk1".to_string(),
+        display_name: "Gladius".to_string(),
+        manufacturer_id: "helios_dynamics".to_string(),
+        hull_class: project_horizon::components::HullClass::Gunship,
+        base_hull_hp: 720.0,
+        current_hull_hp: 720.0,
+        mass_tons: 340.0,
+        hardpoints: Vec::new(),
+    };
+
+    assert!(dev_mismatch_submodule_def(None, &aegis_hull).is_none());
+    assert!(dev_mismatch_submodule_def(Some(&registry), &aegis_hull).is_some());
+    assert!(dev_mismatch_submodule_def(Some(&registry), &helios_hull).is_none());
 }
