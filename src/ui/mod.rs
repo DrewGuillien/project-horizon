@@ -12,6 +12,7 @@ pub mod hud;
 pub mod hull_cutaway;
 pub mod overlays;
 pub mod pause_menu;
+pub mod power_panel;
 pub mod ship_view;
 pub mod space_backdrop;
 pub mod tile_picker;
@@ -128,6 +129,21 @@ pub use pause_menu::{
     PauseMenuState, open_pause_menu, pause_menu_input_system, resume_from_pause_menu,
     spawn_pause_menu_system, sync_pause_menu_system,
 };
+pub use power_panel::{
+    ClearPowerOverridesButton, ClearPowerOverridesText, POWER_PRESET_OPTIONS,
+    PowerCategoriesContainer, PowerCategoryMoveButton, PowerPanelDrawer, PowerPanelHudQueries,
+    PowerPanelRoot, PowerPanelState, PowerPanelToggleButton, PowerPanelToggleText,
+    PowerPresetBadgeText, PowerPresetButton, PowerPresetButtonText, PowerSubmoduleBadge,
+    PowerSubmoduleBadgeText, PowerSubmoduleBreakerButton, PowerSubmoduleBreakerText,
+    PowerSubmoduleLabelText, PowerSubmoduleOverrideButton, PowerSubmoduleOverrideText,
+    PowerSubmoduleRow, PowerSubmodulesContainer, PowerSubmodulesScrollBody, PowerTelemetryBadge,
+    PowerTelemetryCache, PowerTelemetryHeaderSpec, PowerTelemetryText, SubmodulePowerBadgeSpec,
+    compute_power_telemetry, consumer_category_order, format_submodule_mw,
+    next_power_priority_override, normalize_category_order, power_category_label, power_palette,
+    power_panel_input_system, power_preset_label, power_priority_override_label,
+    power_telemetry_header_spec, reorder_category, should_toggle_power_panel,
+    spawn_power_panel_system, submodule_power_badge_spec, sync_power_panel_system,
+};
 pub use ship_view::{
     ConduitState, RenderedShipRegistry, ShipRenderAssets, ShipVisualRoot, StationAlertKind,
     StationBadgeSpec, StationStatusBadgeSpec, StationStatusKind, SubmoduleAimPivot,
@@ -151,8 +167,9 @@ pub use tile_picker::{
 };
 
 use crate::systems::{
-    AssignCrewOrder, ClearBezierFlightPlan, SelectCombatTarget, SetBezierFlightPlan, SetSimClock,
-    SetWeaponFiringMode, SimCommandSet, ToggleDoor,
+    AssignCrewOrder, ClearBezierFlightPlan, SelectCombatTarget, SetBezierFlightPlan,
+    SetPowerPolicy, SetSimClock, SetWeaponFiringMode, SimCommandSet, ToggleDoor,
+    ToggleSubmodulePower,
 };
 #[cfg(feature = "dev-tools")]
 use crate::systems::{
@@ -236,6 +253,15 @@ impl Plugin for UiPlugin {
         {
             app.add_message::<SetWeaponFiringMode>();
         }
+        if !app.world().contains_resource::<Messages<SetPowerPolicy>>() {
+            app.add_message::<SetPowerPolicy>();
+        }
+        if !app
+            .world()
+            .contains_resource::<Messages<ToggleSubmodulePower>>()
+        {
+            app.add_message::<ToggleSubmodulePower>();
+        }
         #[cfg(feature = "dev-tools")]
         if !app
             .world()
@@ -301,6 +327,7 @@ impl Plugin for UiPlugin {
         app.init_resource::<CameraConfig>()
             .init_resource::<CameraRig>()
             .init_resource::<PauseMenuState>()
+            .init_resource::<PowerPanelState>()
             .init_resource::<DiegeticOverlayState>()
             .init_resource::<RenderedShipRegistry>()
             .init_resource::<ShipRenderAssets>()
@@ -324,6 +351,7 @@ impl Plugin for UiPlugin {
                 spawn_main_camera_system,
                 spawn_sim_clock_hud_system,
                 spawn_flight_planner_hud_system,
+                spawn_power_panel_system,
                 spawn_tactical_combat_hud_system,
                 spawn_crew_status_hud_system,
                 spawn_tile_inspector_hud_system,
@@ -342,6 +370,7 @@ impl Plugin for UiPlugin {
                 flight_planner_input_system,
                 combat_target_picking_system,
                 pause_menu_input_system,
+                power_panel_input_system,
                 crew_pointer_picking_system,
                 tile_pointer_picking_system,
                 sim_clock_hotkey_system,
@@ -382,6 +411,7 @@ impl Plugin for UiPlugin {
                 (
                     sync_sim_clock_hud_system,
                     sync_flight_planner_hud_system,
+                    sync_power_panel_system,
                     sync_tactical_combat_hud_system,
                     sync_crew_status_hud_system,
                     sync_tile_inspector_hud_system,
