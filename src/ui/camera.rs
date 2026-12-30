@@ -461,7 +461,7 @@ pub fn camera_input_system(
     for msg in wheel_messages.read() {
         total_scroll_lines += normalize_scroll_lines(msg.unit, msg.y, scale_factor);
     }
-    if total_scroll_lines != 0.0 {
+    if total_scroll_lines != 0.0 && !pointer_blocked_by_hud {
         let old_target = rig.target_scale;
         let new_target = apply_scroll_zoom(
             old_target,
