@@ -4,8 +4,8 @@
 //! `SelectedTileState` immutably and emits `ToggleDoor` / `DevHazardCommand` messages.
 
 use crate::components::{
-    CrewLocation, CrewMember, PersistentId, ShipHull, ShipInteriorGrid, ShipTile, SpaceTransform,
-    Submodule, TargetDrone, WeaponHardpointState,
+    CrewLocation, CrewMember, MAX_DEEP_SCAR_LEVEL, PersistentId, ShipHull, ShipInteriorGrid,
+    ShipTile, SpaceTransform, Submodule, TargetDrone, WeaponHardpointState,
 };
 use crate::resources::{DataRegistry, GasDef};
 use crate::systems::{
@@ -46,6 +46,8 @@ pub enum DevPaletteAction {
     ToggleConduit,
     VentGases,
     ClearHazards,
+    IncrementDeepScar,
+    ClearDeepScar,
 }
 
 /// Result of pressing a playtester tile-action hotkey (`Shift+O`, `Shift+B`, `Shift+F`, `Shift+P`, `Shift+G`, `Shift+V`, `Shift+X`).
@@ -379,6 +381,8 @@ pub fn spawn_dev_tools_palette_system(
                         DevPaletteAction::ClearHazards,
                         "[Shift+X] Clear Tile Hazards",
                     ),
+                    (DevPaletteAction::IncrementDeepScar, "Scar: +1 Level (0->3)"),
+                    (DevPaletteAction::ClearDeepScar, "Scar: Clear (Drydock)"),
                 ] {
                     body.spawn((
                         Button,
@@ -658,6 +662,20 @@ fn emit_palette_action(
                 ship_entity: target.ship_entity,
                 tile: target.pos,
                 action: DevHazardAction::ClearTileHazards,
+            });
+        }
+        DevPaletteAction::IncrementDeepScar => {
+            hazard_writer.write(DevHazardCommand {
+                ship_entity: target.ship_entity,
+                tile: target.pos,
+                action: DevHazardAction::IncrementDeepScar,
+            });
+        }
+        DevPaletteAction::ClearDeepScar => {
+            hazard_writer.write(DevHazardCommand {
+                ship_entity: target.ship_entity,
+                tile: target.pos,
+                action: DevHazardAction::ClearDeepScar,
             });
         }
     }
@@ -1017,6 +1035,10 @@ fn is_action_applicable(action: DevPaletteAction, tile: Option<&ShipTile>) -> bo
         DevPaletteAction::ToggleBreach | DevPaletteAction::ClearHazards => true,
         DevPaletteAction::ToggleFire | DevPaletteAction::VentGases => tile.kind.is_pressurized(),
         DevPaletteAction::ToggleConduit => tile_has_conduit(tile.kind),
+        DevPaletteAction::IncrementDeepScar => tile.clamped_deep_scar_level() < MAX_DEEP_SCAR_LEVEL,
+        DevPaletteAction::ClearDeepScar => {
+            tile.clamped_deep_scar_level() > 0 || tile.scar_stress != 0.0
+        }
     }
 }
 
@@ -1032,7 +1054,8 @@ fn is_action_hazard_active(action: DevPaletteAction, tile: Option<&ShipTile>) ->
         DevPaletteAction::VentGases => {
             tile.kind.is_pressurized() && tile.gases.values().all(|&v| v <= 0.0)
         }
-        DevPaletteAction::ClearHazards => false,
+        DevPaletteAction::ClearHazards | DevPaletteAction::IncrementDeepScar => false,
+        DevPaletteAction::ClearDeepScar => tile.clamped_deep_scar_level() > 0,
     }
 }
 
@@ -1083,6 +1106,24 @@ fn dev_action_label(action: DevPaletteAction, tile: Option<&ShipTile>) -> String
         }
         (DevPaletteAction::VentGases, None) => "[Shift+V] Gases: Vent All (0%)".to_string(),
         (DevPaletteAction::ClearHazards, _) => "[Shift+X] Clear Tile Hazards".to_string(),
+        (DevPaletteAction::IncrementDeepScar, Some(t)) => {
+            let lv = t.clamped_deep_scar_level();
+            if lv >= MAX_DEEP_SCAR_LEVEL {
+                "Scar: +1 [MAX Lv.3]".to_string()
+            } else {
+                format!("Scar: +1 [Lv.{lv} -> Lv.{}]", lv + 1)
+            }
+        }
+        (DevPaletteAction::IncrementDeepScar, None) => "Scar: +1 Level (0->3)".to_string(),
+        (DevPaletteAction::ClearDeepScar, Some(t)) => {
+            let lv = t.clamped_deep_scar_level();
+            if lv > 0 || t.scar_stress != 0.0 {
+                format!("Scar: Clear [Lv.{lv} -> 0]")
+            } else {
+                "Scar: Clear [CLEAN]".to_string()
+            }
+        }
+        (DevPaletteAction::ClearDeepScar, None) => "Scar: Clear (Drydock)".to_string(),
     }
 }
 

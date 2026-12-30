@@ -108,17 +108,18 @@ pub use hull_cutaway::{
 };
 pub use overlays::{
     BREACH_EPICENTER_OFFSET, CRITICAL_O2_THRESHOLD_PCT, DEFAULT_TOXIC_CO2_MAX_SAFE_PCT,
-    DiegeticOverlayState, FIRE_GLYPH_OFFSET, FireIntensityTier, GasHazardTier,
+    DeepScarVisualTier, DiegeticOverlayState, FIRE_GLYPH_OFFSET, FireIntensityTier, GasHazardTier,
     LOW_O2_THRESHOLD_PCT, OxygenVisualTier, PAUSED_VENT_PHASES, SIGNIFICANT_NON_BREATHABLE_PCT,
     TileGasHazardSpec, TileOverlayVisual, VACUUM_O2_THRESHOLD_PCT, VENT_DIRECTIONS,
-    animate_diegetic_overlays_system, classify_fire_tier, classify_gas_hazard,
-    classify_oxygen_tier, effective_weapon_status_flags, find_submodule_on_tile, fire_glyph_scales,
-    format_brand_status_label, format_submodule_telemetry, format_tile_and_submodule_telemetry,
-    format_tile_gases_breakdown, format_tile_telemetry, format_tile_telemetry_with_context,
-    format_tile_telemetry_with_gases, gas_abbreviation, normalized_fire_intensity,
-    normalized_o2_fill, resolve_tile_and_submodule_telemetry, sorted_nonzero_tile_gases,
-    submodule_heat_pct, venting_chevron_pose, weapon_firing_mode_label, weapon_mount_tag,
-    weapon_role_tag,
+    animate_diegetic_overlays_system, classify_deep_scar_tier, classify_fire_tier,
+    classify_gas_hazard, classify_oxygen_tier, deep_scar_penalty_tags,
+    effective_weapon_status_flags, find_submodule_on_tile, fire_glyph_scales,
+    format_brand_status_label, format_deep_scar_telemetry, format_submodule_telemetry,
+    format_tile_and_submodule_telemetry, format_tile_gases_breakdown, format_tile_telemetry,
+    format_tile_telemetry_with_context, format_tile_telemetry_with_gases, gas_abbreviation,
+    normalized_fire_intensity, normalized_o2_fill, resolve_tile_and_submodule_telemetry,
+    sorted_nonzero_tile_gases, submodule_heat_pct, venting_chevron_pose, weapon_firing_mode_label,
+    weapon_mount_tag, weapon_role_tag,
 };
 pub use pause_menu::{
     CursorModeSettingText, DisplayModeSettingText, PauseMenuButton, PauseMenuButtonKind,
