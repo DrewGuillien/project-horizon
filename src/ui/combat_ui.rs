@@ -31,7 +31,7 @@ use crate::ui::overlays::{
 };
 use crate::ui::ship_view::{
     RenderedShipRegistry, ShipRenderAssets, StationAlertKind, TILE_SIZE, classify_station_alert,
-    grid_to_local_center, resolve_ship_world_transform,
+    classify_station_status_badge, grid_to_local_center, resolve_ship_world_transform,
 };
 use crate::ui::tile_picker::{
     HudInputBlocker, HudPointerBlockers, SelectedTileState, primary_cursor_world_2d,
@@ -115,48 +115,12 @@ pub struct WeaponStatusBadgeSpec {
 
 /// Derives the highest-priority non-color-only status badge for a weapon hardpoint.
 pub fn weapon_status_badge(flags: WeaponStatusFlags, overheated: bool) -> WeaponStatusBadgeSpec {
-    if flags.contains(WeaponStatusFlags::NO_POWER) {
-        WeaponStatusBadgeSpec {
-            icon: "[X]",
-            tag: "NO POWER",
-            bg_color: Color::srgba(0.45, 0.14, 0.02, 0.95),
-            border_color: Color::srgb(0.84, 0.37, 0.00),
-        }
-    } else if flags.contains(WeaponStatusFlags::UNMANNED) {
-        WeaponStatusBadgeSpec {
-            icon: "[!]",
-            tag: "UNMANNED",
-            bg_color: Color::srgba(0.38, 0.32, 0.04, 0.95),
-            border_color: Color::srgb(0.94, 0.89, 0.26),
-        }
-    } else if overheated || flags.contains(WeaponStatusFlags::OVERHEATED) {
-        WeaponStatusBadgeSpec {
-            icon: "[^]",
-            tag: "OVERHEAT",
-            bg_color: Color::srgba(0.52, 0.18, 0.02, 0.95),
-            border_color: Color::srgb(0.84, 0.37, 0.00),
-        }
-    } else if flags.contains(WeaponStatusFlags::OUT_OF_ARC) {
-        WeaponStatusBadgeSpec {
-            icon: "[<>]",
-            tag: "OUT OF ARC",
-            bg_color: Color::srgba(0.36, 0.24, 0.04, 0.95),
-            border_color: Color::srgb(0.90, 0.62, 0.00),
-        }
-    } else if flags.contains(WeaponStatusFlags::SLEWING) {
-        WeaponStatusBadgeSpec {
-            icon: "[~]",
-            tag: "SLEWING",
-            bg_color: Color::srgba(0.08, 0.24, 0.36, 0.95),
-            border_color: Color::srgb(0.34, 0.71, 0.91),
-        }
-    } else {
-        WeaponStatusBadgeSpec {
-            icon: "[OK]",
-            tag: "READY",
-            bg_color: Color::srgba(0.00, 0.30, 0.22, 0.92),
-            border_color: Color::srgb(0.00, 0.62, 0.45),
-        }
+    let spec = classify_station_status_badge(flags, overheated, "READY");
+    WeaponStatusBadgeSpec {
+        icon: spec.icon_label,
+        tag: spec.tag,
+        bg_color: spec.bg_color,
+        border_color: spec.border_color,
     }
 }
 
