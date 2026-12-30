@@ -2,9 +2,16 @@
 
 Owned by `lead-art` (`.agents/agents/02-lead-art.md`). Governs visual direction, palette contrast, and unified 2D zoom legibility.
 
-## 1. Unified 2D Zoom Legibility
-- **Tactical Zoom (Exterior View):** Ships must read cleanly by silhouette, corporate manufacturer livery, and hardpoint/thruster telemetry without visual noise.
-- **Interior Cutaway Zoom:** Zooming in smoothly reveals the interior tile grid (`hull_cutaway.wgsl`), rooms, corridors, power conduits, crew positions, and active hazards.
+## 1. Unified 2D Zoom Legibility & Reference Philosophy
+- **Tactical Zoom (Exterior View — Clean Hull Anti-Clutter Rule):** Ships must read cleanly by sculpted silhouette, corporate manufacturer livery, thrusters, exterior weapon mounts/rotating barrels, and hull damage/scars/breach vents without visual noise. **Do not** render interior submodule cutouts, skylights, or custom exterior displays on the hull roof (avoiding *Cosmoteer*-style exterior clutter); all interior submodules remain concealed until cutaway zoom fades the roof away.
+- **Interior Cutaway Zoom:** Zooming in smoothly fades the silhouette-masked exterior roof (`hull_cutaway.wgsl`, matching the true non-rectangular hull outline rather than a rectangular box) to expose the interior tile grid, rooms, corridors, power conduits, crew positions, and active hazards.
+- **Deckplan Philosophy (Manufacturer-Flexible, Anti-"Object Soup"):** Avoid cavernous open-plan layouts with floating submodules (*Shortest Trip to Earth*-style "object soup"). These are guiding design principles rather than rigid validator templates so manufacturers retain distinct layout philosophies (e.g., *Aegis-Vanguard* open-rail corridor arteries vs. *Helios Dynamics* compact armored combat bays):
+  - Vessels read as intentional enclosed spaceships with purposeful rooms/sections linked by dedicated corridors and sealable bulkheads.
+  - Sculpted non-rectangular silhouettes (enabled by exterior `Void` cells in hull grids) replace boxy rectangles.
+- **Cruiser-Scale Readability (*FTL* Clarity, Richer Detail):** Preserve *FTL*-grade instant legibility while scaling up to multi-department cruisers through three consistent cues:
+  1. **Distinct `Corridor` vs. `Floor` Architecture:** Directional ribbed grating, trim, and conduit trenches on `Corridor` tiles clearly separate traffic arteries from room deck plating (`Floor`).
+  2. **Subtle Functional Room Floor Markings:** Low-contrast stencils/inlays (e.g., cargo bay grid, medbay cross inlay, engineering hazard border) convey room purpose without noisy department color stripes.
+  3. **Tight Flush Submodule Fit:** Multi-tile machinery seats cleanly flush against room bulkheads rather than floating in empty open tiles.
 
 ## 2. Corporate Visual Identities
 - **Aegis-Vanguard Industrial:** Standardized industrial plating, clear structural framing, durable utilitarian markings, high conduit redundancy visibility.
@@ -51,14 +58,15 @@ To keep every completed feature runnable in `cargo run` before Vertical Slice po
 | **Phase 5: Persistence & Events (Planned)** | `events.ron`, save/load RON/bincode files, Narrative Event modal UI. | Interior sprite replacement (`tiles/`, `submodules/`, `crew/` per Section 8), final event illustration cards & audio/VFX polish. |
 
 ## 8. Phase 5 Illustrated Sprite Spec & Layering Order
-Before Vertical Slice completion (Phase 5), interior procedural placeholders are replaced with **top-down illustrated 2D industrial sprites** (`64×64` or `128×128` per tile, lowercase `snake_case` PNGs under `assets/sprites/`). Current procedural placeholders remain **untouched** until Phase 5.
+Before Vertical Slice completion (Phase 5), interior procedural placeholders are replaced with **top-down illustrated 2D industrial sprites** locked at **`128×128` per tile** (lowercase `snake_case` PNGs under `assets/sprites/`). Current procedural placeholders remain **untouched** until Phase 5.
 
+- **Detail & Value Target:** Rich top-down industrial detail (rivets, pipes, deck grating, wiring recesses, consoles) kept within a **calm mid/low-contrast value range** so dynamic overlays stay crisp and readable at zoomed-out cutaway distances.
 - **Manufacturer Differentiation:** Ship **bespoke manufacturer-specific sprite variants** for every active catalog manufacturer (*Aegis-Vanguard Industrial*, *Helios Dynamics*, and *Civilian Contractors* utility modules)—do **not** rely on a single runtime-tinted base sprite.
 - **In-Scope Asset Sets:**
-  1. **Interior Structural Tiles (`assets/sprites/tiles/`):** `Floor`, `Corridor`, `HullWall`, `BulkheadDoor` (open/closed), `Airlock`, `Hardpoint`.
-  2. **Submodules (`assets/sprites/submodules/`):** All 11 categories (`Reactor`, `LifeSupport`, `Medbay`, `Helm`, `FireControl`, `Thruster`, `Shield`, `Weapon` fixed breech & turret-well, `CargoBay`, `BusAdapter`, `JumpDrive`). **`Reactor` vs. `Shield` must have unmistakably distinct silhouettes** at both interior and zoomed-out tactical distances (e.g., core containment cell + heat vents for `Reactor` vs. domed emitter coil + directional arc pylons for `Shield`).
+  1. **Interior Structural Tiles (`assets/sprites/tiles/`):** `Floor` (deck plating + optional subtle functional room decals such as cargo grid, medbay cross inlay, engineering hazard border), `Corridor` (distinct directional ribbed grating/conduit trenches), `HullWall`, `BulkheadDoor` (open/closed), `Airlock`, `Hardpoint`.
+  2. **Submodules (`assets/sprites/submodules/`):** All 11 categories (`Reactor`, `LifeSupport`, `Medbay`, `Helm`, `FireControl`, `Thruster`, `Shield`, `Weapon` fixed breech & turret-well, `CargoBay`, `BusAdapter`, `JumpDrive`), designed to seat flush against room bulkheads. **`Reactor` vs. `Shield` must have unmistakably distinct silhouettes** at both interior and zoomed-out tactical distances (e.g., core containment cell + heat vents for `Reactor` vs. domed emitter coil + directional arc pylons for `Shield`).
   3. **Crew Tokens & Portraits (`assets/sprites/crew/`):** Species grid tokens and Selected Crew Dossier portraits (`"human"` active for Vertical Slice, extensible per `species.ron`).
-- **Out of Scope:** Exterior ship roofs and drones remain on their existing Phase 2 track (`ships/`, `drones/`).
+- **Out of Scope:** Bespoke exterior ship roof PNGs and drones remain on their separate track (`ships/`, `drones/`). The `hull_cutaway.wgsl` silhouette-masked roof mesh upgrade is tracked separately from `#71`–`#75`.
 - **Interior Cutaway Layering Order (bottom → top):**
   1. Base structural tile sprite (`assets/sprites/tiles/`).
   2. Power/bus conduit overlays & scorch/field-patch wear.

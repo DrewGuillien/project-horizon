@@ -25,9 +25,12 @@ A long-form ("marathon, not a sprint") spacefaring ship and crew management RPG 
 
 ### 2.1 Ship Architecture & Manufacturer Philosophy
 
-- **Hull Frames vs. Submodules:** Players buy ships either as turnkey factory configurations or as stripped base hulls from shipyards and salvage yards. Each hull defines:
+- **Hull Frames vs. Submodules:** Players buy ships either as turnkey factory configurations or as stripped base hulls from shipyards and salvage yards (not 100% freeform voxel hulls). Each hull defines:
   - Exterior silhouette, armor profile, and exterior hardpoint mounts (weapons with physical `mount_facing_deg`, `max_swivel_arc_deg`, and `allowed_mounts` limits; thrusters; utility pods).
   - Interior tile grid (rooms, corridors, bulkheads, doors, walkable weapon breech/turret-well stations linked to exterior hardpoints via `hardpoint_id`, and physical power/data conduits).
+- **Clean Exterior Hull Presentation & Manufacturer-Flexible Deckplans:**
+  - In zoomed-out exterior tactical view, the hull roof shows **only** exterior armor plating, corporate livery, thrusters, exterior weapon mounts/rotating barrels, and hull damage/scars/breach vents. All interior submodules remain hidden beneath the roof until cutaway zoom reveals them—no custom exterior submodule windows or noisy displays.
+  - Interior deckplans follow design principles rather than rigid validator templates so manufacturers retain distinct layout philosophies (*Aegis-Vanguard* open-rail corridor utility vs. *Helios Dynamics* tight armored combat bays): ships read as intentional enclosed vessels with purposeful rooms/sections connected by corridors and bulkheads, sculpted non-rectangular outlines (via exterior void cells), and minimal dead "object soup" open space.
 - **Corporate Manufacturers & Specialization (No Hard Build Silos):** Corporations specialize in specific hull classes and submodule categories rather than manufacturing every product line, while generic **Civilian/Independent Contractors** supply baseline utility gear (such as basic Medbay autodocs, standard cargo racks, and universal adapters):
   - *Aegis-Vanguard Industrial:* Specializes in rugged Courier and Freighter hulls, standard Reactors, Life Support, and Cargo Bays. Standardized open-rail architecture with generous conduit redundancy and zero cross-brand penalties.
   - *Helios Dynamics:* Specializes in Gunship hulls, high-output Plasma Reactors, Thrusters, Shields, and Weapons. Pairing Helios reactors with Helios thrusters/weapons yields +15% thermal/power efficiency, whereas mixing third-party submodules requires installing bulky **Bus Adapter Modules** or accepting heat buildup.
@@ -40,7 +43,7 @@ A long-form ("marathon, not a sprint") spacefaring ship and crew management RPG 
 
 ### 2.2 Ship Interior Simulation (Tile-Level Physics)
 
-- **Unified 2D Space & Seamless Zoom:** Combat and flight take place on a single continuous 2D tactical plane. Zooming in smoothly fades the exterior roof layer via shader to expose the interior tile grid and crew movement in real time.
+- **Unified 2D Space & Seamless Zoom:** Combat and flight take place on a single continuous 2D tactical plane. Zooming in smoothly fades the silhouette-masked exterior roof layer (`hull_cutaway.wgsl`, following the true non-rectangular hull outline) to expose the interior tile grid and crew movement in real time.
 - **Per-Tile Multi-Gas Atmosphere & Fire:**
   - Every interior tile tracks a data-driven **Gas Mixture** (`gases: HashMap<String, f32>` keyed by `assets/data/gases.ron` IDs, `0.0–100.0%`), `temperature`, and `fire_intensity`.
   - Fire combustion checks gases flagged `supports_combustion` (e.g., `"oxygen"`). Hull breaches vent all gases proportionally into vacuum; closed `BulkheadDoor` and `Airlock` tiles isolate compromised sections across all gas types.
@@ -134,8 +137,8 @@ horizon_game/
 │   ├── sprites/                # Phase 2 placeholder .png hulls/drones -> Phase 5 illustrated tiles/submodules/crew
 │   │   ├── ships/
 │   │   ├── drones/
-│   │   ├── tiles/              # Phase 5 bespoke manufacturer interior structural tiles (64x64-128x128)
-│   │   ├── submodules/         # Phase 5 bespoke manufacturer submodule sprites (64x64-128x128)
+│   │   ├── tiles/              # Phase 5 bespoke manufacturer interior structural tiles (128x128)
+│   │   ├── submodules/         # Phase 5 bespoke manufacturer submodule sprites (128x128)
 │   │   └── crew/               # Phase 5 species grid tokens & Selected Crew Dossier portraits
 │   └── shaders/
 │       └── hull_cutaway.wgsl
@@ -428,14 +431,14 @@ pub struct CourierPacket {
 - Finalize `serde` save/load snapshots preserving every tile scar, crew relationship/mentorship tree, market stockpile, and world flag.
 - Wire up the RON event deck (`events.ron`) to react dynamically to market cornering, faction standing, and crew composition.
 - Balance economy curves, O2 drain rates, and drydock scar repair costs across a multi-hour test playthrough.
-- Replace procedural interior tiles (`Floor`, `Corridor`, `HullWall`, `BulkheadDoor` open/closed, `Airlock`, `Hardpoint`), all 11 submodule categories (`Reactor`, `LifeSupport`, `Medbay`, `Helm`, `FireControl`, `Thruster`, `Shield`, `Weapon` fixed breech & turret-well, `CargoBay`, `BusAdapter`, `JumpDrive`), and crew species tokens/portraits with top-down illustrated 2D industrial sprites (`64x64`–`128x128` per tile) featuring **bespoke manufacturer-specific variants** for active catalog manufacturers (*Aegis-Vanguard*, *Helios Dynamics*, *Civilian Contractors*), layered beneath dynamic procedural overlays for gases, fires, conduits, selection brackets, hover nameplates, Deep Scars, and rotating turret barrels.
+- Replace procedural interior tiles (`Floor`, `Corridor`, `HullWall`, `BulkheadDoor` open/closed, `Airlock`, `Hardpoint`), all 11 submodule categories (`Reactor`, `LifeSupport`, `Medbay`, `Helm`, `FireControl`, `Thruster`, `Shield`, `Weapon` fixed breech & turret-well, `CargoBay`, `BusAdapter`, `JumpDrive`), and crew species tokens/portraits with top-down illustrated 2D industrial sprites (`128x128` per tile, calm mid/low-contrast value range) featuring **bespoke manufacturer-specific variants** for active catalog manufacturers (*Aegis-Vanguard*, *Helios Dynamics*, *Civilian Contractors*), distinct `Corridor` vs. `Floor` textures, subtle functional room floor markings/decals, and tight flush submodule-to-room fit, layered beneath dynamic procedural overlays for gases, fires, conduits, selection brackets, hover nameplates, Deep Scars, and rotating turret barrels.
 
 ### 5.2 Runnable Milestones & Minimum Placeholder Asset Pipeline
 
 To allow hands-on testing via `cargo run` before the full Vertical Slice is complete, each completed gameplay milestone pairs authoritative simulation with minimum required `.ron` data, procedural overlays, and placeholder `.png` sprites:
 
 - **Compile-Safe Incremental Milestones:** ECS PRs introducing enum variants matched by `src/ui/` (e.g., `SubmoduleCategory::Helm`, `CrewOrder::ManStation`) must include minimal placeholder match arms so `UiPlugin` compiles and runs continuously between PRs.
-- **Phase 2 Placeholder `.png` Sprites (`assets/sprites/`):** Lightweight box/geometric `.png` sprites (`ships/aegis_mule_mk1.png`, `ships/helios_gladius_mk1.png`, `drones/drone_stationary_target.png`, `drones/drone_patrol_turret.png`, `drones/drone_hostile_gunship.png`) exercise Bevy `AssetServer` sprite loading and case-sensitive `snake_case` path validation early. Current procedural interior tile, submodule, and crew placeholders remain untouched through Phases 2–4 and are replaced by bespoke manufacturer-specific illustrated 2D sprites (`64x64`–`128x128`) in Phase 5 before Vertical Slice completion.
+- **Phase 2 Placeholder `.png` Sprites (`assets/sprites/`):** Lightweight box/geometric `.png` sprites (`ships/aegis_mule_mk1.png`, `ships/helios_gladius_mk1.png`, `drones/drone_stationary_target.png`, `drones/drone_patrol_turret.png`, `drones/drone_hostile_gunship.png`) exercise Bevy `AssetServer` sprite loading and case-sensitive `snake_case` path validation early. Current procedural interior tile, submodule, and crew placeholders remain untouched through Phases 2–4 and are replaced by bespoke manufacturer-specific illustrated 2D sprites (`128x128`) in Phase 5 before Vertical Slice completion.
 - **Decoupled Runnable Checkpoints:**
   1. *Phase 1 Multi-Species / Multi-Gas:* Runnable once species/gas UI & `dev-tools` gas injection land (`#26` → `#27`).
   2. *Phase 2 Ship Flight & Bezier Navigation:* Ship flight controls (`#33`) become interactively runnable upon completion of the full Tactical Space View & Bezier Planner (`#35`), including a starfield/spatial reference backdrop, camera-follow toggle, `CrewOrder::ManStation` ordering, placeholder hull sprites, and `dev-tools` hull switcher (`aegis_mule_mk1` / `helios_gladius_mk1`).
