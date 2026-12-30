@@ -63,12 +63,12 @@ impl Default for SpaceFlightConfig {
     fn default() -> Self {
         Self {
             max_substep_secs: 1.0 / 32.0,
-            thrust_accel_scale: 50.0,
-            torque_accel_scale: 2.0,
+            thrust_accel_scale: 130.0,
+            torque_accel_scale: 4.0,
             idle_linear_damping: 2.5,
             idle_angular_damping: 4.5,
-            max_linear_speed: 450.0,
-            max_angular_speed: 4.0,
+            max_linear_speed: 900.0,
+            max_angular_speed: 6.0,
             waypoint_arrival_radius: 16.0,
             default_cruise_speed: 140.0,
         }
@@ -495,6 +495,28 @@ pub fn enforce_c1_continuity_on_segments(
     current_rotation: f32,
     segments: &[BezierSegment],
 ) -> Vec<BezierSegment> {
+    enforce_c1_continuity_on_segments_with_options(
+        start_pos,
+        current_vel,
+        current_rotation,
+        segments,
+        false,
+        false,
+    )
+}
+
+/// Enforces `C1` entry and joint continuity on explicit `BezierSegment`s, optionally:
+/// - `decouple_first_joint`: leaves `segments[1].c1` untouched when `segments[0].c2` is locked (#69).
+/// - `preserve_handle_lengths`: enforces collinear `G1` tangent direction across joints while
+///   preserving independent forward/backward handle lengths (e.g., accel-scaled buildup handles).
+pub fn enforce_c1_continuity_on_segments_with_options(
+    start_pos: [f32; 2],
+    current_vel: [f32; 2],
+    current_rotation: f32,
+    segments: &[BezierSegment],
+    decouple_first_joint: bool,
+    preserve_handle_lengths: bool,
+) -> Vec<BezierSegment> {
     if segments.is_empty() {
         return Vec::new();
     }
@@ -532,9 +554,25 @@ pub fn enforce_c1_continuity_on_segments(
     for i in 0..out.len().saturating_sub(1) {
         let joint = out[i].p1;
         out[i + 1].p0 = joint;
+        if decouple_first_joint && i == 0 {
+            continue;
+        }
         let out_vec = [joint[0] - out[i].c2[0], joint[1] - out[i].c2[1]];
-        if vec_len(out_vec) > 1e-4 {
-            out[i + 1].c1 = [joint[0] + out_vec[0], joint[1] + out_vec[1]];
+        let out_len = vec_len(out_vec);
+        if out_len > 1e-4 {
+            if preserve_handle_lengths {
+                let dir = [out_vec[0] / out_len, out_vec[1] / out_len];
+                let existing_next_len =
+                    vec_len([out[i + 1].c1[0] - joint[0], out[i + 1].c1[1] - joint[1]]);
+                let h_next = if existing_next_len > 1e-2 {
+                    existing_next_len
+                } else {
+                    out_len
+                };
+                out[i + 1].c1 = [joint[0] + dir[0] * h_next, joint[1] + dir[1] * h_next];
+            } else {
+                out[i + 1].c1 = [joint[0] + out_vec[0], joint[1] + out_vec[1]];
+            }
         }
     }
 
@@ -582,14 +620,86 @@ fn steer_rotation(
     (next_rot, next_omega)
 }
 
+/// Evaluates the signed-magnitude-free curvature `|r' x r''| / |r'|^3` (1/world units)
+/// of a cubic `BezierSegment` at `t` in `[0.0, 1.0]`. Returns `0.0` for degenerate/non-finite cases.
+pub fn bezier_curvature_at(seg: &BezierSegment, t: f32) -> f32 {
+    let t = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        return 0.0;
+    };
+    let d1 = seg.derivative(t);
+    let speed_sq = d1[0] * d1[0] + d1[1] * d1[1];
+    if !speed_sq.is_finite() || speed_sq < 1e-3 {
+        return 0.0;
+    }
+    let u = 1.0 - t;
+    let d2x = 6.0 * u * (seg.c2[0] - 2.0 * seg.c1[0] + seg.p0[0])
+        + 6.0 * t * (seg.p1[0] - 2.0 * seg.c2[0] + seg.c1[0]);
+    let d2y = 6.0 * u * (seg.c2[1] - 2.0 * seg.c1[1] + seg.p0[1])
+        + 6.0 * t * (seg.p1[1] - 2.0 * seg.c2[1] + seg.c1[1]);
+    let cross = (d1[0] * d2y - d1[1] * d2x).abs();
+    let denom = speed_sq * speed_sq.sqrt();
+    let k = cross / denom;
+    if k.is_finite() { k.max(0.0) } else { 0.0 }
+}
+
+/// Samples peak curvature across a sub-range `[t_start, t_end]` of a cubic `BezierSegment`.
+pub fn bezier_max_curvature_in_range(
+    seg: &BezierSegment,
+    t_start: f32,
+    t_end: f32,
+    samples: usize,
+) -> f32 {
+    let lo = if t_start.is_finite() {
+        t_start.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let hi = if t_end.is_finite() {
+        t_end.clamp(lo, 1.0)
+    } else {
+        1.0
+    };
+    let steps = samples.max(4);
+    let mut peak = 0.0_f32;
+    for i in 0..=steps {
+        let frac = i as f32 / steps as f32;
+        let t = lo + (hi - lo) * frac;
+        let k = bezier_curvature_at(seg, t);
+        if k > peak {
+            peak = k;
+        }
+    }
+    peak
+}
+
+/// Samples peak curvature across a cubic `BezierSegment` using `samples.max(4)` intervals.
+pub fn bezier_max_curvature(seg: &BezierSegment, samples: usize) -> f32 {
+    bezier_max_curvature_in_range(seg, 0.0, 1.0, samples)
+}
+
+/// Computes the maximum flyable speed `sqrt(lateral_accel / curvature)` clamped to `max_speed`.
+pub fn max_turn_speed_for_curvature(curvature: f32, lateral_accel: f32, max_speed: f32) -> f32 {
+    let cap = sanitize_nonneg(max_speed);
+    if !curvature.is_finite() || curvature <= 1e-4 {
+        return cap;
+    }
+    if !lateral_accel.is_finite() || lateral_accel <= 0.0 {
+        return 0.0;
+    }
+    let v = (lateral_accel / curvature).sqrt();
+    if v.is_finite() { v.min(cap) } else { cap }
+}
+
 fn find_nearest_segment_t(seg: &BezierSegment, pos: [f32; 2], start_t: f32) -> f32 {
     let t0 = if start_t.is_finite() {
         start_t.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let t1 = (t0 + 0.25).min(1.0);
-    const SAMPLES: u16 = 16;
+    let t1 = (t0 + 0.50).min(1.0);
+    const SAMPLES: u16 = 24;
     let mut best_t = t0;
     let mut best_dist_sq = f32::INFINITY;
     for i in 0..=SAMPLES {
@@ -654,7 +764,12 @@ fn step_idle_damping(
     integrate_pose(transform, velocity, dt_secs);
 }
 
-fn advance_flight_plan_cursor(plan: &mut BezierFlightPlan, pos: [f32; 2], arrival_radius: f32) {
+fn advance_flight_plan_cursor(
+    plan: &mut BezierFlightPlan,
+    pos: [f32; 2],
+    cur_speed: f32,
+    arrival_radius: f32,
+) {
     loop {
         let idx = usize::from(plan.active_segment);
         let Some(seg) = plan.segments.get(idx) else {
@@ -663,7 +778,14 @@ fn advance_flight_plan_cursor(plan: &mut BezierFlightPlan, pos: [f32; 2], arriva
         };
         plan.segment_t = find_nearest_segment_t(seg, pos, plan.segment_t);
         let dist_to_p1 = vec_len([seg.p1[0] - pos[0], seg.p1[1] - pos[1]]);
-        if (dist_to_p1 <= arrival_radius && plan.segment_t >= 0.7) || plan.segment_t >= 0.995 {
+        let is_fly_through = seg.target_speed > 0.0 && idx + 1 < plan.segments.len();
+        let switch_radius = if is_fly_through {
+            arrival_radius.max((cur_speed * 0.14).clamp(16.0, 90.0))
+        } else {
+            arrival_radius
+        };
+        let t_switch = if is_fly_through { 0.92 } else { 0.995 };
+        if (dist_to_p1 <= switch_radius && plan.segment_t >= 0.7) || plan.segment_t >= t_switch {
             if idx + 1 >= plan.segments.len() {
                 plan.clear();
                 break;
@@ -748,7 +870,8 @@ pub fn step_ship_space_flight(
 
     let arrival_radius = sanitize_nonneg(config.waypoint_arrival_radius).max(2.0);
     let pos = [transform.x as f32, transform.y as f32];
-    advance_flight_plan_cursor(plan, pos, arrival_radius);
+    let pre_speed = vec_len([velocity.vx, velocity.vy]);
+    advance_flight_plan_cursor(plan, pos, pre_speed, arrival_radius);
 
     if !plan.is_active() {
         integrate_pose(transform, velocity, dt_secs);
@@ -759,8 +882,10 @@ pub fn step_ship_space_flight(
     let seg = plan.segments[idx];
     let seg_len = seg.approx_arc_length(12).max(1.0);
     let cur_speed = vec_len([velocity.vx, velocity.vy]);
-    let look_dist = (cur_speed * 0.4 + 28.0).clamp(24.0, 120.0);
-    let t_look = (plan.segment_t + (look_dist / seg_len).clamp(0.06, 0.40)).min(1.0);
+    let nearest_pos = seg.evaluate(plan.segment_t);
+    let cross_track = vec_len([nearest_pos[0] - pos[0], nearest_pos[1] - pos[1]]);
+    let look_dist = (cur_speed * 0.65 + 48.0 + cross_track * 0.9).clamp(36.0, seg_len.max(36.0));
+    let t_look = (plan.segment_t + (look_dist / seg_len).clamp(0.08, 0.65)).min(1.0);
     let target_pos = seg.evaluate(t_look);
     let to_target = [target_pos[0] - pos[0], target_pos[1] - pos[1]];
     let tangent_dir = normalize_or(
@@ -770,24 +895,43 @@ pub fn step_ship_space_flight(
     let move_dir = normalize_or(to_target, tangent_dir);
 
     let dist_to_p1 = vec_len([seg.p1[0] - pos[0], seg.p1[1] - pos[1]]);
+    let a_brake = (eff_linear_accel * 0.90).max(1.0);
+    let a_curve = (eff_linear_accel * 1.10).max(1.0);
+    let local_k = bezier_curvature_at(&seg, plan.segment_t)
+        .max(bezier_curvature_at(&seg, (plan.segment_t + t_look) * 0.5))
+        .max(bezier_curvature_at(&seg, t_look));
+    let v_curve = max_turn_speed_for_curvature(local_k, a_curve, max_speed).max(40.0);
+
     let seg_target_speed = sanitize_nonneg(seg.target_speed);
     let desired_speed = if seg_target_speed > 0.0 {
+        let end_speed = seg_target_speed.min(max_speed);
         let start_speed = if idx > 0 {
-            let prev_spd = sanitize_nonneg(plan.segments[idx - 1].target_speed);
-            if prev_spd > 0.0 {
-                prev_spd
-            } else {
-                seg_target_speed
-            }
+            sanitize_nonneg(plan.segments[idx - 1].target_speed).min(max_speed)
         } else {
-            seg_target_speed
+            // Starting segment: ramp smoothly from current speed toward end_speed along t_look.
+            cur_speed.min(max_speed)
         };
-        let t = plan.segment_t.clamp(0.0, 1.0);
-        (start_speed + (seg_target_speed - start_speed) * t).min(max_speed)
+        // Constant-acceleration velocity interpolation in normalized segment progress:
+        // v(u) = sqrt(v0^2 + (v1^2 - v0^2) * u).
+        let v_ramp = (start_speed * start_speed
+            + (end_speed * end_speed - start_speed * start_speed) * t_look)
+            .max(0.0)
+            .sqrt();
+        let v_brake = (end_speed * end_speed + 2.0 * a_brake * dist_to_p1).sqrt();
+        let v_goal = if end_speed >= start_speed {
+            v_ramp.max(cur_speed.min(end_speed))
+        } else {
+            v_ramp.min(v_brake)
+        };
+        v_goal.min(v_curve).min(max_speed)
     } else {
-        let cruise = sanitize_nonneg(config.default_cruise_speed).max(20.0);
-        let brake_speed = (2.0 * eff_linear_accel * dist_to_p1).sqrt() * 0.85;
-        brake_speed.min(cruise).min(max_speed)
+        // Stop waypoint: allow farther anchors to accelerate higher before braking smoothly to 0.
+        let dist_peak = (a_brake * seg_len).sqrt();
+        let cruise = sanitize_nonneg(config.default_cruise_speed)
+            .max(dist_peak)
+            .min(max_speed);
+        let brake_speed = (2.0 * a_brake * dist_to_p1).sqrt();
+        brake_speed.min(cruise).min(v_curve).min(max_speed)
     };
 
     let desired_vel = [move_dir[0] * desired_speed, move_dir[1] * desired_speed];
@@ -803,8 +947,10 @@ pub fn step_ship_space_flight(
     transform.x += f64::from(velocity.vx) * f64::from(dt_secs);
     transform.y += f64::from(velocity.vy) * f64::from(dt_secs);
 
+    // Follow the actual intercept/flight vector (`move_dir`) so off-path ships immediately turn
+    // into their recovery arc back onto the spline instead of sliding sideways.
     let desired_rot =
-        resolve_desired_heading(plan.facing_mode, transform, tangent_dir, target_positions);
+        resolve_desired_heading(plan.facing_mode, transform, move_dir, target_positions);
     let (next_rot, next_omega) = steer_rotation(
         transform.rotation,
         velocity.angular_vel,

@@ -1,7 +1,11 @@
 (
-    drag_distance_to_speed_scale: 1.0,
+    drag_distance_to_speed_scale: 2.0,
     drag_deadzone: 12.0,
     handle_length_scale: 1.0,
     min_speed: 0.0,
-    max_speed: 420.0,
+    max_speed: 850.0,
+    incoming_accel_reference: 170.0,
+    min_incoming_handle_ratio: 0.25,
+    max_incoming_handle_ratio: 1.0,
+    agility_limit_factor: 1.15,
 )

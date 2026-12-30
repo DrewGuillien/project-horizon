@@ -6,6 +6,7 @@ pub mod crew_ui;
 pub mod cursor;
 #[cfg(feature = "dev-tools")]
 pub mod dev_tools;
+pub mod flight_pen_tool;
 pub mod flight_planner;
 pub mod hud;
 pub mod hull_cutaway;
@@ -72,17 +73,27 @@ pub use dev_tools::{
     dev_drone_spawn_pose, dev_hotkey_command, dev_tools_hotkey_system,
     spawn_dev_tools_palette_system, sync_dev_tools_palette_system,
 };
+pub use flight_pen_tool::{
+    INCOMING_HANDLE_LOCK_RADIUS, INCOMING_HANDLE_LOCK_T, MIN_AGILITY_SPEED_FLOOR, PenDragState,
+    PenPreviewSpec, build_pen_waypoint_command, build_pen_waypoint_command_with_accel,
+    clamp_control_speed, clamp_speed_and_handle_for_agility, compute_pen_preview_spec,
+    compute_pen_preview_spec_with_accel, effective_agility_accel, incoming_handle_ratio_for_accel,
+    is_incoming_c2_locked, resolve_flight_controls, smooth_incoming_handle_len,
+    spawn_pen_preview_visuals,
+};
 pub use flight_planner::{
-    BezierDragTarget, CameraFollowToggleButton, CameraFollowToggleText, CameraZoomBadgeText,
-    ClearFlightPlanButton, FacingModeToggleButton, FacingModeToggleText, FireControlStatusPill,
-    FireControlStatusText, FlightPlannerHudRoot, FlightPlannerState, FlightRenderAssets,
-    FlightSplineContainer, FlightTelemetryText, FlightVisualsRoot, HelmStationStatusPill,
-    HelmStationStatusText, VelocityGhostRoot, WaypointSpeedButton, WaypointSpeedText,
-    active_trimmed_segments, adjust_waypoint_speed_command, append_waypoint_command,
-    drag_bezier_handle_command, flight_palette, flight_planner_input_system, next_facing_mode,
-    pick_bezier_handle, remove_waypoint_command, spawn_flight_planner_hud_system, speed_pip_count,
-    sync_flight_planner_hud_system, sync_flight_planner_visuals_system, trim_bezier_segment_from_t,
-    velocity_ghost_spec,
+    BezierDragTarget, BezierHandleVisual, CameraFollowToggleButton, CameraFollowToggleText,
+    CameraZoomBadgeText, ClearFlightPlanButton, FacingModeToggleButton, FacingModeToggleText,
+    FireControlStatusPill, FireControlStatusText, FlightPlannerHudRoot, FlightPlannerState,
+    FlightRenderAssets, FlightSplineContainer, FlightTelemetryText, FlightVisualsRoot,
+    HelmStationStatusPill, HelmStationStatusText, PenPreviewContainer, VelocityGhostRoot,
+    WaypointSpeedButton, WaypointSpeedText, active_trimmed_segments, adjust_waypoint_speed_command,
+    append_waypoint_command, drag_bezier_handle_command, drag_bezier_handle_command_with_agility,
+    drag_bezier_handle_command_with_lock, flight_palette, flight_planner_input_system,
+    next_facing_mode, pick_bezier_handle, pick_bezier_handle_with_lifecycle,
+    remove_waypoint_command, spawn_flight_planner_hud_system, speed_pip_count,
+    sync_flight_planner_hud_system, sync_flight_planner_visuals_system, tail_forward_handle_pos,
+    trim_bezier_segment_from_t, velocity_ghost_spec,
 };
 pub use hud::{
     ClockButtonKind, SimClockBadgeSpec, SimClockButton, SimClockButtonLabel, SimClockElapsedText,

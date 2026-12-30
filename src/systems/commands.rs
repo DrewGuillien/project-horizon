@@ -17,7 +17,8 @@ use crate::systems::crew::{
     CrewSimConfig, compute_crew_order_path_for_species, resolve_station_target_tile_for_species,
 };
 use crate::systems::space_physics::{
-    build_c1_bezier_segments_from_waypoints, enforce_c1_continuity_on_segments, is_mannable_station,
+    build_c1_bezier_segments_from_waypoints, enforce_c1_continuity_on_segments_with_options,
+    is_mannable_station,
 };
 #[cfg(feature = "dev-tools")]
 use crate::systems::spawner::{spawn_drone, spawn_ship_with_details, spawn_starter_crew_for_hull};
@@ -77,6 +78,13 @@ pub struct SetBezierFlightPlan {
     pub ship_entity: Entity,
     pub route: BezierRouteSpec,
     pub facing_mode: FacingMode,
+    /// When `true` and using `BezierRouteSpec::Segments`, preserves `segments[1].c1`
+    /// without mirroring it from `segments[0].c2` so a locked incoming handle cannot
+    /// whip the active curve backward when the outgoing handle is edited.
+    pub decouple_first_joint: bool,
+    /// When `true` and using `BezierRouteSpec::Segments`, aligns outgoing `c1` direction
+    /// collinearly (`G1`) while preserving independent forward/backward handle lengths.
+    pub preserve_handle_lengths: bool,
 }
 
 impl SetBezierFlightPlan {
@@ -90,6 +98,8 @@ impl SetBezierFlightPlan {
             ship_entity,
             route: BezierRouteSpec::Waypoints(waypoints),
             facing_mode,
+            decouple_first_joint: false,
+            preserve_handle_lengths: false,
         }
     }
 
@@ -103,6 +113,42 @@ impl SetBezierFlightPlan {
             ship_entity,
             route: BezierRouteSpec::Segments(segments),
             facing_mode,
+            decouple_first_joint: false,
+            preserve_handle_lengths: false,
+        }
+    }
+
+    /// Creates a `SetBezierFlightPlan` command from explicit `BezierSegment`s with
+    /// the joint between `segments[0]` and `segments[1]` decoupled (`segments[1].c1`
+    /// is not overwritten by mirroring `segments[0].c2`).
+    pub fn from_segments_decoupled(
+        ship_entity: Entity,
+        segments: Vec<BezierSegment>,
+        facing_mode: FacingMode,
+    ) -> Self {
+        Self {
+            ship_entity,
+            route: BezierRouteSpec::Segments(segments),
+            facing_mode,
+            decouple_first_joint: true,
+            preserve_handle_lengths: false,
+        }
+    }
+
+    /// Creates a `SetBezierFlightPlan` command with collinear `G1` direction continuity
+    /// and independent forward/backward handle lengths.
+    pub fn from_segments_g1(
+        ship_entity: Entity,
+        segments: Vec<BezierSegment>,
+        facing_mode: FacingMode,
+        decouple_first_joint: bool,
+    ) -> Self {
+        Self {
+            ship_entity,
+            route: BezierRouteSpec::Segments(segments),
+            facing_mode,
+            decouple_first_joint,
+            preserve_handle_lengths: true,
         }
     }
 }
@@ -470,9 +516,14 @@ pub fn apply_set_bezier_flight_plan(
             transform.rotation,
             waypoints,
         ),
-        BezierRouteSpec::Segments(segments) => {
-            enforce_c1_continuity_on_segments(start_pos, current_vel, transform.rotation, segments)
-        }
+        BezierRouteSpec::Segments(segments) => enforce_c1_continuity_on_segments_with_options(
+            start_pos,
+            current_vel,
+            transform.rotation,
+            segments,
+            cmd.decouple_first_joint,
+            cmd.preserve_handle_lengths,
+        ),
     };
 
     plan.facing_mode = cmd.facing_mode;

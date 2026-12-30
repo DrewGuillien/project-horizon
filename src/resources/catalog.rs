@@ -365,6 +365,22 @@ pub struct DroneDef {
     pub sprite_path: Option<String>,
 }
 
+fn default_incoming_accel_reference() -> f32 {
+    170.0
+}
+
+fn default_min_incoming_handle_ratio() -> f32 {
+    0.25
+}
+
+fn default_max_incoming_handle_ratio() -> f32 {
+    1.0
+}
+
+fn default_agility_limit_factor() -> f32 {
+    1.15
+}
+
 /// Pen-tool Bezier steering tuning parameters loaded from `flight_controls.ron` (ADR-010).
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 pub struct FlightControlConfig {
@@ -378,16 +394,32 @@ pub struct FlightControlConfig {
     pub min_speed: f32,
     /// Maximum allowed target waypoint speed clamp (units/s).
     pub max_speed: f32,
+    /// Ship linear acceleration (`u/s^2`) at which incoming buildup handle equals `100%` of the forward handle.
+    #[serde(default = "default_incoming_accel_reference")]
+    pub incoming_accel_reference: f32,
+    /// Minimum incoming (backward) buildup handle length ratio relative to the forward handle.
+    #[serde(default = "default_min_incoming_handle_ratio")]
+    pub min_incoming_handle_ratio: f32,
+    /// Maximum incoming (backward) buildup handle length ratio relative to the forward handle.
+    #[serde(default = "default_max_incoming_handle_ratio")]
+    pub max_incoming_handle_ratio: f32,
+    /// Fraction of ship linear acceleration budgeted to path curvature limits (`0.85` leaves 15% recovery margin).
+    #[serde(default = "default_agility_limit_factor")]
+    pub agility_limit_factor: f32,
 }
 
 impl Default for FlightControlConfig {
     fn default() -> Self {
         Self {
-            drag_distance_to_speed_scale: 1.0,
+            drag_distance_to_speed_scale: 2.0,
             drag_deadzone: 12.0,
             handle_length_scale: 1.0,
             min_speed: 0.0,
-            max_speed: 420.0,
+            max_speed: 850.0,
+            incoming_accel_reference: default_incoming_accel_reference(),
+            min_incoming_handle_ratio: default_min_incoming_handle_ratio(),
+            max_incoming_handle_ratio: default_max_incoming_handle_ratio(),
+            agility_limit_factor: default_agility_limit_factor(),
         }
     }
 }
@@ -416,6 +448,31 @@ pub fn validate_flight_control_config(config: &FlightControlConfig) -> Result<()
     }
     if config.min_speed > config.max_speed {
         return Err(err("min_speed must be <= max_speed".to_string()));
+    }
+    if !validate_positive_finite(config.incoming_accel_reference) {
+        return Err(err(
+            "incoming_accel_reference must be finite and > 0.0".to_string()
+        ));
+    }
+    if !validate_positive_finite(config.min_incoming_handle_ratio) {
+        return Err(err(
+            "min_incoming_handle_ratio must be finite and > 0.0".to_string()
+        ));
+    }
+    if !validate_positive_finite(config.max_incoming_handle_ratio) {
+        return Err(err(
+            "max_incoming_handle_ratio must be finite and > 0.0".to_string()
+        ));
+    }
+    if config.min_incoming_handle_ratio > config.max_incoming_handle_ratio {
+        return Err(err(
+            "min_incoming_handle_ratio must be <= max_incoming_handle_ratio".to_string(),
+        ));
+    }
+    if !validate_positive_finite(config.agility_limit_factor) {
+        return Err(err(
+            "agility_limit_factor must be finite and > 0.0".to_string()
+        ));
     }
     Ok(())
 }

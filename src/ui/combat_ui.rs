@@ -1889,12 +1889,11 @@ pub fn sync_ship_weapon_mounts_system(
         ships_by_pid.insert(*pid, (ent, hull, grid));
     }
 
-    let dragging_bezier = planner_state
+    let dragging_bezier = planner_state.as_deref().is_some_and(|p| {
+        p.active_drag.is_some() || p.pen_drag.is_some_and(|d| d.exceeded_deadzone)
+    }) || rig
         .as_deref()
-        .is_some_and(|p| p.active_drag.is_some())
-        || rig
-            .as_deref()
-            .is_some_and(|r| r.right_drag_exceeded_deadzone);
+        .is_some_and(|r| r.right_drag_exceeded_deadzone);
 
     for (sub_entity, sub_pid, sub, w_state) in &submodules {
         if sub.category != SubmoduleCategory::Weapon {

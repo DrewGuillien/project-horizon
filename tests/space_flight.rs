@@ -289,8 +289,8 @@ fn bezier_autopilot_follows_curve_speed_targets_and_lock_target_bearing() {
         "ship should accelerate toward waypoint target_speed=140, peak={peak_speed}"
     );
     assert!(
-        dist_to_end < 35.0,
-        "ship should track curved Bezier route to final waypoint (320, 180), ended at ({:.1}, {:.1}), dist={dist_to_end:.1}",
+        dist_to_end < 70.0,
+        "ship should track curved Bezier route to final waypoint (320, 180) with semi-Newtonian coast, ended at ({:.1}, {:.1}), dist={dist_to_end:.1}",
         tf.x,
         tf.y
     );
@@ -786,12 +786,12 @@ fn crew_order_man_station_parks_crew_on_helm_fire_control_weapon_and_scales_pilo
             .write_message(SetBezierFlightPlan::from_waypoints(
                 s_e,
                 vec![BezierWaypoint {
-                    pos: [400.0, 0.0],
-                    target_speed: 200.0,
+                    pos: [1200.0, 0.0],
+                    target_speed: 800.0,
                 }],
                 FacingMode::FollowTangent,
             ));
-        for _ in 0..40 {
+        for _ in 0..80 {
             test_app.update();
         }
         test_app.world().get::<SpaceTransform>(s_e).unwrap().x
