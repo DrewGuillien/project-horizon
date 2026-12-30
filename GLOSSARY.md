@@ -3,7 +3,8 @@
 Shared ubiquitous language for *Project Horizon*. Maintained by `exec-producer` (`01a-exec-producer.md`) and updated during `grill-with-docs` and `domain-modeling` sessions.
 
 ## Ship & Hardware
-- **Hull Frame:** Base vessel chassis defining exterior silhouette, armor profile, exterior hardpoint mounts, and the interior `ShipInteriorGrid`.
+- **Hull Frame:** Base vessel chassis defining exterior silhouette (with optional `Exterior Void` cells for non-rectangular outlines), armor profile, exterior hardpoint mounts, and the interior `ShipInteriorGrid`.
+- **Exterior Void Tile (`TileKind::Void`):** Empty non-structural cell inside a hull's bounding `grid_size` rectangle that lies outside the sculpted ship perimeter; ignored by atmosphere, power, crew pathfinding, raycast armor, and the silhouette-masked cutaway roof mesh.
 - **Manufacturer Specialization:** Rule in `manufacturers.ron` specifying which `HullClass` and `SubmoduleCategory` lines a corporation or Civilian Contractor manufactures.
 - **Submodule:** Modular equipment installed onto interior grid tiles (e.g., Reactors, Life Support, Medbay, Thrusters, Shields, Weapons, Cargo Bays, Bus Adapters, Experimental Jump Drives).
 - **Bulkhead Door:** Sealable interior `ShipTile` (`TileKind::BulkheadDoor`) that blocks O2 diffusion, vacuum venting, and fire spread when `door_open` is `false`.
@@ -46,4 +47,4 @@ Shared ubiquitous language for *Project Horizon*. Maintained by `exec-producer` 
 - **CourierPacket:** Delayed cross-system market, bounty, and reputation update carried physically between systems by NPC courier traffic.
 - **PersistentId:** Stable `u64` identifier used across `serde` save/load snapshots instead of ephemeral Bevy `Entity` IDs.
 - **Placeholder Sprite:** Lightweight box/geometric `.png` asset under `assets/sprites/` used during Phase 2+ runnable milestones to exercise `AssetServer` loading and case-sensitive path validation before final `impl-art` sprite sheets replace them in Phase 5.
-- **Manufacturer Sprite Variant:** Bespoke top-down illustrated 2D `.png` sprite (`64x64` or `128x128` per tile, lowercase `snake_case`) authored per active catalog manufacturer (*Aegis-Vanguard Industrial*, *Helios Dynamics*, and *Civilian Contractors*) for interior structural tiles and submodules, replacing Phase 1 procedural placeholders before Vertical Slice completion while keeping dynamic hazard, conduit, selection, and scar overlays procedural.
+- **Manufacturer Sprite Variant:** Bespoke top-down illustrated 2D `.png` sprite (`128x128` per tile, lowercase `snake_case`, calm mid/low-contrast value range) authored per active catalog manufacturer (*Aegis-Vanguard Industrial*, *Helios Dynamics*, and *Civilian Contractors*) for interior structural tiles and submodules, replacing Phase 1 procedural placeholders before Vertical Slice completion while keeping dynamic hazard, conduit, selection, and scar overlays procedural and keeping exterior hull roofs free of submodule cutouts.
