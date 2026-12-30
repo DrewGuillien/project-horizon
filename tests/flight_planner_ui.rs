@@ -859,6 +859,7 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
                         integrity: TileKind::Floor.default_max_integrity(),
                         max_integrity: TileKind::Floor.default_max_integrity(),
                         armor: TileKind::Floor.default_armor(),
+                        scar_stress: 0.0,
                     };
                     16
                 ],

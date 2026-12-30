@@ -43,6 +43,10 @@ pub struct CrewSimConfig {
     pub breach_repair_rate_per_sec: f32,
     /// Progress rate (1 / seconds_needed) for restoring a severed conduit (`conduit_intact = true`).
     pub conduit_repair_rate_per_sec: f32,
+    /// Structural `integrity` points restored per second during `CrewOrder::RepairTile`
+    /// (capped at `ShipTile::effective_max_integrity()`).
+    #[serde(default = "default_integrity_repair_rate")]
+    pub integrity_repair_rate_per_sec: f32,
     /// `fire_intensity` suppressed per second during `CrewOrder::FightFire`.
     pub fire_fight_rate_per_sec: f32,
     /// Extra A* traversal cost added to hazardous (vacuum/fire) tiles when `allow_hazards == true`.
@@ -50,6 +54,10 @@ pub struct CrewSimConfig {
     /// Optional trait ID -> Phase 1 stat modifier table (empty until `traits.ron` lands).
     #[serde(default)]
     pub trait_modifiers: HashMap<String, CrewStatModifiers>,
+}
+
+fn default_integrity_repair_rate() -> f32 {
+    15.0
 }
 
 impl Default for CrewSimConfig {
@@ -65,6 +73,7 @@ impl Default for CrewSimConfig {
             fire_damage_at_max_per_sec: 15.0,
             breach_repair_rate_per_sec: 0.5,
             conduit_repair_rate_per_sec: 0.5,
+            integrity_repair_rate_per_sec: default_integrity_repair_rate(),
             fire_fight_rate_per_sec: 75.0,
             hazard_path_penalty: 50,
             trait_modifiers: HashMap::new(),
@@ -712,15 +721,18 @@ fn step_crew_order(
                     is_tile_walkable(t),
                     sanitize_nonneg(t.breach_severity),
                     t.conduit_intact,
+                    sanitize_nonneg(t.integrity),
+                    t.effective_max_integrity(),
                 )
             }) else {
                 reset_to_idle(member, loc, exertion);
                 return;
             };
-            let (kind, target_walkable, breach_sev, conduit_intact) = tile_info;
+            let (kind, target_walkable, breach_sev, conduit_intact, integrity, eff_max) = tile_info;
             let needs_breach = breach_sev > 0.0;
             let needs_conduit = kind.supports_conduit() && !conduit_intact;
-            if !needs_breach && !needs_conduit {
+            let needs_integrity = integrity < eff_max;
+            if !needs_breach && !needs_conduit && !needs_integrity {
                 reset_to_idle(member, loc, exertion);
                 return;
             }
@@ -741,6 +753,7 @@ fn step_crew_order(
 
             if let Some(tile) = grid.get_mut(x, y) {
                 tile.breach_severity = sanitize_nonneg(tile.breach_severity);
+                let cap = tile.effective_max_integrity();
                 if tile.breach_severity > 0.0 {
                     let rate = sanitize_nonneg(config.breach_repair_rate_per_sec)
                         * modifiers.work_rate_mult;
@@ -754,10 +767,19 @@ fn step_crew_order(
                         tile.conduit_intact = true;
                         loc.work_progress = 0.0;
                     }
+                } else {
+                    let cur = sanitize_nonneg(tile.integrity);
+                    if cur < cap {
+                        let rate = sanitize_nonneg(config.integrity_repair_rate_per_sec)
+                            * modifiers.work_rate_mult;
+                        let next = (cur + rate * dt_secs).min(cap);
+                        tile.integrity = if next >= cap - 1e-4 { cap } else { next };
+                    }
                 }
 
                 let done = tile.breach_severity == 0.0
-                    && (!tile.kind.supports_conduit() || tile.conduit_intact);
+                    && (!tile.kind.supports_conduit() || tile.conduit_intact)
+                    && sanitize_nonneg(tile.integrity) >= cap;
                 if done {
                     reset_to_idle(member, loc, exertion);
                 }

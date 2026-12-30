@@ -380,6 +380,7 @@ fn pure_combat_ui_helpers_and_non_color_telemetry() {
         integrity: TileKind::Floor.default_max_integrity(),
         max_integrity: TileKind::Floor.default_max_integrity(),
         armor: TileKind::Floor.default_armor(),
+        scar_stress: 0.0,
     };
     let grid = ShipInteriorGrid {
         width: 12,
@@ -1013,6 +1014,7 @@ fn drone_picking_weapons_strip_manning_and_status_badges_end_to_end() {
                         integrity: TileKind::Floor.default_max_integrity(),
                         max_integrity: TileKind::Floor.default_max_integrity(),
                         armor: TileKind::Floor.default_armor(),
+                        scar_stress: 0.0,
                     };
                     16
                 ],

@@ -38,15 +38,16 @@ pub use crew::{
 pub use power::{
     OVERHEAT_CLEAR_RATIO, OVERHEAT_FIRE_IGNITION_RATE_PER_SEC, OVERHEAT_THROTTLE_MULT,
     PASSIVE_COOLING_BASE_PER_SEC, PASSIVE_COOLING_PROPORTIONAL_PER_SEC,
-    apply_submodule_heat_impulse, has_powered_bus_adapter,
+    apply_submodule_heat_impulse, compute_ship_power_reliability, has_powered_bus_adapter,
     interior_atmosphere_and_life_support_system, power_flood_fill_system, recompute_ship_power,
     sanitize_thermal_state, step_life_support, step_submodule_thermal,
-    submodule_brand_synergy_multiplier, submodule_thermal_multipliers,
+    submodule_brand_synergy_multiplier, submodule_power_reliability, submodule_thermal_multipliers,
 };
 pub use space_physics::{
     PenetrationReport, ShipStationManning, ShipThrustAuthority, SpaceFlightConfig, TILE_WORLD_SIZE,
-    apply_projectile_interior_raycast, apply_shield_and_hull_damage, bezier_curvature_at,
-    bezier_max_curvature, bezier_max_curvature_in_range, build_c1_bezier_segments_from_waypoints,
+    apply_projectile_interior_raycast, apply_projectile_interior_raycast_with_scar,
+    apply_shield_and_hull_damage, bezier_curvature_at, bezier_max_curvature,
+    bezier_max_curvature_in_range, build_c1_bezier_segments_from_waypoints,
     compute_intercept_lead_angle_rad, compute_ship_thrust_authority,
     effective_weapon_swivel_arc_deg, enforce_c1_continuity_on_segments,
     enforce_c1_continuity_on_segments_with_options, gunnery_reload_multiplier,

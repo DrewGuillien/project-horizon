@@ -1,7 +1,7 @@
 //! Deterministic `FixedUpdate` tile atmosphere (multi-gas diffusion & vacuum venting)
 //! and fire cellular automata for `ShipInteriorGrid`.
 
-use crate::components::{ShipInteriorGrid, ShipTile, TileKind};
+use crate::components::{DEEP_SCAR_GAS_LEAK_RATE_PER_LEVEL, ShipInteriorGrid, ShipTile, TileKind};
 use crate::resources::{DataRegistry, GasDef, SimClock};
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,41 @@ pub struct AtmosphereFireConfig {
     pub fire_spread_rate_per_sec: f32,
     /// Decay rate of fire intensity when below combustion oxygen threshold (intensity / s).
     pub fire_extinguish_rate_per_sec: f32,
+    /// Persistent slow atmospheric leak rate (% total gas / s) per unit `deep_scar_level`.
+    #[serde(default = "default_scar_gas_leak_rate")]
+    pub scar_gas_leak_rate_per_level: f32,
+    /// Minimum `fire_intensity` that accumulates Deep Scar structural stress.
+    #[serde(default = "default_scar_fire_min_intensity")]
+    pub scar_fire_min_intensity: f32,
+    /// Deep Scar stress accumulated per second at `fire_intensity == 100.0`.
+    #[serde(default = "default_scar_fire_stress_rate")]
+    pub scar_fire_stress_rate_per_sec: f32,
+    /// Minimum `breach_severity` that accumulates Deep Scar structural stress.
+    #[serde(default = "default_scar_breach_min_severity")]
+    pub scar_breach_min_severity: f32,
+    /// Deep Scar stress accumulated per second at `breach_severity == 1.0`.
+    #[serde(default = "default_scar_breach_stress_rate")]
+    pub scar_breach_stress_rate_per_sec: f32,
+}
+
+fn default_scar_gas_leak_rate() -> f32 {
+    DEEP_SCAR_GAS_LEAK_RATE_PER_LEVEL
+}
+
+fn default_scar_fire_min_intensity() -> f32 {
+    60.0
+}
+
+fn default_scar_fire_stress_rate() -> f32 {
+    0.25
+}
+
+fn default_scar_breach_min_severity() -> f32 {
+    0.5
+}
+
+fn default_scar_breach_stress_rate() -> f32 {
+    0.20
 }
 
 impl Default for AtmosphereFireConfig {
@@ -45,6 +80,11 @@ impl Default for AtmosphereFireConfig {
             fire_o2_consumption_at_max: 15.0,
             fire_spread_rate_per_sec: 16.0,
             fire_extinguish_rate_per_sec: 45.0,
+            scar_gas_leak_rate_per_level: default_scar_gas_leak_rate(),
+            scar_fire_min_intensity: default_scar_fire_min_intensity(),
+            scar_fire_stress_rate_per_sec: default_scar_fire_stress_rate(),
+            scar_breach_min_severity: default_scar_breach_min_severity(),
+            scar_breach_stress_rate_per_sec: default_scar_breach_stress_rate(),
         }
     }
 }
@@ -192,7 +232,9 @@ pub fn step_atmosphere_and_fire(
 
     diffuse_gases(grid, width, height, &permeable, dt_secs, config, gas_defs);
     vent_breaches(grid, width, height, &permeable, dt_secs, config);
+    vent_deep_scar_leaks(grid, dt_secs, config);
     step_fire(grid, width, height, &permeable, dt_secs, config, gas_defs);
+    step_deep_scar_stress(grid, dt_secs, config);
 }
 
 fn sanitize_tile_gases(tile: &mut ShipTile) {
@@ -460,5 +502,63 @@ fn step_fire(
 
     for (idx, tile) in grid.tiles.iter_mut().enumerate() {
         tile.fire_intensity = next_fire[idx];
+    }
+}
+
+fn vent_deep_scar_leaks(grid: &mut ShipInteriorGrid, dt_secs: f32, config: &AtmosphereFireConfig) {
+    let rate_per_level = sanitize_nonneg(config.scar_gas_leak_rate_per_level);
+    if rate_per_level <= 0.0 {
+        return;
+    }
+    for tile in &mut grid.tiles {
+        if is_structural_sealed(tile.kind) {
+            continue;
+        }
+        let scar_level = tile.clamped_deep_scar_level();
+        if scar_level == 0 {
+            continue;
+        }
+        let mut gas_ids: Vec<String> = tile.gases.keys().cloned().collect();
+        if gas_ids.is_empty() {
+            continue;
+        }
+        gas_ids.sort();
+        let total_gas: f32 = gas_ids.iter().map(|id| tile.gas_pct(id)).sum();
+        if total_gas <= 0.0 {
+            continue;
+        }
+        let total_drain = rate_per_level * f32::from(scar_level) * dt_secs;
+        let remaining_ratio = ((total_gas - total_drain) / total_gas).clamp(0.0, 1.0);
+        for gas_id in gas_ids {
+            let current = tile.gas_pct(&gas_id);
+            let next = current * remaining_ratio;
+            tile.set_gas_pct(&gas_id, if next < 1e-6 { 0.0 } else { sanitize_pct(next) });
+        }
+    }
+}
+
+fn step_deep_scar_stress(grid: &mut ShipInteriorGrid, dt_secs: f32, config: &AtmosphereFireConfig) {
+    let min_fire = sanitize_pct(config.scar_fire_min_intensity);
+    let fire_rate = sanitize_nonneg(config.scar_fire_stress_rate_per_sec);
+    let min_breach = sanitize_nonneg(config.scar_breach_min_severity).min(1.0);
+    let breach_rate = sanitize_nonneg(config.scar_breach_stress_rate_per_sec);
+
+    for tile in &mut grid.tiles {
+        let mut stress_delta = 0.0_f32;
+        if !is_structural_sealed(tile.kind) && fire_rate > 0.0 {
+            let fire = sanitize_pct(tile.fire_intensity);
+            if fire >= min_fire && fire > 0.0 {
+                stress_delta += fire_rate * (fire / 100.0) * dt_secs;
+            }
+        }
+        if breach_rate > 0.0 {
+            let breach = sanitize_nonneg(tile.breach_severity).min(1.0);
+            if breach >= min_breach && breach > 0.0 {
+                stress_delta += breach_rate * breach * dt_secs;
+            }
+        }
+        if stress_delta > 0.0 {
+            tile.add_scar_stress(stress_delta);
+        }
     }
 }

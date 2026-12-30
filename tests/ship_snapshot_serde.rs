@@ -73,6 +73,7 @@ fn build_sample_ship_snapshot() -> ShipSnapshot {
             integrity: 120.0,
             max_integrity: 120.0,
             armor: 25.0,
+            scar_stress: 0.0,
         };
         usize::from(width) * usize::from(height)
     ];
@@ -96,6 +97,7 @@ fn build_sample_ship_snapshot() -> ShipSnapshot {
         integrity: 48.0,
         max_integrity: 60.0,
         armor: 0.0,
+        scar_stress: 0.45,
     };
     reactor_tile.set_gas_pct("oxygen", 19.5);
     reactor_tile.set_gas_pct("nitrogen", 76.0);
@@ -116,6 +118,7 @@ fn build_sample_ship_snapshot() -> ShipSnapshot {
         integrity: 80.0,
         max_integrity: 80.0,
         armor: 5.0,
+        scar_stress: 0.0,
     };
     door_tile.set_gas_pct("oxygen", 20.5);
     door_tile.set_gas_pct("nitrogen", 78.0);
@@ -136,6 +139,7 @@ fn build_sample_ship_snapshot() -> ShipSnapshot {
         integrity: 95.0,
         max_integrity: 140.0,
         armor: 30.0,
+        scar_stress: 0.0,
     };
 
     // (1, 1): Corridor tile with lingering smoke/CO2.
@@ -152,6 +156,7 @@ fn build_sample_ship_snapshot() -> ShipSnapshot {
         integrity: 52.0,
         max_integrity: 60.0,
         armor: 0.0,
+        scar_stress: 0.0,
     };
     corridor_tile.set_gas_pct("oxygen", 18.0);
     corridor_tile.set_gas_pct("nitrogen", 74.0);
@@ -172,6 +177,7 @@ fn build_sample_ship_snapshot() -> ShipSnapshot {
         integrity: 60.0,
         max_integrity: 60.0,
         armor: 0.0,
+        scar_stress: 0.0,
     };
     life_support_tile.set_gas_pct("oxygen", 21.0);
     life_support_tile.set_gas_pct("nitrogen", 78.5);
@@ -334,6 +340,10 @@ fn assert_tile_eq(actual: &ShipTile, expected: &ShipTile, coord: GridPos) {
         "tile {coord:?} max_integrity"
     );
     assert_eq!(actual.armor, expected.armor, "tile {coord:?} armor");
+    assert_eq!(
+        actual.scar_stress, expected.scar_stress,
+        "tile {coord:?} scar_stress"
+    );
 }
 
 fn assert_snapshot_eq(actual: &ShipSnapshot, expected: &ShipSnapshot) {

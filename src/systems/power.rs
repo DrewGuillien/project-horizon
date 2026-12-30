@@ -11,7 +11,8 @@ use crate::systems::atmosphere::{
     valid_grid_dimensions,
 };
 use bevy::prelude::*;
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 
 /// Output and fire-rate multiplier applied when a `Submodule` is overheated (`ADR-007`).
 pub const OVERHEAT_THROTTLE_MULT: f32 = 0.5;
@@ -164,10 +165,126 @@ fn sorted_positive_gas_deltas(
     entries
 }
 
+fn tile_reliability_pct(tile: &crate::components::ShipTile) -> u16 {
+    (tile.conduit_reliability() * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u16
+}
+
+/// Computes deterministic per-tile conduit power reliability (`0.0..=1.0`) via max-bottleneck
+/// Dijkstra from active, intact Reactor tiles across `conduit_intact` tiles.
+///
+/// Unscarred routes yield `1.0`, unreachable tiles yield `0.0`, and routes forced through
+/// tiles with `deep_scar_level` `1..=3` attenuate by `ShipTile::conduit_reliability()`
+/// (`0.75`, `0.50`, `0.25`). Redundant unscarred paths bypass scarred corridors.
+pub fn compute_ship_power_reliability(
+    grid: &ShipInteriorGrid,
+    ship_pid: Option<PersistentId>,
+    submodules: &[&Submodule],
+) -> Vec<f32> {
+    let mut best_pct = vec![0_u16; grid.tiles.len()];
+    let Some(ship_pid) = ship_pid else {
+        return vec![0.0_f32; grid.tiles.len()];
+    };
+    let Some((width, height)) = valid_grid_dimensions(grid) else {
+        return vec![0.0_f32; grid.tiles.len()];
+    };
+
+    let mut heap: BinaryHeap<(u16, Reverse<usize>)> = BinaryHeap::new();
+    for sub in submodules {
+        if sub.ship_id != ship_pid
+            || sub.category != SubmoduleCategory::Reactor
+            || !sub.active
+            || !sub.health.is_finite()
+            || sub.health <= 0.0
+        {
+            continue;
+        }
+        let start_x = sub.grid_pos.x();
+        let start_y = sub.grid_pos.y();
+        let end_x = start_x.saturating_add(sub.footprint.width).min(grid.width);
+        let end_y = start_y
+            .saturating_add(sub.footprint.height)
+            .min(grid.height);
+        for ty in start_y..end_y {
+            for tx in start_x..end_x {
+                if let Some(idx) = grid.index(tx, ty)
+                    && grid.tiles[idx].conduit_intact
+                {
+                    let rel = tile_reliability_pct(&grid.tiles[idx]);
+                    if rel > best_pct[idx] {
+                        best_pct[idx] = rel;
+                        heap.push((rel, Reverse(idx)));
+                    }
+                }
+            }
+        }
+    }
+
+    while let Some((cur_rel, Reverse(idx))) = heap.pop() {
+        if cur_rel < best_pct[idx] {
+            continue;
+        }
+        let x = idx % width;
+        let y = idx / width;
+        for_each_cardinal_neighbor(x, y, width, height, |n_idx| {
+            if grid.tiles[n_idx].conduit_intact {
+                let next_rel = cur_rel.min(tile_reliability_pct(&grid.tiles[n_idx]));
+                if next_rel > best_pct[n_idx] {
+                    best_pct[n_idx] = next_rel;
+                    heap.push((next_rel, Reverse(n_idx)));
+                }
+            }
+        });
+    }
+
+    best_pct
+        .into_iter()
+        .map(|pct| f32::from(pct) / 100.0)
+        .collect()
+}
+
+/// Returns the best conduit power reliability (`0.0..=1.0`) across tiles occupied by `sub`.
+pub fn submodule_power_reliability(
+    grid: &ShipInteriorGrid,
+    sub: &Submodule,
+    reliability: &[f32],
+) -> f32 {
+    if !sub.active || !sub.health.is_finite() || sub.health <= 0.0 {
+        return 0.0;
+    }
+    if valid_grid_dimensions(grid).is_none() || reliability.len() != grid.tiles.len() {
+        return 0.0;
+    }
+    let end_x = sub
+        .grid_pos
+        .x()
+        .saturating_add(sub.footprint.width)
+        .min(grid.width);
+    let end_y = sub
+        .grid_pos
+        .y()
+        .saturating_add(sub.footprint.height)
+        .min(grid.height);
+    let mut best = 0.0_f32;
+    for ty in sub.grid_pos.y()..end_y {
+        for tx in sub.grid_pos.x()..end_x {
+            if let Some(idx) = grid.index(tx, ty) {
+                let r = reliability[idx];
+                if r.is_finite() && r > best {
+                    best = r;
+                }
+            }
+        }
+    }
+    best.clamp(0.0, 1.0)
+}
+
 /// Applies one deterministic substep of Life Support gas generation and scrubbing on `grid`.
 ///
 /// Only active, healthy (`health > 0.0`) Life Support submodules on tiles with
 /// `power_connected == true` and `breach_severity == 0.0` generate or scrub gases.
+/// Output scales deterministically by conduit power reliability across Deep Scarred routes.
 pub fn step_life_support(
     grid: &mut ShipInteriorGrid,
     ship_pid: Option<PersistentId>,
@@ -184,6 +301,18 @@ pub fn step_life_support(
     if valid_grid_dimensions(grid).is_none() {
         return;
     }
+
+    let has_active_ls = submodules.iter().any(|sub| {
+        sub.ship_id == ship_pid
+            && sub.category == SubmoduleCategory::LifeSupport
+            && sub.active
+            && sub.health.is_finite()
+            && sub.health > 0.0
+    });
+    if !has_active_ls {
+        return;
+    }
+    let reliability = compute_ship_power_reliability(grid, Some(ship_pid), submodules);
 
     for sub in submodules {
         if sub.ship_id != ship_pid
@@ -221,18 +350,20 @@ pub fn step_life_support(
             for tx in start_x..end_x {
                 if let Some(idx) = grid.index(tx, ty) {
                     let tile = &mut grid.tiles[idx];
+                    let rel = reliability[idx];
                     if tile.power_connected
+                        && rel > 0.0
                         && tile.breach_severity == 0.0
                         && is_tile_permeable(tile)
                     {
                         for (gas_id, delta) in &gen_deltas {
                             let cur = tile.gas_pct(gas_id);
-                            tile.set_gas_pct(gas_id, sanitize_pct(cur + delta));
+                            tile.set_gas_pct(gas_id, sanitize_pct(cur + delta * rel));
                         }
                         for (gas_id, scrub) in &scrub_deltas {
                             let cur = tile.gas_pct(gas_id);
                             if cur > 0.0 {
-                                tile.set_gas_pct(gas_id, sanitize_pct(cur - scrub));
+                                tile.set_gas_pct(gas_id, sanitize_pct(cur - scrub * rel));
                             }
                         }
                     }

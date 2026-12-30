@@ -209,6 +209,7 @@ pub enum DevHazardAction {
     /// Vents all gases on a pressurized tile down to vacuum (`0%`).
     VentTileGases,
     /// Clears breaches and fires, restores conduits, and restores breathable O2 on the tile.
+    /// Leaves persistent `deep_scar_level` and `scar_stress` untouched (drydock overhaul only).
     ClearTileHazards,
 }
 
