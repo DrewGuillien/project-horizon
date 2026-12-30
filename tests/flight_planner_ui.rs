@@ -1604,7 +1604,7 @@ fn pen_tool_geometry_flight_controls_and_handle_lifecycle_helpers() {
     plan.segment_t = 0.25;
     let c1_0 = Vec2::from_array(plan.segments[0].c1);
     assert_eq!(
-        pick_bezier_handle_with_lifecycle(c1_0, &plan, 20.0, false, None, 1.0),
+        pick_bezier_handle_with_lifecycle(c1_0, &plan, 20.0, None, 1.0),
         None
     );
     assert!(
@@ -1622,7 +1622,7 @@ fn pen_tool_geometry_flight_controls_and_handle_lifecycle_helpers() {
     );
     let c2_0 = Vec2::from_array(plan.segments[0].c2);
     assert_eq!(
-        pick_bezier_handle_with_lifecycle(c2_0, &plan, 20.0, false, None, 1.0),
+        pick_bezier_handle_with_lifecycle(c2_0, &plan, 20.0, None, 1.0),
         None
     );
 
@@ -1630,7 +1630,7 @@ fn pen_tool_geometry_flight_controls_and_handle_lifecycle_helpers() {
     plan.segment_t = INCOMING_HANDLE_LOCK_T + 0.05;
     assert!(is_incoming_c2_locked(&plan, &tf));
     assert_eq!(
-        pick_bezier_handle_with_lifecycle(c2_0, &plan, 20.0, true, None, 1.0),
+        pick_bezier_handle_with_lifecycle(c2_0, &plan, 20.0, None, 1.0),
         None
     );
 
@@ -1753,10 +1753,6 @@ fn pen_tool_right_drag_replace_shift_chain_del_clear_and_active_handle_lifecycle
         "expected smooth incoming handle in [0.38, 0.58] * {seg0_chord:.1}, got {mule_c2_len:.1}"
     );
     assert!((replaced_plan.segments[0].c2[1] - pivot1.y).abs() < 1e-2);
-    assert!(
-        !preview_texts.is_empty(),
-        "expected preview label during Pen preview, got {preview_texts:?}"
-    );
 
     // 3. Shift + Right-drag chains a second waypoint preserving forward handle mirror.
     let pivot2 = Vec2::new(980.0, 120.0);

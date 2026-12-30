@@ -231,6 +231,60 @@ pub fn clamp_speed_and_handle_for_agility(
     (v_limit, drag_dir * clamped_handle_len, true, Some(v_limit))
 }
 
+/// Result of clamping a waypoint's speed and forward/incoming handles against ship agility
+/// and chord-proportional smoothing bounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClampedWaypointHandles {
+    pub target_speed: f32,
+    pub forward_vec: Vec2,
+    pub incoming_handle: Vec2,
+    pub agility_clamped: bool,
+    pub agility_max_speed: Option<f32>,
+}
+
+/// Shared pipeline computing a smooth incoming (`c2`) handle, clamping the requested speed
+/// and forward handle against the ship's turning agility along the approach range, and
+/// recomputing the final smoothed incoming handle without pinch collapse.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_agility_clamped_handles(
+    base_seg: &BezierSegment,
+    waypoint_pos: Vec2,
+    drag_dir: Vec2,
+    raw_speed: f32,
+    raw_forward_vec: Vec2,
+    chord_len: f32,
+    incoming_ratio: f32,
+    ship_linear_accel: Option<f32>,
+    config: &FlightControlConfig,
+) -> ClampedWaypointHandles {
+    let raw_in_len =
+        smooth_incoming_handle_len(chord_len, raw_forward_vec.length(), incoming_ratio);
+    let candidate_c2 = waypoint_pos - drag_dir * raw_in_len;
+    let mut candidate_seg = *base_seg;
+    candidate_seg.c2 = [candidate_c2.x, candidate_c2.y];
+    candidate_seg.target_speed = raw_speed;
+
+    let (target_speed, forward_vec, agility_clamped, agility_max_speed) =
+        clamp_speed_and_handle_for_agility(
+            &candidate_seg,
+            drag_dir,
+            raw_speed,
+            raw_forward_vec,
+            ship_linear_accel,
+            config,
+        );
+
+    let final_in_len = smooth_incoming_handle_len(chord_len, forward_vec.length(), incoming_ratio);
+    let incoming_handle = waypoint_pos - drag_dir * final_in_len;
+    ClampedWaypointHandles {
+        target_speed,
+        forward_vec,
+        incoming_handle,
+        agility_clamped,
+        agility_max_speed,
+    }
+}
+
 /// Returns `true` when the ship is approaching the upcoming waypoint (`segs[0].p1`) closely
 /// enough that `segs[0].c2` must lock and decouple from `segs[1].c1` mirroring (#69).
 pub fn is_incoming_c2_locked(plan: &BezierFlightPlan, ship_tf: &SpaceTransform) -> bool {
@@ -388,30 +442,29 @@ pub fn compute_pen_preview_spec_with_accel(
     let chord_len = (pivot - p0).length();
     let raw_forward_vec = drag_vec * handle_scale;
     let raw_speed = clamp_control_speed(drag_len * speed_scale, config);
-    let raw_in_len =
-        smooth_incoming_handle_len(chord_len, raw_forward_vec.length(), incoming_ratio);
-    let raw_incoming = pivot - drag_dir * raw_in_len;
-    let candidate_seg = BezierSegment {
+    let base_seg = BezierSegment {
         p0: [p0.x, p0.y],
         c1: [c1.x, c1.y],
-        c2: [raw_incoming.x, raw_incoming.y],
+        c2: [pivot.x, pivot.y],
         p1: [pivot.x, pivot.y],
         target_speed: raw_speed,
     };
-
-    let (target_speed, forward_handle_vec, agility_clamped, agility_max_speed) =
-        clamp_speed_and_handle_for_agility(
-            &candidate_seg,
-            drag_dir,
-            raw_speed,
-            raw_forward_vec,
-            ship_linear_accel,
-            config,
-        );
-
-    let final_in_len =
-        smooth_incoming_handle_len(chord_len, forward_handle_vec.length(), incoming_ratio);
-    let incoming_handle = pivot - drag_dir * final_in_len;
+    let clamped = resolve_agility_clamped_handles(
+        &base_seg,
+        pivot,
+        drag_dir,
+        raw_speed,
+        raw_forward_vec,
+        chord_len,
+        incoming_ratio,
+        ship_linear_accel,
+        config,
+    );
+    let target_speed = clamped.target_speed;
+    let forward_handle_vec = clamped.forward_vec;
+    let agility_clamped = clamped.agility_clamped;
+    let agility_max_speed = clamped.agility_max_speed;
+    let incoming_handle = clamped.incoming_handle;
     let outgoing_handle = pivot + forward_handle_vec;
     let effective_len = forward_handle_vec.length();
 
@@ -539,7 +592,6 @@ pub fn spawn_pen_preview_visuals(
     assets: &ShipRenderAssets,
     spline_mat: Handle<ColorMaterial>,
     arm_mat: Handle<ColorMaterial>,
-    _handle_mat: Handle<ColorMaterial>,
     highlight_mat: Handle<ColorMaterial>,
     pip_track_mat: Handle<ColorMaterial>,
     spec: &PenPreviewSpec,
@@ -557,7 +609,7 @@ pub fn spawn_pen_preview_visuals(
         let t = step as f32 / PREVIEW_SPLINE_SAMPLES as f32;
         let cur = Vec2::from_array(spec.segment.evaluate(t));
         if step % 2 == 1 {
-            spawn_bar(
+            spawn_world_bar(
                 parent,
                 assets,
                 spline_mat.clone(),
@@ -589,7 +641,7 @@ pub fn spawn_pen_preview_visuals(
         ));
 
         // Forward handle arm & diamond only.
-        spawn_bar(
+        spawn_world_bar(
             parent,
             assets,
             arm_mat,
@@ -629,7 +681,7 @@ pub fn spawn_pen_preview_visuals(
             let a1 = ((i + 1) as f32 / 8.0) * std::f32::consts::TAU;
             let p_a = spec.pivot + Vec2::from_angle(a0) * ring_r;
             let p_b = spec.pivot + Vec2::from_angle(a1) * ring_r;
-            spawn_bar(
+            spawn_world_bar(
                 parent,
                 assets,
                 spline_mat.clone(),
@@ -703,7 +755,9 @@ pub fn spawn_pen_preview_visuals(
     ));
 }
 
-fn spawn_bar(
+/// Shared helper spawning an oriented 2D world-space bar mesh between `a` and `b`,
+/// returning the spawned `Entity` so callers can attach optional marker components.
+pub(crate) fn spawn_world_bar(
     parent: &mut ChildSpawnerCommands<'_>,
     assets: &ShipRenderAssets,
     mat: Handle<ColorMaterial>,
@@ -711,19 +765,23 @@ fn spawn_bar(
     b: Vec2,
     thickness: f32,
     z: f32,
-) {
+) -> Option<Entity> {
     let delta = b - a;
     let len = delta.length();
     if !len.is_finite() || len <= 0.5 {
-        return;
+        return None;
     }
     let mid = (a + b) * 0.5;
     let angle = delta.y.atan2(delta.x);
-    parent.spawn((
-        Mesh2d(assets.unit_square.clone()),
-        MeshMaterial2d(mat),
-        Transform::from_xyz(mid.x, mid.y, z)
-            .with_rotation(Quat::from_rotation_z(angle))
-            .with_scale(Vec3::new(len, thickness, 1.0)),
-    ));
+    Some(
+        parent
+            .spawn((
+                Mesh2d(assets.unit_square.clone()),
+                MeshMaterial2d(mat),
+                Transform::from_xyz(mid.x, mid.y, z)
+                    .with_rotation(Quat::from_rotation_z(angle))
+                    .with_scale(Vec3::new(len, thickness, 1.0)),
+            ))
+            .id(),
+    )
 }

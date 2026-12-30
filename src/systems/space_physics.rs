@@ -57,6 +57,14 @@ pub struct SpaceFlightConfig {
     pub waypoint_arrival_radius: f32,
     /// Default cruise speed (world units/s) when a stop waypoint specifies `target_speed == 0.0`.
     pub default_cruise_speed: f32,
+    /// Multiplier on effective linear acceleration for curve cornering speed limits
+    /// (synced from `FlightControlConfig::agility_limit_factor` in `space_flight_system`).
+    #[serde(default = "default_curve_agility_factor")]
+    pub curve_agility_factor: f32,
+}
+
+fn default_curve_agility_factor() -> f32 {
+    1.15
 }
 
 impl Default for SpaceFlightConfig {
@@ -71,6 +79,7 @@ impl Default for SpaceFlightConfig {
             max_angular_speed: 6.0,
             waypoint_arrival_radius: 16.0,
             default_cruise_speed: 140.0,
+            curve_agility_factor: default_curve_agility_factor(),
         }
     }
 }
@@ -896,7 +905,13 @@ pub fn step_ship_space_flight(
 
     let dist_to_p1 = vec_len([seg.p1[0] - pos[0], seg.p1[1] - pos[1]]);
     let a_brake = (eff_linear_accel * 0.90).max(1.0);
-    let a_curve = (eff_linear_accel * 1.10).max(1.0);
+    let curve_factor =
+        if config.curve_agility_factor.is_finite() && config.curve_agility_factor > 0.0 {
+            config.curve_agility_factor
+        } else {
+            default_curve_agility_factor()
+        };
+    let a_curve = (eff_linear_accel * curve_factor).max(1.0);
     let local_k = bezier_curvature_at(&seg, plan.segment_t)
         .max(bezier_curvature_at(&seg, (plan.segment_t + t_look) * 0.5))
         .max(bezier_curvature_at(&seg, t_look));
@@ -1987,6 +2002,13 @@ fn step_ships_substep(
             (manning, authority)
         };
 
+        let mut effective_cfg = config.clone();
+        if let Some(reg) = registry {
+            let fc_factor = reg.flight_controls().agility_limit_factor;
+            if fc_factor.is_finite() && fc_factor > 0.0 {
+                effective_cfg.curve_agility_factor = fc_factor;
+            }
+        }
         step_ship_space_flight(
             tf,
             vel,
@@ -1995,7 +2017,7 @@ fn step_ships_substep(
             &manning,
             target_positions,
             step_dt,
-            config,
+            &effective_cfg,
         );
         target_positions.insert(**ship_pid, [tf.x, tf.y]);
 

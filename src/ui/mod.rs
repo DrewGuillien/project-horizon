@@ -74,12 +74,12 @@ pub use dev_tools::{
     spawn_dev_tools_palette_system, sync_dev_tools_palette_system,
 };
 pub use flight_pen_tool::{
-    INCOMING_HANDLE_LOCK_RADIUS, INCOMING_HANDLE_LOCK_T, MIN_AGILITY_SPEED_FLOOR, PenDragState,
-    PenPreviewSpec, build_pen_waypoint_command, build_pen_waypoint_command_with_accel,
-    clamp_control_speed, clamp_speed_and_handle_for_agility, compute_pen_preview_spec,
-    compute_pen_preview_spec_with_accel, effective_agility_accel, incoming_handle_ratio_for_accel,
-    is_incoming_c2_locked, resolve_flight_controls, smooth_incoming_handle_len,
-    spawn_pen_preview_visuals,
+    ClampedWaypointHandles, INCOMING_HANDLE_LOCK_RADIUS, INCOMING_HANDLE_LOCK_T,
+    MIN_AGILITY_SPEED_FLOOR, PenDragState, PenPreviewSpec, build_pen_waypoint_command,
+    build_pen_waypoint_command_with_accel, clamp_control_speed, clamp_speed_and_handle_for_agility,
+    compute_pen_preview_spec, compute_pen_preview_spec_with_accel, effective_agility_accel,
+    incoming_handle_ratio_for_accel, is_incoming_c2_locked, resolve_agility_clamped_handles,
+    resolve_flight_controls, smooth_incoming_handle_len, spawn_pen_preview_visuals,
 };
 pub use flight_planner::{
     BezierDragTarget, BezierHandleVisual, CameraFollowToggleButton, CameraFollowToggleText,

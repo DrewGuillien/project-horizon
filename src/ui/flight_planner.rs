@@ -18,9 +18,9 @@ use crate::systems::{
 use crate::ui::camera::{CameraRig, CameraZoomMode, MainCamera};
 use crate::ui::flight_pen_tool::{
     PenDragState, build_pen_waypoint_command_with_accel, clamp_control_speed,
-    clamp_speed_and_handle_for_agility, compute_pen_preview_spec_with_accel,
-    incoming_handle_ratio_for_accel, is_incoming_c2_locked, resolve_flight_controls,
-    smooth_incoming_handle_len, spawn_pen_preview_visuals,
+    compute_pen_preview_spec_with_accel, incoming_handle_ratio_for_accel, is_incoming_c2_locked,
+    resolve_agility_clamped_handles, resolve_flight_controls, spawn_pen_preview_visuals,
+    spawn_world_bar,
 };
 use crate::ui::hud::hud_palette;
 use crate::ui::ship_view::{
@@ -324,7 +324,7 @@ pub fn pick_bezier_handle(
     plan: &BezierFlightPlan,
     pick_radius: f32,
 ) -> Option<BezierDragTarget> {
-    pick_bezier_handle_with_lifecycle(world_pos, plan, pick_radius, false, None, 1.0)
+    pick_bezier_handle_with_lifecycle(world_pos, plan, pick_radius, None, 1.0)
 }
 
 /// Picks the closest pickable Bezier waypoint endpoint or forward handle within `pick_radius`
@@ -334,7 +334,6 @@ pub fn pick_bezier_handle_with_lifecycle(
     world_pos: Vec2,
     plan: &BezierFlightPlan,
     pick_radius: f32,
-    _lock_incoming_c2: bool,
     last_pen_forward_handle: Option<([f32; 2], Vec2)>,
     incoming_ratio: f32,
 ) -> Option<BezierDragTarget> {
@@ -659,29 +658,21 @@ pub fn drag_bezier_handle_command_with_agility(
                         let prev_chord = (p0 - Vec2::from_array(segs[rel - 1].p0)).length();
                         let raw_speed =
                             clamp_control_speed((out_len / handle_scale) * speed_scale, fc_cfg);
-                        let raw_in_len =
-                            smooth_incoming_handle_len(prev_chord, out_len, incoming_ratio);
-                        let candidate_c2 = p0 - dir * raw_in_len;
-                        let mut cand_seg = segs[rel - 1];
-                        cand_seg.c2 = [candidate_c2.x, candidate_c2.y];
-                        let (clamped_speed, clamped_fwd, _, _) = clamp_speed_and_handle_for_agility(
-                            &cand_seg,
+                        let clamped = resolve_agility_clamped_handles(
+                            &segs[rel - 1],
+                            p0,
                             dir,
                             raw_speed,
                             out_vec,
+                            prev_chord,
+                            incoming_ratio,
                             ship_linear_accel,
                             fc_cfg,
                         );
-                        let final_in_len = smooth_incoming_handle_len(
-                            prev_chord,
-                            clamped_fwd.length(),
-                            incoming_ratio,
-                        );
-                        let new_c1 = p0 + clamped_fwd;
-                        let new_c2 = p0 - dir * final_in_len;
+                        let new_c1 = p0 + clamped.forward_vec;
                         segs[rel].c1 = [new_c1.x, new_c1.y];
-                        segs[rel - 1].c2 = [new_c2.x, new_c2.y];
-                        segs[rel - 1].target_speed = clamped_speed;
+                        segs[rel - 1].c2 = [clamped.incoming_handle.x, clamped.incoming_handle.y];
+                        segs[rel - 1].target_speed = clamped.target_speed;
                     }
                 }
             }
@@ -697,24 +688,20 @@ pub fn drag_bezier_handle_command_with_agility(
                     updated_tail_fwd = Some((segs[rel].p1, out_vec));
                 } else {
                     let chord = (p1 - Vec2::from_array(segs[rel].p0)).length();
-                    let raw_in_len = smooth_incoming_handle_len(chord, out_len, incoming_ratio);
-                    let candidate_c2 = p1 - dir * raw_in_len;
-                    let mut cand_seg = segs[rel];
-                    cand_seg.c2 = [candidate_c2.x, candidate_c2.y];
-                    let (clamped_speed, clamped_fwd, _, _) = clamp_speed_and_handle_for_agility(
-                        &cand_seg,
+                    let clamped = resolve_agility_clamped_handles(
+                        &segs[rel],
+                        p1,
                         dir,
                         raw_speed,
                         out_vec,
+                        chord,
+                        incoming_ratio,
                         ship_linear_accel,
                         fc_cfg,
                     );
-                    let final_in_len =
-                        smooth_incoming_handle_len(chord, clamped_fwd.length(), incoming_ratio);
-                    let new_c2 = p1 - dir * final_in_len;
-                    segs[rel].c2 = [new_c2.x, new_c2.y];
-                    segs[rel].target_speed = clamped_speed;
-                    updated_tail_fwd = Some((segs[rel].p1, clamped_fwd));
+                    segs[rel].c2 = [clamped.incoming_handle.x, clamped.incoming_handle.y];
+                    segs[rel].target_speed = clamped.target_speed;
+                    updated_tail_fwd = Some((segs[rel].p1, clamped.forward_vec));
                 }
             }
         }
@@ -1122,7 +1109,6 @@ pub fn flight_planner_input_system(
                 world_pos,
                 plan,
                 pick_radius,
-                c2_locked,
                 planner_state.last_pen_forward_handle,
                 incoming_ratio,
             )
@@ -1390,7 +1376,6 @@ pub fn sync_flight_planner_visuals_system(
                             &assets,
                             spline_mat,
                             flight_assets.handle_arm_mat.clone(),
-                            flight_assets.control_handle_mat.clone(),
                             flight_assets.handle_highlight_mat.clone(),
                             flight_assets.speed_pip_track_mat.clone(),
                             &spec,
@@ -1440,7 +1425,7 @@ pub fn sync_flight_planner_visuals_system(
         target_world,
         &planner_state,
         incoming_ratio,
-        c2_locked,
+        fc_cfg.max_speed,
         rig.current_scale,
     );
 }
@@ -1634,7 +1619,7 @@ fn rebuild_spline_visuals(
     target_world: Option<Vec2>,
     planner_state: &FlightPlannerState,
     incoming_ratio: f32,
-    _lock_incoming_c2: bool,
+    max_speed: f32,
     camera_scale: f32,
 ) {
     let scale = camera_scale.clamp(0.65, 3.5);
@@ -1668,14 +1653,19 @@ fn rebuild_spline_visuals(
             };
 
             // Subtle thickness scaling communicates fast vs. slow segments without color alone.
-            let seg_speed_frac = (seg.target_speed / MAX_WAYPOINT_SPEED).clamp(0.0, 1.0);
+            let speed_denom = if max_speed.is_finite() && max_speed > 1e-3 {
+                max_speed
+            } else {
+                MAX_WAYPOINT_SPEED
+            };
+            let seg_speed_frac = (seg.target_speed / speed_denom).clamp(0.0, 1.0);
             let seg_line_w = line_w * (0.85 + 0.55 * seg_speed_frac);
             let mut prev = Vec2::from_array(seg.evaluate(t_start));
             for step in 1..=SPLINE_SAMPLES_PER_SEG {
                 let frac = step as f32 / SPLINE_SAMPLES_PER_SEG as f32;
                 let t = t_start + (1.0 - t_start) * frac;
                 let cur = Vec2::from_array(seg.evaluate(t));
-                spawn_segment_bar(
+                spawn_world_bar(
                     parent,
                     assets,
                     seg_mat.clone(),
@@ -1711,7 +1701,7 @@ fn rebuild_spline_visuals(
             let show_c1 = !(is_current && plan.segment_t.is_finite() && plan.segment_t > 0.0);
 
             if show_c1 {
-                spawn_handle_bar(
+                if let Some(arm_ent) = spawn_world_bar(
                     parent,
                     assets,
                     arm_mat.clone(),
@@ -1719,8 +1709,12 @@ fn rebuild_spline_visuals(
                     c1,
                     handle_arm_w,
                     Z_BEZIER_SPLINE,
-                    BezierHandleVisual::ArmC1(rel_idx),
-                );
+                ) {
+                    parent
+                        .commands()
+                        .entity(arm_ent)
+                        .insert(BezierHandleVisual::ArmC1(rel_idx));
+                }
                 let target = BezierDragTarget::Control1(rel_idx);
                 let highlighted = planner_state.active_drag == Some(target)
                     || planner_state.hovered_handle == Some(target);
@@ -1746,7 +1740,7 @@ fn rebuild_spline_visuals(
                 )
             {
                 let wp = Vec2::from_array(seg.p1);
-                spawn_handle_bar(
+                if let Some(arm_ent) = spawn_world_bar(
                     parent,
                     assets,
                     arm_mat.clone(),
@@ -1754,8 +1748,12 @@ fn rebuild_spline_visuals(
                     tail_pos,
                     handle_arm_w,
                     Z_BEZIER_SPLINE,
-                    BezierHandleVisual::ArmC1(rel_idx + 1),
-                );
+                ) {
+                    parent
+                        .commands()
+                        .entity(arm_ent)
+                        .insert(BezierHandleVisual::ArmC1(rel_idx + 1));
+                }
                 let target = BezierDragTarget::TailForward(rel_idx);
                 let highlighted = planner_state.active_drag == Some(target)
                     || planner_state.hovered_handle == Some(target);
@@ -1810,59 +1808,6 @@ fn rebuild_spline_visuals(
             );
         }
     });
-}
-
-fn spawn_segment_bar(
-    parent: &mut ChildSpawnerCommands<'_>,
-    assets: &ShipRenderAssets,
-    mat: Handle<ColorMaterial>,
-    a: Vec2,
-    b: Vec2,
-    thickness: f32,
-    z: f32,
-) {
-    let delta = b - a;
-    let len = delta.length();
-    if !len.is_finite() || len <= 0.5 {
-        return;
-    }
-    let mid = (a + b) * 0.5;
-    let angle = delta.y.atan2(delta.x);
-    parent.spawn((
-        Mesh2d(assets.unit_square.clone()),
-        MeshMaterial2d(mat),
-        Transform::from_xyz(mid.x, mid.y, z)
-            .with_rotation(Quat::from_rotation_z(angle))
-            .with_scale(Vec3::new(len, thickness, 1.0)),
-    ));
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_handle_bar(
-    parent: &mut ChildSpawnerCommands<'_>,
-    assets: &ShipRenderAssets,
-    mat: Handle<ColorMaterial>,
-    a: Vec2,
-    b: Vec2,
-    thickness: f32,
-    z: f32,
-    marker: BezierHandleVisual,
-) {
-    let delta = b - a;
-    let len = delta.length();
-    if !len.is_finite() || len <= 0.5 {
-        return;
-    }
-    let mid = (a + b) * 0.5;
-    let angle = delta.y.atan2(delta.x);
-    parent.spawn((
-        marker,
-        Mesh2d(assets.unit_square.clone()),
-        MeshMaterial2d(mat),
-        Transform::from_xyz(mid.x, mid.y, z)
-            .with_rotation(Quat::from_rotation_z(angle))
-            .with_scale(Vec3::new(len, thickness, 1.0)),
-    ));
 }
 
 fn resolve_glyph_facing_angle(

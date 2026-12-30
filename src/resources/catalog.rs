@@ -403,7 +403,7 @@ pub struct FlightControlConfig {
     /// Maximum incoming (backward) buildup handle length ratio relative to the forward handle.
     #[serde(default = "default_max_incoming_handle_ratio")]
     pub max_incoming_handle_ratio: f32,
-    /// Fraction of ship linear acceleration budgeted to path curvature limits (`0.85` leaves 15% recovery margin).
+    /// Multiplier on ship linear acceleration for curve-speed agility limits (`1.15` allows 15% controlled drift envelope).
     #[serde(default = "default_agility_limit_factor")]
     pub agility_limit_factor: f32,
 }
