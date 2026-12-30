@@ -10,9 +10,9 @@ use project_horizon::components::{
 };
 use project_horizon::resources::{DataRegistry, PersistentIdGenerator, SimClock};
 use project_horizon::systems::{
-    SetPowerPolicy, SimPlugin, SpaceFlightConfig, SubmodulePowerState, ToggleSubmodulePower,
-    compute_ship_thrust_authority, recompute_ship_power_budget, spawn_ship, submodule_power_state,
-    sync_ship_shield_arcs,
+    PowerFloodFillStats, SetPowerPolicy, SimPlugin, SpaceFlightConfig, SubmodulePowerState,
+    ToggleSubmodulePower, compute_ship_thrust_authority, recompute_ship_power_budget, spawn_ship,
+    submodule_power_state, sync_ship_shield_arcs,
 };
 use std::collections::HashMap;
 
@@ -870,5 +870,721 @@ fn steady_state_power_flood_fill_avoids_spurious_change_detection() {
     assert!(
         !sub_ref.is_changed(),
         "steady-state power_flood_fill_system must not mark Submodule changed"
+    );
+}
+
+#[test]
+fn power_flood_fill_skips_unchanged_and_non_topology_ticks() {
+    let mut app = setup_headless_sim_app();
+    let ship_pid = PersistentId(9901);
+    let grid = build_grid(6, 3, &["######", "#....#", "######"]);
+    let ship = app
+        .world_mut()
+        .spawn((ship_pid, grid, ShipPowerPolicy::default()))
+        .id();
+    let reactor = app
+        .world_mut()
+        .spawn((
+            PersistentId(9910),
+            make_sub(ship_pid, SubmoduleCategory::Reactor, 1, 1, 10.0, 0.0),
+        ))
+        .id();
+    let ls = app
+        .world_mut()
+        .spawn((
+            PersistentId(9920),
+            make_sub(ship_pid, SubmoduleCategory::LifeSupport, 3, 1, 0.0, 4.0),
+        ))
+        .id();
+
+    // Pause simulation so we confirm skipping works while paused too.
+    app.world_mut().resource_mut::<SimClock>().paused = true;
+    app.update();
+
+    let after_initial = *app.world().resource::<PowerFloodFillStats>();
+    assert!(
+        after_initial.recompute_count >= 1,
+        "initial spawn tick must compute power topology"
+    );
+
+    // Pure unchanged ticks must skip BFS completely.
+    step_ticks(&mut app, 5);
+    let after_idle = *app.world().resource::<PowerFloodFillStats>();
+    assert_eq!(
+        after_idle.recompute_count, after_initial.recompute_count,
+        "unchanged ticks must not re-run BFS"
+    );
+    assert!(
+        after_idle.skipped_count >= after_initial.skipped_count + 5,
+        "each unchanged tick must record a skipped evaluation"
+    );
+
+    // Unrelated ShipTile mutations (gases, fire, breach, scars, door, integrity)
+    // and unrelated Submodule mutations (thermal heat, overheat, non-lethal health)
+    // must NOT trigger power BFS recomputation.
+    {
+        let mut grid_mut = app
+            .world_mut()
+            .get_mut::<ShipInteriorGrid>(ship)
+            .expect("grid");
+        let tile = grid_mut.get_mut(2, 1).expect("tile");
+        tile.set_gas_pct("oxygen", 42.0);
+        tile.fire_intensity = 30.0;
+        tile.breach_severity = 0.5;
+        tile.deep_scar_level = 2;
+        tile.scar_stress = 0.4;
+        tile.integrity = 35.0;
+        tile.door_open = true;
+    }
+    {
+        let mut sub_mut = app.world_mut().get_mut::<Submodule>(ls).expect("ls");
+        sub_mut.thermal.heat = 55.0;
+        sub_mut.thermal.overheated = true;
+        sub_mut.health = 60.0;
+    }
+    {
+        let mut r_mut = app.world_mut().get_mut::<Submodule>(reactor).expect("r");
+        r_mut.thermal.heat = 80.0;
+        r_mut.health = 25.0;
+    }
+    app.update();
+
+    let after_noise = *app.world().resource::<PowerFloodFillStats>();
+    assert_eq!(
+        after_noise.recompute_count, after_initial.recompute_count,
+        "non-topology tile/submodule changes must not trigger BFS recomputation"
+    );
+    assert!(
+        after_noise.skipped_count > after_idle.skipped_count,
+        "non-topology tick must be skipped"
+    );
+
+    // Running live atmosphere + life support ticks (unpaused) must also skip BFS.
+    app.world_mut().resource_mut::<SimClock>().paused = false;
+    let before_live = *app.world().resource::<PowerFloodFillStats>();
+    let o2_before = total_o2(app.world().get::<ShipInteriorGrid>(ship).expect("grid"));
+    let fire_before = app
+        .world()
+        .get::<ShipInteriorGrid>(ship)
+        .expect("grid")
+        .get(2, 1)
+        .expect("tile")
+        .fire_intensity;
+    step_ticks(&mut app, 6);
+    let o2_after = total_o2(app.world().get::<ShipInteriorGrid>(ship).expect("grid"));
+    let fire_after = app
+        .world()
+        .get::<ShipInteriorGrid>(ship)
+        .expect("grid")
+        .get(2, 1)
+        .expect("tile")
+        .fire_intensity;
+    assert!(
+        o2_after != o2_before || fire_after != fire_before,
+        "live atmosphere + life support must actively mutate ShipInteriorGrid"
+    );
+    let after_live = *app.world().resource::<PowerFloodFillStats>();
+    assert_eq!(
+        after_live.recompute_count, before_live.recompute_count,
+        "live atmosphere ticks mutating gases must not trigger power BFS recomputation"
+    );
+    assert!(
+        after_live.skipped_count >= before_live.skipped_count + 6,
+        "each live atmosphere tick must skip power BFS"
+    );
+}
+
+#[test]
+fn power_flood_fill_recomputes_immediately_while_paused_for_all_topology_changes() {
+    let mut app = setup_headless_sim_app();
+    app.world_mut().resource_mut::<SimClock>().paused = true;
+
+    let ship_pid = PersistentId(9950);
+    let grid = build_grid(7, 3, &["#######", "#.....#", "#######"]);
+    let ship = app
+        .world_mut()
+        .spawn((ship_pid, grid, ShipPowerPolicy::default()))
+        .id();
+    let reactor = app
+        .world_mut()
+        .spawn((
+            PersistentId(9951),
+            make_sub(ship_pid, SubmoduleCategory::Reactor, 1, 1, 10.0, 0.0),
+        ))
+        .id();
+    let ls = app
+        .world_mut()
+        .spawn((
+            PersistentId(9952),
+            make_sub(ship_pid, SubmoduleCategory::LifeSupport, 4, 1, 0.0, 6.0),
+        ))
+        .id();
+    let shield = app
+        .world_mut()
+        .spawn((
+            PersistentId(9953),
+            make_sub(ship_pid, SubmoduleCategory::Shield, 5, 1, 0.0, 6.0),
+        ))
+        .id();
+
+    app.update();
+    let mut prev_recomputes = app
+        .world()
+        .resource::<PowerFloodFillStats>()
+        .recompute_count;
+    // Balanced default prioritizes LifeSupport over Shield; 10 MW covers 6 MW LS and sheds 6 MW Shield.
+    assert!(
+        !app.world().get::<Submodule>(ls).expect("ls").power_shed
+            && app
+                .world()
+                .get::<Submodule>(shield)
+                .expect("shield")
+                .power_shed
+    );
+
+    // 1. Direct conduit cut while paused.
+    {
+        let mut g = app
+            .world_mut()
+            .get_mut::<ShipInteriorGrid>(ship)
+            .expect("grid");
+        g.get_mut(2, 1).expect("tile").conduit_intact = false;
+    }
+    app.update();
+    let stats = *app.world().resource::<PowerFloodFillStats>();
+    assert!(stats.recompute_count > prev_recomputes);
+    prev_recomputes = stats.recompute_count;
+    assert!(
+        !app.world()
+            .get::<ShipInteriorGrid>(ship)
+            .expect("grid")
+            .get(4, 1)
+            .expect("tile")
+            .power_connected
+    );
+    assert!(
+        !app.world().get::<Submodule>(ls).expect("ls").power_shed,
+        "disconnected submodule must not be marked load-shed"
+    );
+
+    // 2. Conduit restore while paused.
+    {
+        let mut g = app
+            .world_mut()
+            .get_mut::<ShipInteriorGrid>(ship)
+            .expect("grid");
+        g.get_mut(2, 1).expect("tile").conduit_intact = true;
+    }
+    app.update();
+    let stats = *app.world().resource::<PowerFloodFillStats>();
+    assert!(stats.recompute_count > prev_recomputes);
+    prev_recomputes = stats.recompute_count;
+    assert!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship)
+            .expect("grid")
+            .get(4, 1)
+            .expect("tile")
+            .power_connected
+    );
+    assert!(
+        app.world()
+            .get::<Submodule>(shield)
+            .expect("shield")
+            .power_shed
+    );
+
+    // 3. ShipPowerPolicy change via SetPowerPolicy command while paused.
+    // `apply_power_commands_system` updates state on this frame (`Update`), and
+    // `power_flood_fill_system` syncs its cache on the next `FixedUpdate` tick.
+    app.world_mut().write_message(SetPowerPolicy::ApplyPreset {
+        ship_entity: ship,
+        preset: PowerPolicyPreset::Combat,
+        clear_overrides: false,
+    });
+    app.update();
+    assert!(app.world().get::<Submodule>(ls).expect("ls").power_shed);
+    assert!(
+        !app.world()
+            .get::<Submodule>(shield)
+            .expect("shield")
+            .power_shed
+    );
+    app.update();
+    let stats = *app.world().resource::<PowerFloodFillStats>();
+    assert!(stats.recompute_count > prev_recomputes);
+    prev_recomputes = stats.recompute_count;
+
+    // 4. Reactor toggle off via ToggleSubmodulePower while paused.
+    app.world_mut()
+        .write_message(ToggleSubmodulePower::SetActive {
+            submodule_id: PersistentId(9951),
+            active: false,
+        });
+    app.update();
+    assert!(
+        !app.world()
+            .get::<ShipInteriorGrid>(ship)
+            .expect("grid")
+            .get(1, 1)
+            .expect("tile")
+            .power_connected
+    );
+    app.update();
+    let stats = *app.world().resource::<PowerFloodFillStats>();
+    assert!(stats.recompute_count > prev_recomputes);
+
+    // 5. Reactor toggled back on, then destroyed (health -> 0.0 and NaN) while paused.
+    app.world_mut()
+        .get_mut::<Submodule>(reactor)
+        .expect("reactor")
+        .active = true;
+    app.update();
+    assert!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship)
+            .expect("grid")
+            .get(1, 1)
+            .expect("tile")
+            .power_connected
+    );
+    prev_recomputes = app
+        .world()
+        .resource::<PowerFloodFillStats>()
+        .recompute_count;
+
+    app.world_mut()
+        .get_mut::<Submodule>(reactor)
+        .expect("reactor")
+        .health = 0.0;
+    app.update();
+    let stats = *app.world().resource::<PowerFloodFillStats>();
+    assert!(stats.recompute_count > prev_recomputes);
+    prev_recomputes = stats.recompute_count;
+    assert!(
+        !app.world()
+            .get::<ShipInteriorGrid>(ship)
+            .expect("grid")
+            .get(1, 1)
+            .expect("tile")
+            .power_connected
+    );
+
+    // Restore reactor with NaN health -> still dead, no change.
+    app.world_mut()
+        .get_mut::<Submodule>(reactor)
+        .expect("reactor")
+        .health = f32::NAN;
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<PowerFloodFillStats>()
+            .recompute_count,
+        prev_recomputes,
+        "transitioning 0.0 -> NaN keeps reactor non-intact and should not trigger BFS"
+    );
+
+    // Restore reactor to healthy and raise power output so neither consumer is shed.
+    {
+        let mut r = app.world_mut().get_mut::<Submodule>(reactor).expect("r");
+        r.health = 100.0;
+        r.power_output_mw = 12.0;
+    }
+    app.update();
+    let stats = *app.world().resource::<PowerFloodFillStats>();
+    assert!(stats.recompute_count > prev_recomputes);
+    prev_recomputes = stats.recompute_count;
+    assert!(!app.world().get::<Submodule>(ls).expect("ls").power_shed);
+    assert!(
+        !app.world()
+            .get::<Submodule>(shield)
+            .expect("shield")
+            .power_shed
+    );
+
+    // 6. Consumer power_draw_mw increased -> triggers shed immediately while paused.
+    app.world_mut()
+        .get_mut::<Submodule>(ls)
+        .expect("ls")
+        .power_draw_mw = 8.0;
+    app.update();
+    let stats = *app.world().resource::<PowerFloodFillStats>();
+    assert!(stats.recompute_count > prev_recomputes);
+    prev_recomputes = stats.recompute_count;
+    assert!(app.world().get::<Submodule>(ls).expect("ls").power_shed);
+
+    // 7. Submodule despawn while paused (removing Shield restores LifeSupport).
+    app.world_mut().despawn(shield);
+    app.update();
+    let stats = *app.world().resource::<PowerFloodFillStats>();
+    assert!(stats.recompute_count > prev_recomputes);
+    prev_recomputes = stats.recompute_count;
+    assert!(!app.world().get::<Submodule>(ls).expect("ls").power_shed);
+
+    // 8. Removing ShipPowerPolicy (was Combat != Balanced default) recomputes immediately.
+    app.world_mut().entity_mut(ship).remove::<ShipPowerPolicy>();
+    app.update();
+    let stats = *app.world().resource::<PowerFloodFillStats>();
+    assert!(stats.recompute_count > prev_recomputes);
+    prev_recomputes = stats.recompute_count;
+
+    // 9. Removing ship PersistentId clears power_connected immediately.
+    app.world_mut().entity_mut(ship).remove::<PersistentId>();
+    app.update();
+    let stats = *app.world().resource::<PowerFloodFillStats>();
+    assert!(stats.recompute_count > prev_recomputes);
+    assert!(
+        !app.world()
+            .get::<ShipInteriorGrid>(ship)
+            .expect("grid")
+            .get(1, 1)
+            .expect("tile")
+            .power_connected
+    );
+}
+
+#[cfg(feature = "dev-tools")]
+#[test]
+fn dev_hazard_toggle_conduit_recomputes_immediately_while_paused() {
+    use project_horizon::systems::{DevHazardAction, DevHazardCommand};
+
+    let mut app = setup_headless_sim_app();
+    app.world_mut().resource_mut::<SimClock>().paused = true;
+
+    let ship_pid = PersistentId(9970);
+    let grid = build_grid(5, 3, &["#####", "#...#", "#####"]);
+    let ship = app
+        .world_mut()
+        .spawn((ship_pid, grid, ShipPowerPolicy::default()))
+        .id();
+    app.world_mut().spawn((
+        PersistentId(9971),
+        make_sub(ship_pid, SubmoduleCategory::Reactor, 1, 1, 10.0, 0.0),
+    ));
+    app.world_mut().spawn((
+        PersistentId(9972),
+        make_sub(ship_pid, SubmoduleCategory::LifeSupport, 3, 1, 0.0, 3.0),
+    ));
+
+    app.update();
+    let initial = app
+        .world()
+        .resource::<PowerFloodFillStats>()
+        .recompute_count;
+    assert!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship)
+            .expect("grid")
+            .get(3, 1)
+            .expect("tile")
+            .power_connected
+    );
+
+    // Sever conduit via dev-tools while paused: takes effect on the same frame via
+    // `apply_dev_hazard_commands_system`, and `power_flood_fill_system` syncs its cache
+    // on the next `FixedUpdate` tick, then skips steady-state ticks after.
+    app.world_mut().write_message(DevHazardCommand {
+        ship_entity: ship,
+        tile: GridPos(2, 1),
+        action: DevHazardAction::ToggleConduit,
+    });
+    app.update();
+    assert!(
+        !app.world()
+            .get::<ShipInteriorGrid>(ship)
+            .expect("grid")
+            .get(3, 1)
+            .expect("tile")
+            .power_connected
+    );
+    app.update();
+    let after_cut = *app.world().resource::<PowerFloodFillStats>();
+    assert!(after_cut.recompute_count > initial);
+
+    // Steady-state tick after cut must skip BFS.
+    app.update();
+    let after_cut_idle = *app.world().resource::<PowerFloodFillStats>();
+    assert_eq!(after_cut_idle.recompute_count, after_cut.recompute_count);
+    assert!(after_cut_idle.skipped_count > after_cut.skipped_count);
+
+    // Restore conduit via dev-tools while paused.
+    app.world_mut().write_message(DevHazardCommand {
+        ship_entity: ship,
+        tile: GridPos(2, 1),
+        action: DevHazardAction::ToggleConduit,
+    });
+    app.update();
+    assert!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship)
+            .expect("grid")
+            .get(3, 1)
+            .expect("tile")
+            .power_connected
+    );
+    app.update();
+    let after_restore = *app.world().resource::<PowerFloodFillStats>();
+    assert!(after_restore.recompute_count > after_cut.recompute_count);
+}
+
+#[test]
+fn multi_ship_dirty_flag_recomputes_only_affected_ship_and_handles_despawn() {
+    let mut app = setup_headless_sim_app();
+    app.world_mut().resource_mut::<SimClock>().paused = true;
+
+    let ship_a_pid = PersistentId(9980);
+    let ship_a = app
+        .world_mut()
+        .spawn((
+            ship_a_pid,
+            build_grid(5, 3, &["#####", "#...#", "#####"]),
+            ShipPowerPolicy::default(),
+        ))
+        .id();
+    app.world_mut().spawn((
+        PersistentId(9981),
+        make_sub(ship_a_pid, SubmoduleCategory::Reactor, 1, 1, 10.0, 0.0),
+    ));
+
+    let ship_b_pid = PersistentId(9990);
+    let ship_b = app
+        .world_mut()
+        .spawn((
+            ship_b_pid,
+            build_grid(5, 3, &["#####", "#...#", "#####"]),
+            ShipPowerPolicy::default(),
+        ))
+        .id();
+    app.world_mut().spawn((
+        PersistentId(9991),
+        make_sub(ship_b_pid, SubmoduleCategory::Reactor, 1, 1, 10.0, 0.0),
+    ));
+
+    app.update();
+    let baseline = *app.world().resource::<PowerFloodFillStats>();
+    let total_ships = app
+        .world_mut()
+        .query::<&ShipInteriorGrid>()
+        .iter(app.world())
+        .count() as u64;
+
+    // Modify only ship A's conduit -> exactly 1 recompute (ship A) and all other ships skipped.
+    {
+        let mut g = app
+            .world_mut()
+            .get_mut::<ShipInteriorGrid>(ship_a)
+            .expect("grid a");
+        g.get_mut(2, 1).expect("tile").conduit_intact = false;
+    }
+    app.update();
+    let after_a = *app.world().resource::<PowerFloodFillStats>();
+    assert_eq!(after_a.recompute_count - baseline.recompute_count, 1);
+    assert_eq!(
+        after_a.skipped_count - baseline.skipped_count,
+        total_ships - 1
+    );
+
+    // Spawn a brand-new ship C while paused -> only ship C recomputes (existing ships skipped).
+    let ship_c_pid = PersistentId(9995);
+    let ship_c = app
+        .world_mut()
+        .spawn((
+            ship_c_pid,
+            build_grid(5, 3, &["#####", "#...#", "#####"]),
+            ShipPowerPolicy::default(),
+        ))
+        .id();
+    app.world_mut().spawn((
+        PersistentId(9996),
+        make_sub(ship_c_pid, SubmoduleCategory::Reactor, 1, 1, 10.0, 0.0),
+    ));
+    app.update();
+    let after_c = *app.world().resource::<PowerFloodFillStats>();
+    assert_eq!(after_c.recompute_count - after_a.recompute_count, 1);
+    assert_eq!(after_c.skipped_count - after_a.skipped_count, total_ships);
+    assert!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship_c)
+            .expect("grid c")
+            .get(3, 1)
+            .expect("tile")
+            .power_connected
+    );
+
+    // Despawn ship A cleanly and ensure remaining ships stay skipped without errors.
+    app.world_mut().despawn(ship_a);
+    app.update();
+    let after_despawn = *app.world().resource::<PowerFloodFillStats>();
+    assert_eq!(after_despawn.recompute_count, after_c.recompute_count);
+    assert_eq!(
+        after_despawn.skipped_count - after_c.skipped_count,
+        total_ships
+    );
+    assert!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship_b)
+            .expect("grid b")
+            .get(3, 1)
+            .expect("tile")
+            .power_connected
+    );
+}
+
+#[test]
+fn power_flood_fill_handles_invalid_grid_dimensions_and_skips_steady_state() {
+    let mut app = setup_headless_sim_app();
+    app.world_mut().resource_mut::<SimClock>().paused = true;
+
+    let ship_pid = PersistentId(9999);
+    let mut tile = make_tile(TileKind::Floor, 0.0);
+    tile.power_connected = true;
+    let ship = app
+        .world_mut()
+        .spawn((
+            ship_pid,
+            ShipInteriorGrid {
+                width: 2,
+                height: 2,
+                tiles: vec![tile],
+            },
+            ShipPowerPolicy::default(),
+        ))
+        .id();
+
+    app.update();
+    let after_first = *app.world().resource::<PowerFloodFillStats>();
+    assert!(
+        !app.world()
+            .get::<ShipInteriorGrid>(ship)
+            .expect("grid")
+            .tiles[0]
+            .power_connected
+    );
+
+    app.update();
+    let after_second = *app.world().resource::<PowerFloodFillStats>();
+    assert_eq!(after_second.recompute_count, after_first.recompute_count);
+    assert!(after_second.skipped_count > after_first.skipped_count);
+}
+
+#[test]
+fn same_frame_remove_and_reinsert_policy_and_persistent_id_triggers_recompute() {
+    let mut app = setup_headless_sim_app();
+    app.world_mut().resource_mut::<SimClock>().paused = true;
+
+    // 1. ShipPowerPolicy: start cached as default Balanced, then same-frame remove + insert(Combat).
+    let ship_pid = PersistentId(9985);
+    let ship = app
+        .world_mut()
+        .spawn((
+            ship_pid,
+            build_grid(7, 3, &["#######", "#.....#", "#######"]),
+            ShipPowerPolicy::default(),
+        ))
+        .id();
+    app.world_mut().spawn((
+        PersistentId(9986),
+        make_sub(ship_pid, SubmoduleCategory::Reactor, 1, 1, 10.0, 0.0),
+    ));
+    let ls = app
+        .world_mut()
+        .spawn((
+            PersistentId(9987),
+            make_sub(ship_pid, SubmoduleCategory::LifeSupport, 3, 1, 0.0, 6.0),
+        ))
+        .id();
+    let shield = app
+        .world_mut()
+        .spawn((
+            PersistentId(9988),
+            make_sub(ship_pid, SubmoduleCategory::Shield, 5, 1, 0.0, 6.0),
+        ))
+        .id();
+
+    app.update();
+    let after_init = app
+        .world()
+        .resource::<PowerFloodFillStats>()
+        .recompute_count;
+    assert!(!app.world().get::<Submodule>(ls).expect("ls").power_shed);
+    assert!(
+        app.world()
+            .get::<Submodule>(shield)
+            .expect("shield")
+            .power_shed
+    );
+
+    // Same-frame remove + re-insert Combat policy on a ship cached with default Balanced.
+    app.world_mut()
+        .entity_mut(ship)
+        .remove::<ShipPowerPolicy>()
+        .insert(ShipPowerPolicy::from_preset(PowerPolicyPreset::Combat));
+    app.update();
+    let after_policy_swap = app
+        .world()
+        .resource::<PowerFloodFillStats>()
+        .recompute_count;
+    assert!(
+        after_policy_swap > after_init,
+        "same-frame remove + insert(Combat) must trigger recompute even when cached policy was default"
+    );
+    assert!(app.world().get::<Submodule>(ls).expect("ls").power_shed);
+    assert!(
+        !app.world()
+            .get::<Submodule>(shield)
+            .expect("shield")
+            .power_shed
+    );
+
+    // 2. PersistentId: start cached as None, then same-frame insert + remove + insert.
+    let anon_ship_pid = PersistentId(9989);
+    let anon_ship = app
+        .world_mut()
+        .spawn((
+            build_grid(5, 3, &["#####", "#...#", "#####"]),
+            ShipPowerPolicy::default(),
+        ))
+        .id();
+    app.world_mut().spawn((
+        PersistentId(9992),
+        make_sub(anon_ship_pid, SubmoduleCategory::Reactor, 1, 1, 10.0, 0.0),
+    ));
+
+    app.update();
+    let after_anon_init = app
+        .world()
+        .resource::<PowerFloodFillStats>()
+        .recompute_count;
+    assert!(
+        !app.world()
+            .get::<ShipInteriorGrid>(anon_ship)
+            .expect("anon grid")
+            .get(3, 1)
+            .expect("tile")
+            .power_connected
+    );
+
+    // Same-frame insert -> remove -> insert PersistentId on a ship cached as None.
+    app.world_mut()
+        .entity_mut(anon_ship)
+        .insert(anon_ship_pid)
+        .remove::<PersistentId>()
+        .insert(anon_ship_pid);
+    app.update();
+    let after_pid_swap = app
+        .world()
+        .resource::<PowerFloodFillStats>()
+        .recompute_count;
+    assert!(
+        after_pid_swap > after_anon_init,
+        "same-frame insert + remove + insert PersistentId must trigger recompute from cached None"
+    );
+    assert!(
+        app.world()
+            .get::<ShipInteriorGrid>(anon_ship)
+            .expect("anon grid")
+            .get(3, 1)
+            .expect("tile")
+            .power_connected
     );
 }
