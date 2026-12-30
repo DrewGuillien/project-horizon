@@ -19,9 +19,9 @@ use crate::systems::commands::BezierWaypoint;
 use crate::systems::crew::is_tile_walkable;
 pub use crate::systems::power::is_submodule_powered_and_intact;
 use crate::systems::power::{
-    OVERHEAT_CLEAR_RATIO, OVERHEAT_THROTTLE_MULT, PASSIVE_COOLING_BASE_PER_SEC,
-    PASSIVE_COOLING_PROPORTIONAL_PER_SEC, apply_submodule_heat_impulse, sanitize_thermal_state,
-    step_submodule_thermal, submodule_brand_synergy_multiplier, submodule_thermal_multipliers,
+    OVERHEAT_THROTTLE_MULT, apply_submodule_heat_impulse, apply_thermal_heat_impulse,
+    cool_and_clear_thermal_overheat, sanitize_thermal_state, step_submodule_thermal,
+    submodule_brand_synergy_multiplier, submodule_thermal_multipliers,
 };
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -2686,14 +2686,7 @@ fn apply_drone_heat_impulse(drone: &mut TargetDrone, impulse: f32) {
         max_heat: DEFAULT_SUBMODULE_MAX_HEAT,
         overheated: drone.thermal_overheated,
     };
-    let max_heat = sanitize_thermal_state(&mut thermal);
-    if impulse.is_finite() && impulse > 0.0 {
-        thermal.heat += impulse;
-        if thermal.heat >= max_heat {
-            thermal.overheated = true;
-            thermal.heat = max_heat;
-        }
-    }
+    apply_thermal_heat_impulse(&mut thermal, DEFAULT_SUBMODULE_MAX_HEAT, impulse);
     drone.thermal_heat = thermal.heat;
     drone.thermal_overheated = thermal.overheated;
 }
@@ -2708,21 +2701,10 @@ fn step_drone_thermal(drone: &mut TargetDrone, dt_secs: f32) {
         overheated: drone.thermal_overheated,
     };
     let max_heat = sanitize_thermal_state(&mut thermal);
-
     if thermal.heat >= max_heat {
         thermal.overheated = true;
     }
-    if thermal.heat > 0.0 {
-        let cooling = (PASSIVE_COOLING_BASE_PER_SEC
-            + PASSIVE_COOLING_PROPORTIONAL_PER_SEC * thermal.heat)
-            * dt_secs;
-        thermal.heat = (thermal.heat - cooling).max(0.0);
-    }
-    thermal.heat = thermal.heat.min(max_heat);
-    if thermal.overheated && thermal.heat <= max_heat * OVERHEAT_CLEAR_RATIO {
-        thermal.overheated = false;
-    }
-
+    cool_and_clear_thermal_overheat(&mut thermal, max_heat, dt_secs);
     drone.thermal_heat = thermal.heat;
     drone.thermal_overheated = thermal.overheated;
 }
