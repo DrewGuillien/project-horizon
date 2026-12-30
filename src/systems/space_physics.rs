@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
 
-/// World-space side length of one `ShipInteriorGrid` tile (matches `ui::ship_view::TILE_SIZE`).
+/// World-space side length of one `ShipInteriorGrid` tile (single source of truth for sim and UI).
 pub const TILE_WORLD_SIZE: f32 = 48.0;
 
 const PD_ORDNANCE_INTERCEPT_RADIUS: f32 = 18.0;

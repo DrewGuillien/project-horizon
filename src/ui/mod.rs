@@ -149,10 +149,11 @@ pub use ship_view::{
     ConduitState, RenderedShipRegistry, ShipRenderAssets, ShipVisualRoot, StationAlertKind,
     StationBadgeSpec, StationStatusBadgeSpec, StationStatusKind, SubmoduleAimPivot,
     SubmoduleSilhouette, SubmoduleVisualRoot, SubmoduleVisualSpec, TILE_SIZE, TileSilhouette,
-    TileVisualSlot, TileVisualSpec, classify_station_alert, classify_station_status_with_weapon,
-    grid_to_local_center, resolve_ship_world_transform, submodule_to_local_center,
-    submodule_visual_spec, submodule_visual_spec_for_context, sync_ship_visuals_system,
-    sync_submodule_visuals_system, tile_visual_spec, tile_visual_spec_for_context,
+    TileVisualSlot, TileVisualSpec, classify_station_alert, classify_station_status_badge,
+    classify_station_status_with_weapon, grid_to_local_center, resolve_ship_world_transform,
+    submodule_to_local_center, submodule_visual_spec, submodule_visual_spec_for_context,
+    sync_ship_visuals_system, sync_submodule_visuals_system, tile_visual_spec,
+    tile_visual_spec_for_context,
 };
 pub use space_backdrop::{
     BACKDROP_GRID_HALF_LINES, BACKDROP_GRID_SPACING, BACKDROP_MAJOR_INTERVAL, BACKDROP_STAR_COUNT,

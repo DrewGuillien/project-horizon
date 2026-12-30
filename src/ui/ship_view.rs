@@ -10,7 +10,7 @@ use crate::components::{
 };
 use crate::resources::{DataRegistry, GasDef, HullDef, SpeciesDef};
 use crate::systems::{
-    ShipStationManning, is_mannable_station, is_submodule_powered_and_intact,
+    ShipStationManning, TILE_WORLD_SIZE, is_mannable_station, is_submodule_powered_and_intact,
     resolve_station_manning,
 };
 use crate::ui::camera::CameraRig;
@@ -30,8 +30,9 @@ use bevy::prelude::*;
 use bevy::text::{FontSize, FontWeight};
 use std::collections::HashMap;
 
-/// World-space side length of one `ShipInteriorGrid` tile at orthographic `scale = 1.0`.
-pub const TILE_SIZE: f32 = 48.0;
+/// World-space side length of one `ShipInteriorGrid` tile at orthographic `scale = 1.0`,
+/// re-exported from [`TILE_WORLD_SIZE`] so simulation and UI share one authoritative constant.
+pub const TILE_SIZE: f32 = TILE_WORLD_SIZE;
 
 const Z_UNDER_HULL: f32 = 0.0;
 const Z_TILE_BASE: f32 = 1.0;
@@ -110,11 +111,12 @@ pub fn classify_station_alert(
         && sub.health > 0.0
         && is_submodule_powered_and_intact(grid, sub);
     if !powered_and_intact {
+        let spec = classify_station_status_badge(WeaponStatusFlags::NO_POWER, false, "MANNED");
         return Some(StationBadgeSpec {
             alert: StationAlertKind::NoPower,
-            tag: "NO POWER",
-            icon_label: "[X]",
-            border_color: palette::DOOR_CLOSED_LEAF,
+            tag: spec.tag,
+            icon_label: spec.icon_label,
+            border_color: spec.border_color,
         });
     }
 
@@ -160,25 +162,17 @@ pub fn classify_station_alert(
         _ => return None,
     };
 
-    Some(match alert {
-        StationAlertKind::Operational => StationBadgeSpec {
-            alert,
-            tag: "MANNED",
-            icon_label: "[OK]",
-            border_color: palette::DOOR_OPEN_SEAL,
-        },
-        StationAlertKind::Unmanned => StationBadgeSpec {
-            alert,
-            tag: "UNMANNED",
-            icon_label: "[!]",
-            border_color: palette::DOOR_LOCK_BAR,
-        },
-        StationAlertKind::NoPower => StationBadgeSpec {
-            alert,
-            tag: "NO POWER",
-            icon_label: "[X]",
-            border_color: palette::DOOR_CLOSED_LEAF,
-        },
+    let flags = match alert {
+        StationAlertKind::Operational => WeaponStatusFlags::NONE,
+        StationAlertKind::Unmanned => WeaponStatusFlags::UNMANNED,
+        StationAlertKind::NoPower => WeaponStatusFlags::NO_POWER,
+    };
+    let spec = classify_station_status_badge(flags, false, "MANNED");
+    Some(StationBadgeSpec {
+        alert,
+        tag: spec.tag,
+        icon_label: spec.icon_label,
+        border_color: spec.border_color,
     })
 }
 
@@ -199,7 +193,69 @@ pub struct StationStatusBadgeSpec {
     pub kind: StationStatusKind,
     pub tag: &'static str,
     pub icon_label: &'static str,
+    pub bg_color: Color,
     pub border_color: Color,
+}
+
+/// Derives the highest-priority non-color-only station/weapon status badge from combat flags and
+/// thermal overheat state (`NO POWER` > `UNMANNED` > `OVERHEAT` > `OUT OF ARC` > `SLEWING` >
+/// operational).
+///
+/// Pass `"MANNED"` for interior station overlays or `"READY"` for tactical weapon hardpoint cards.
+pub fn classify_station_status_badge(
+    flags: WeaponStatusFlags,
+    overheated: bool,
+    operational_tag: &'static str,
+) -> StationStatusBadgeSpec {
+    if flags.contains(WeaponStatusFlags::NO_POWER) {
+        StationStatusBadgeSpec {
+            kind: StationStatusKind::NoPower,
+            tag: "NO POWER",
+            icon_label: "[X]",
+            bg_color: Color::srgba(0.45, 0.14, 0.02, 0.95),
+            border_color: palette::DOOR_CLOSED_LEAF,
+        }
+    } else if flags.contains(WeaponStatusFlags::UNMANNED) {
+        StationStatusBadgeSpec {
+            kind: StationStatusKind::Unmanned,
+            tag: "UNMANNED",
+            icon_label: "[!]",
+            bg_color: Color::srgba(0.38, 0.32, 0.04, 0.95),
+            border_color: palette::DOOR_LOCK_BAR,
+        }
+    } else if overheated || flags.contains(WeaponStatusFlags::OVERHEATED) {
+        StationStatusBadgeSpec {
+            kind: StationStatusKind::Overheated,
+            tag: "OVERHEAT",
+            icon_label: "[^]",
+            bg_color: Color::srgba(0.52, 0.18, 0.02, 0.95),
+            border_color: palette::HAZARD_FIRE,
+        }
+    } else if flags.contains(WeaponStatusFlags::OUT_OF_ARC) {
+        StationStatusBadgeSpec {
+            kind: StationStatusKind::OutOfArc,
+            tag: "OUT OF ARC",
+            icon_label: "[<>]",
+            bg_color: Color::srgba(0.36, 0.24, 0.04, 0.95),
+            border_color: palette::HARDPOINT_WEAPON,
+        }
+    } else if flags.contains(WeaponStatusFlags::SLEWING) {
+        StationStatusBadgeSpec {
+            kind: StationStatusKind::Slewing,
+            tag: "SLEWING",
+            icon_label: "[~]",
+            bg_color: Color::srgba(0.08, 0.24, 0.36, 0.95),
+            border_color: palette::CORRIDOR_RAIL,
+        }
+    } else {
+        StationStatusBadgeSpec {
+            kind: StationStatusKind::Operational,
+            tag: operational_tag,
+            icon_label: "[OK]",
+            bg_color: Color::srgba(0.00, 0.30, 0.22, 0.92),
+            border_color: palette::DOOR_OPEN_SEAL,
+        }
+    }
 }
 
 /// Classifies a mannable station's non-color-only badge status (`NO POWER`, `UNMANNED`,
@@ -213,61 +269,21 @@ pub fn classify_station_status_with_weapon(
     registry: Option<&DataRegistry>,
 ) -> Option<StationStatusBadgeSpec> {
     let base = classify_station_alert(sub_pid, sub, grid, manning, registry)?;
+    let mut flags = weapon_state
+        .map(|w| w.status_flags)
+        .unwrap_or(WeaponStatusFlags::NONE);
+    flags.remove(WeaponStatusFlags::NO_POWER | WeaponStatusFlags::UNMANNED);
     match base.alert {
-        StationAlertKind::NoPower => {
-            return Some(StationStatusBadgeSpec {
-                kind: StationStatusKind::NoPower,
-                tag: "NO POWER",
-                icon_label: "[X]",
-                border_color: palette::DOOR_CLOSED_LEAF,
-            });
-        }
-        StationAlertKind::Unmanned => {
-            return Some(StationStatusBadgeSpec {
-                kind: StationStatusKind::Unmanned,
-                tag: "UNMANNED",
-                icon_label: "[!]",
-                border_color: palette::DOOR_LOCK_BAR,
-            });
-        }
+        StationAlertKind::NoPower => flags.insert(WeaponStatusFlags::NO_POWER),
+        StationAlertKind::Unmanned => flags.insert(WeaponStatusFlags::UNMANNED),
         StationAlertKind::Operational => {}
     }
 
-    let flags = weapon_state
-        .map(|w| w.status_flags)
-        .unwrap_or(WeaponStatusFlags::NONE);
-
-    if sub.thermal.overheated || flags.contains(WeaponStatusFlags::OVERHEATED) {
-        return Some(StationStatusBadgeSpec {
-            kind: StationStatusKind::Overheated,
-            tag: "OVERHEAT",
-            icon_label: "[^]",
-            border_color: palette::HAZARD_FIRE,
-        });
-    }
-    if flags.contains(WeaponStatusFlags::OUT_OF_ARC) {
-        return Some(StationStatusBadgeSpec {
-            kind: StationStatusKind::OutOfArc,
-            tag: "OUT OF ARC",
-            icon_label: "[<>]",
-            border_color: palette::HARDPOINT_WEAPON,
-        });
-    }
-    if flags.contains(WeaponStatusFlags::SLEWING) {
-        return Some(StationStatusBadgeSpec {
-            kind: StationStatusKind::Slewing,
-            tag: "SLEWING",
-            icon_label: "[~]",
-            border_color: palette::CORRIDOR_RAIL,
-        });
-    }
-
-    Some(StationStatusBadgeSpec {
-        kind: StationStatusKind::Operational,
-        tag: "MANNED",
-        icon_label: "[OK]",
-        border_color: palette::DOOR_OPEN_SEAL,
-    })
+    Some(classify_station_status_badge(
+        flags,
+        sub.thermal.overheated,
+        "MANNED",
+    ))
 }
 
 /// Sanitizes an arbitrary float into `[0.0, 1.0]`, mapping non-finite values to `0.0`.

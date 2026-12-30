@@ -13,8 +13,8 @@ use project_horizon::components::{
 };
 use project_horizon::resources::{DataRegistry, PersistentIdGenerator};
 use project_horizon::systems::{
-    AssignCrewOrder, SelectCombatTarget, SetSimClock, SimPlugin, recompute_ship_power, spawn_drone,
-    spawn_ship,
+    AssignCrewOrder, SelectCombatTarget, SetSimClock, SimPlugin, TILE_WORLD_SIZE,
+    recompute_ship_power, spawn_drone, spawn_ship,
 };
 #[cfg(feature = "dev-tools")]
 use project_horizon::systems::{
@@ -28,11 +28,12 @@ use project_horizon::ui::{
     ShieldHudBarText, SubmoduleSilhouette, SubmoduleVisualRoot, TILE_SIZE, TargetSelectionReticle,
     TileInspectorTelemetryText, UiPlugin, WeaponCombatUiState, WeaponModeButton,
     WeaponMountSilhouette, WeaponMountVisualRoot, WeaponSlotHeaderText, WeaponSlotInspectButton,
-    WeaponSlotStatusText, bevy_asset_path, compute_target_range_and_bearing_deg, drone_pick_radius,
-    drone_visual_spec, format_tactical_shield_bar, format_tile_and_submodule_telemetry,
-    grid_to_local_center, pick_drone_at_world_pos, projectile_visual_spec, shield_arc_pct,
-    shield_arc_segment_count, submodule_visual_spec_for_context, weapon_firing_mode_label,
-    weapon_mount_tag, weapon_mount_visual_spec, weapon_role_tag, weapon_status_badge,
+    WeaponSlotStatusText, bevy_asset_path, classify_station_status_badge,
+    compute_target_range_and_bearing_deg, drone_pick_radius, drone_visual_spec,
+    format_tactical_shield_bar, format_tile_and_submodule_telemetry, grid_to_local_center,
+    pick_drone_at_world_pos, projectile_visual_spec, shield_arc_pct, shield_arc_segment_count,
+    submodule_visual_spec_for_context, weapon_firing_mode_label, weapon_mount_tag,
+    weapon_mount_visual_spec, weapon_role_tag, weapon_status_badge,
 };
 #[cfg(feature = "dev-tools")]
 use project_horizon::ui::{
@@ -169,6 +170,8 @@ fn pure_combat_ui_helpers_and_non_color_telemetry() {
         "Focus Target"
     );
 
+    assert_eq!(TILE_SIZE, TILE_WORLD_SIZE);
+
     let b_nopower = weapon_status_badge(WeaponStatusFlags::NO_POWER, false);
     let b_unmanned = weapon_status_badge(WeaponStatusFlags::UNMANNED, false);
     let b_overheat = weapon_status_badge(WeaponStatusFlags::NONE, true);
@@ -181,6 +184,65 @@ fn pure_combat_ui_helpers_and_non_color_telemetry() {
     assert_eq!(b_arc.tag, "OUT OF ARC");
     assert_eq!(b_slew.tag, "SLEWING");
     assert_eq!(b_ready.tag, "READY");
+    // Priority chain & parity between shared helper and weapon_status_badge.
+    let all_flags = WeaponStatusFlags::NO_POWER
+        | WeaponStatusFlags::UNMANNED
+        | WeaponStatusFlags::OVERHEATED
+        | WeaponStatusFlags::OUT_OF_ARC
+        | WeaponStatusFlags::SLEWING;
+    assert_eq!(
+        classify_station_status_badge(all_flags, true, "MANNED").tag,
+        "NO POWER"
+    );
+    let mut no_power_cleared = all_flags;
+    no_power_cleared.remove(WeaponStatusFlags::NO_POWER);
+    assert_eq!(
+        classify_station_status_badge(no_power_cleared, true, "MANNED").tag,
+        "UNMANNED"
+    );
+    assert_eq!(
+        classify_station_status_badge(
+            WeaponStatusFlags::OUT_OF_ARC | WeaponStatusFlags::SLEWING,
+            true,
+            "MANNED",
+        )
+        .tag,
+        "OVERHEAT"
+    );
+    assert_eq!(
+        classify_station_status_badge(
+            WeaponStatusFlags::OUT_OF_ARC | WeaponStatusFlags::SLEWING,
+            false,
+            "MANNED",
+        )
+        .tag,
+        "OUT OF ARC"
+    );
+    assert_eq!(
+        classify_station_status_badge(WeaponStatusFlags::SLEWING, false, "MANNED").tag,
+        "SLEWING"
+    );
+    let manned = classify_station_status_badge(WeaponStatusFlags::NONE, false, "MANNED");
+    assert_eq!(manned.tag, "MANNED");
+    assert_eq!(manned.icon_label, b_ready.icon);
+    assert_eq!(manned.border_color, b_ready.border_color);
+    assert_eq!(manned.bg_color, b_ready.bg_color);
+    for (flags, overheated) in [
+        (WeaponStatusFlags::NO_POWER, false),
+        (WeaponStatusFlags::UNMANNED, false),
+        (WeaponStatusFlags::OVERHEATED, false),
+        (WeaponStatusFlags::NONE, true),
+        (WeaponStatusFlags::OUT_OF_ARC, false),
+        (WeaponStatusFlags::SLEWING, false),
+        (WeaponStatusFlags::NONE, false),
+    ] {
+        let s = classify_station_status_badge(flags, overheated, "READY");
+        let w = weapon_status_badge(flags, overheated);
+        assert_eq!(s.tag, w.tag);
+        assert_eq!(s.icon_label, w.icon);
+        assert_eq!(s.border_color, w.border_color);
+        assert_eq!(s.bg_color, w.bg_color);
+    }
     // Every status pairs distinct text + non-color icon badge.
     let tags = [
         b_nopower.icon,
