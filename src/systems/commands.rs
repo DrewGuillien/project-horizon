@@ -9,10 +9,10 @@ use crate::components::{
     Submodule, TileKind, WeaponFiringMode, WeaponHardpointState,
 };
 #[cfg(feature = "dev-tools")]
-use crate::components::{Projectile, ShipHull, TargetDrone};
-#[cfg(feature = "dev-tools")]
-use crate::resources::PersistentIdGenerator;
+use crate::components::{Projectile, ShipHull, SubmoduleCategory, TargetDrone, ThermalState};
 use crate::resources::{DataRegistry, SimClock, SpeciesDef};
+#[cfg(feature = "dev-tools")]
+use crate::resources::{PersistentIdGenerator, SubmoduleDef};
 use crate::systems::crew::{
     CrewSimConfig, compute_crew_order_path_for_species, resolve_station_target_tile_for_species,
 };
@@ -192,6 +192,47 @@ pub struct DevClearDronesCommand;
 #[derive(Message, Debug, Clone, PartialEq, Eq)]
 pub struct DevSwitchShipHullCommand {
     pub hull_id: String,
+}
+
+/// Catalog `SubmoduleDef` ID injected by `DevToggleCrossBrandMismatchCommand` on non-Helios hulls.
+///
+/// Uses a real `helios_dynamics` module with `non_matching_penalty.extra_heat_multiplier: 1.20`
+/// so toggling it exercises the live `1.20x` thermal penalty and inspector readout without altering
+/// balanced factory loadouts in `assets/data/hulls.ron`.
+#[cfg(feature = "dev-tools")]
+pub const DEV_MISMATCH_SUBMODULE_ID: &str = "helios_thruster_m1";
+
+/// Catalog `SubmoduleDef` ID injected by `DevToggleBusAdapterCommand` when no `BusAdapter` exists.
+#[cfg(feature = "dev-tools")]
+pub const DEV_BUS_ADAPTER_SUBMODULE_ID: &str = "bus_adapter_universal";
+
+/// Marker component identifying a temporary cross-brand mismatch `Submodule` spawned by `dev-tools`.
+#[cfg(feature = "dev-tools")]
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DevTestMismatchSubmodule;
+
+/// Marker component identifying a temporary `BusAdapter` `Submodule` spawned by `dev-tools`.
+#[cfg(feature = "dev-tools")]
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DevTestBusAdapterSubmodule;
+
+/// Playtester command message toggling a `1.20x` cross-brand mismatch module (`dev-tools` feature).
+#[cfg(feature = "dev-tools")]
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DevToggleCrossBrandMismatchCommand {
+    pub ship_entity: Option<Entity>,
+    pub preferred_tile: Option<GridPos>,
+}
+
+/// Playtester command message toggling a `BusAdapter` on the active ship (`dev-tools` feature).
+///
+/// Removes a `dev-tools`-injected adapter if present, flips `active` on a pre-existing non-dev
+/// `BusAdapter`, or spawns `bus_adapter_universal` on a free pressurized floor tile otherwise.
+#[cfg(feature = "dev-tools")]
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DevToggleBusAdapterCommand {
+    pub ship_entity: Option<Entity>,
+    pub preferred_tile: Option<GridPos>,
 }
 
 /// Playtester hazard manipulation actions gated behind the `dev-tools` feature.
@@ -738,5 +779,280 @@ pub fn apply_dev_switch_ship_hull_commands_system(
         Err(err) => {
             warn!("DevSwitchShipHullCommand failed: {err}");
         }
+    }
+}
+
+/// Returns `true` if `pos` is an unoccupied `TileKind::Floor` tile meeting optional conduit/power criteria.
+#[cfg(feature = "dev-tools")]
+fn is_free_floor_candidate(
+    grid: &ShipInteriorGrid,
+    pos: GridPos,
+    require_powered_intact: bool,
+    require_conduit_intact: bool,
+) -> bool {
+    let Some(tile) = grid.get(pos.x(), pos.y()) else {
+        return false;
+    };
+    if tile.kind != TileKind::Floor || tile.submodule_id.is_some() {
+        return false;
+    }
+    if require_powered_intact
+        && (!tile.power_connected || !tile.conduit_intact || tile.breach_severity > 0.0)
+    {
+        return false;
+    }
+    if require_conduit_intact && !tile.conduit_intact {
+        return false;
+    }
+    true
+}
+
+/// Selects a deterministic unoccupied pressurized `Floor` tile for a `1x1` `dev-tools` submodule.
+///
+/// Prefers `preferred_tile` when free and conduit-intact, then powered/intact/unbreached floor
+/// tiles, then conduit-intact floor tiles, and finally any unoccupied floor tile.
+#[cfg(feature = "dev-tools")]
+pub fn find_free_pressurized_floor_tile(
+    grid: &ShipInteriorGrid,
+    preferred_tile: Option<GridPos>,
+) -> Option<GridPos> {
+    if let Some(pos) = preferred_tile
+        && is_free_floor_candidate(grid, pos, false, true)
+    {
+        return Some(pos);
+    }
+
+    for (req_powered, req_conduit) in [(true, true), (false, true), (false, false)] {
+        for y in 0..grid.height {
+            for x in 0..grid.width {
+                let pos = GridPos(x, y);
+                if is_free_floor_candidate(grid, pos, req_powered, req_conduit) {
+                    return Some(pos);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(feature = "dev-tools")]
+fn build_dev_submodule(def: &SubmoduleDef, ship_pid: PersistentId, grid_pos: GridPos) -> Submodule {
+    Submodule {
+        def_id: def.id.clone(),
+        display_name: def.display_name.clone(),
+        manufacturer_id: def.manufacturer_id.clone(),
+        category: def.category,
+        ship_id: ship_pid,
+        grid_pos,
+        footprint: def.footprint,
+        power_output_mw: def.power_output_mw,
+        power_draw_mw: def.power_draw_mw,
+        gas_generation: def.gas_generation.clone(),
+        gas_scrubbing: def.gas_scrubbing.clone(),
+        supports_automation: def.supports_automation,
+        hardpoint_id: None,
+        active: true,
+        health: 100.0,
+        thermal: ThermalState::default(),
+    }
+}
+
+#[cfg(feature = "dev-tools")]
+fn clear_submodule_tile_links(grid: &mut ShipInteriorGrid, sub_pid: PersistentId) {
+    for tile in &mut grid.tiles {
+        if tile.submodule_id == Some(sub_pid) {
+            tile.submodule_id = None;
+        }
+    }
+}
+
+/// Consumes `DevToggleCrossBrandMismatchCommand` messages (`dev-tools`) and injects or removes
+/// a real non-exempt `helios_thruster_m1` (`1.20x` extra heat) on the active non-Helios hull.
+#[cfg(feature = "dev-tools")]
+#[allow(clippy::too_many_arguments)]
+pub fn apply_dev_toggle_cross_brand_mismatch_commands_system(
+    mut commands: Commands,
+    mut cmds: MessageReader<DevToggleCrossBrandMismatchCommand>,
+    registry: Option<Res<DataRegistry>>,
+    mut id_gen: ResMut<PersistentIdGenerator>,
+    mut ships: Query<(Entity, &PersistentId, &ShipHull, &mut ShipInteriorGrid)>,
+    dev_mismatches: Query<(Entity, &PersistentId, &Submodule), With<DevTestMismatchSubmodule>>,
+) {
+    let buffered: Vec<DevToggleCrossBrandMismatchCommand> = cmds.read().copied().collect();
+    if buffered.is_empty() {
+        return;
+    }
+
+    let mut active_by_ship: std::collections::HashMap<PersistentId, Vec<(Entity, PersistentId)>> =
+        std::collections::HashMap::new();
+    for (ent, pid, sub) in &dev_mismatches {
+        active_by_ship
+            .entry(sub.ship_id)
+            .or_default()
+            .push((ent, *pid));
+    }
+
+    for cmd in buffered {
+        let target_ship_ent = cmd
+            .ship_entity
+            .filter(|&e| ships.get(e).is_ok())
+            .or_else(|| ships.iter().next().map(|(e, _, _, _)| e));
+        let Some(ship_ent) = target_ship_ent else {
+            continue;
+        };
+        let Ok((_, &ship_pid, hull, mut grid)) = ships.get_mut(ship_ent) else {
+            continue;
+        };
+
+        let existing = active_by_ship.remove(&ship_pid).unwrap_or_default();
+        if !existing.is_empty() {
+            for (sub_ent, sub_pid) in existing {
+                clear_submodule_tile_links(&mut grid, sub_pid);
+                commands.entity(sub_ent).despawn();
+            }
+            continue;
+        }
+
+        let Some(registry) = registry.as_deref() else {
+            warn!("DevToggleCrossBrandMismatchCommand ignored: DataRegistry unavailable");
+            continue;
+        };
+        let Some(sub_def) = registry.submodule(DEV_MISMATCH_SUBMODULE_ID) else {
+            warn!(
+                "DevToggleCrossBrandMismatchCommand ignored: missing submodule `{DEV_MISMATCH_SUBMODULE_ID}`"
+            );
+            continue;
+        };
+        let is_exempt = registry
+            .manufacturer(&sub_def.manufacturer_id)
+            .is_some_and(|m| m.cross_brand_penalty_exempt);
+        if is_exempt || sub_def.manufacturer_id == hull.manufacturer_id {
+            warn!(
+                "DevToggleCrossBrandMismatchCommand ignored: `{}` does not mismatch hull `{}` (`{}`)",
+                sub_def.id, hull.hull_id, hull.manufacturer_id
+            );
+            continue;
+        }
+        let Some(pos) = find_free_pressurized_floor_tile(&grid, cmd.preferred_tile) else {
+            warn!(
+                "DevToggleCrossBrandMismatchCommand ignored: no free pressurized floor tile on `{}`",
+                hull.hull_id
+            );
+            continue;
+        };
+
+        let sub_pid = id_gen.allocate();
+        if let Some(tile) = grid.get_mut(pos.x(), pos.y()) {
+            tile.submodule_id = Some(sub_pid);
+        }
+        let sub = build_dev_submodule(sub_def, ship_pid, pos);
+        let spawned_ent = commands
+            .spawn((sub_pid, sub, DevTestMismatchSubmodule))
+            .id();
+        active_by_ship
+            .entry(ship_pid)
+            .or_default()
+            .push((spawned_ent, sub_pid));
+    }
+}
+
+/// Consumes `DevToggleBusAdapterCommand` messages (`dev-tools`) to install/remove a universal
+/// `BusAdapter` (or toggle `active` on a pre-existing non-dev `BusAdapter`) on the active ship.
+#[cfg(feature = "dev-tools")]
+#[allow(clippy::too_many_arguments)]
+pub fn apply_dev_toggle_bus_adapter_commands_system(
+    mut commands: Commands,
+    mut cmds: MessageReader<DevToggleBusAdapterCommand>,
+    registry: Option<Res<DataRegistry>>,
+    mut id_gen: ResMut<PersistentIdGenerator>,
+    mut ships: Query<(Entity, &PersistentId, &mut ShipInteriorGrid), With<ShipHull>>,
+    mut bus_adapters: Query<(
+        Entity,
+        &PersistentId,
+        &mut Submodule,
+        Has<DevTestBusAdapterSubmodule>,
+    )>,
+) {
+    let buffered: Vec<DevToggleBusAdapterCommand> = cmds.read().copied().collect();
+    if buffered.is_empty() {
+        return;
+    }
+
+    let mut spawned_dev_by_ship: std::collections::HashMap<
+        PersistentId,
+        Vec<(Entity, PersistentId)>,
+    > = std::collections::HashMap::new();
+    for (ent, pid, sub, is_dev) in &bus_adapters {
+        if is_dev && sub.category == SubmoduleCategory::BusAdapter {
+            spawned_dev_by_ship
+                .entry(sub.ship_id)
+                .or_default()
+                .push((ent, *pid));
+        }
+    }
+
+    for cmd in buffered {
+        let target_ship_ent = cmd
+            .ship_entity
+            .filter(|&e| ships.get(e).is_ok())
+            .or_else(|| ships.iter().next().map(|(e, _, _)| e));
+        let Some(ship_ent) = target_ship_ent else {
+            continue;
+        };
+        let Ok((_, &ship_pid, mut grid)) = ships.get_mut(ship_ent) else {
+            continue;
+        };
+
+        let existing_dev = spawned_dev_by_ship.remove(&ship_pid).unwrap_or_default();
+        if !existing_dev.is_empty() {
+            for (sub_ent, sub_pid) in existing_dev {
+                clear_submodule_tile_links(&mut grid, sub_pid);
+                commands.entity(sub_ent).despawn();
+            }
+            continue;
+        }
+
+        let mut toggled_existing = false;
+        for (_, _, mut sub, is_dev) in &mut bus_adapters {
+            if !is_dev && sub.ship_id == ship_pid && sub.category == SubmoduleCategory::BusAdapter {
+                sub.active = !sub.active;
+                toggled_existing = true;
+            }
+        }
+        if toggled_existing {
+            continue;
+        }
+
+        let Some(registry) = registry.as_deref() else {
+            warn!("DevToggleBusAdapterCommand ignored: DataRegistry unavailable");
+            continue;
+        };
+        let Some(adapter_def) = registry.submodule(DEV_BUS_ADAPTER_SUBMODULE_ID) else {
+            warn!(
+                "DevToggleBusAdapterCommand ignored: missing submodule `{DEV_BUS_ADAPTER_SUBMODULE_ID}`"
+            );
+            continue;
+        };
+        let Some(pos) = find_free_pressurized_floor_tile(&grid, cmd.preferred_tile) else {
+            warn!(
+                "DevToggleBusAdapterCommand ignored: no free pressurized floor tile on ship {:?}",
+                ship_pid
+            );
+            continue;
+        };
+
+        let sub_pid = id_gen.allocate();
+        if let Some(tile) = grid.get_mut(pos.x(), pos.y()) {
+            tile.submodule_id = Some(sub_pid);
+        }
+        let sub = build_dev_submodule(adapter_def, ship_pid, pos);
+        let spawned_ent = commands
+            .spawn((sub_pid, sub, DevTestBusAdapterSubmodule))
+            .id();
+        spawned_dev_by_ship
+            .entry(ship_pid)
+            .or_default()
+            .push((spawned_ent, sub_pid));
     }
 }

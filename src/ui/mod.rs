@@ -68,10 +68,11 @@ pub use dev_tools::{
     DEV_DRONE_SPAWN_OPTIONS, DEV_HULL_SWITCH_OPTIONS, DevActionButton, DevActionButtonText,
     DevClearDronesButton, DevDroneSandboxHeaderText, DevGasAdjustButton, DevGasAdjustButtonText,
     DevHotkeyAction, DevHullSwitchButton, DevHullSwitchButtonText, DevPaletteAction,
-    DevSpawnDroneButton, DevToolsDrawerBody, DevToolsGasContainer, DevToolsPaletteRoot,
-    DevToolsState, DevToolsTelemetryText, DevToolsToggleButton, DevToolsToggleText,
-    dev_drone_spawn_pose, dev_hotkey_command, dev_tools_hotkey_system,
-    spawn_dev_tools_palette_system, sync_dev_tools_palette_system,
+    DevSpawnDroneButton, DevToggleBusAdapterButton, DevToggleBusAdapterButtonText,
+    DevToggleMismatchButton, DevToggleMismatchButtonText, DevToolsDrawerBody, DevToolsGasContainer,
+    DevToolsPaletteRoot, DevToolsState, DevToolsTelemetryText, DevToolsToggleButton,
+    DevToolsToggleText, dev_drone_spawn_pose, dev_hotkey_command, dev_tools_hotkey_system,
+    spawn_dev_tools_palette_system, sync_dev_brand_sandbox_system, sync_dev_tools_palette_system,
 };
 pub use flight_pen_tool::{
     ClampedWaypointHandles, INCOMING_HANDLE_LOCK_RADIUS, INCOMING_HANDLE_LOCK_T,
@@ -156,6 +157,7 @@ use crate::systems::{
 #[cfg(feature = "dev-tools")]
 use crate::systems::{
     DevClearDronesCommand, DevHazardCommand, DevSpawnDroneCommand, DevSwitchShipHullCommand,
+    DevToggleBusAdapterCommand, DevToggleCrossBrandMismatchCommand,
 };
 use bevy::asset::AssetPlugin;
 use bevy::input::mouse::MouseWheel;
@@ -261,6 +263,20 @@ impl Plugin for UiPlugin {
             .contains_resource::<Messages<DevSwitchShipHullCommand>>()
         {
             app.add_message::<DevSwitchShipHullCommand>();
+        }
+        #[cfg(feature = "dev-tools")]
+        if !app
+            .world()
+            .contains_resource::<Messages<DevToggleCrossBrandMismatchCommand>>()
+        {
+            app.add_message::<DevToggleCrossBrandMismatchCommand>();
+        }
+        #[cfg(feature = "dev-tools")]
+        if !app
+            .world()
+            .contains_resource::<Messages<DevToggleBusAdapterCommand>>()
+        {
+            app.add_message::<DevToggleBusAdapterCommand>();
         }
 
         if !app.world().contains_resource::<ClearColor>() {
@@ -381,7 +397,8 @@ impl Plugin for UiPlugin {
         #[cfg(feature = "dev-tools")]
         app.add_systems(
             Update,
-            sync_dev_tools_palette_system.after(SimCommandSet::Apply),
+            (sync_dev_tools_palette_system, sync_dev_brand_sandbox_system)
+                .after(SimCommandSet::Apply),
         );
     }
 }

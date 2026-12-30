@@ -5,12 +5,14 @@
 
 use crate::components::{
     CrewLocation, CrewMember, MAX_DEEP_SCAR_LEVEL, PersistentId, ShipHull, ShipInteriorGrid,
-    ShipTile, SpaceTransform, Submodule, TargetDrone, WeaponHardpointState,
+    ShipTile, SpaceTransform, Submodule, SubmoduleCategory, TargetDrone, WeaponHardpointState,
 };
 use crate::resources::{DataRegistry, GasDef};
 use crate::systems::{
-    DevClearDronesCommand, DevHazardAction, DevHazardCommand, DevSpawnDroneCommand,
-    DevSwitchShipHullCommand, ToggleDoor, tile_has_conduit, tile_has_door,
+    DEV_MISMATCH_SUBMODULE_ID, DevClearDronesCommand, DevHazardAction, DevHazardCommand,
+    DevSpawnDroneCommand, DevSwitchShipHullCommand, DevTestBusAdapterSubmodule,
+    DevTestMismatchSubmodule, DevToggleBusAdapterCommand, DevToggleCrossBrandMismatchCommand,
+    ToggleDoor, tile_has_conduit, tile_has_door,
 };
 use crate::ui::hud::hud_palette;
 use crate::ui::overlays::{gas_abbreviation, resolve_tile_and_submodule_telemetry};
@@ -228,6 +230,22 @@ pub struct DevClearDronesButton;
 /// Marker component for the live drone count header in `dev-tools`.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct DevDroneSandboxHeaderText;
+
+/// Marker component identifying the button-only cross-brand `1.20x` mismatch toggle in `dev-tools`.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct DevToggleMismatchButton;
+
+/// Marker component for the label text inside `DevToggleMismatchButton`.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct DevToggleMismatchButtonText;
+
+/// Marker component identifying the button-only `BusAdapter` toggle in `dev-tools`.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct DevToggleBusAdapterButton;
+
+/// Marker component for the label text inside `DevToggleBusAdapterButton`.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct DevToggleBusAdapterButtonText;
 
 /// Spawns the top-right `dev-tools` playtester control palette on `Startup`.
 pub fn spawn_dev_tools_palette_system(
@@ -511,6 +529,92 @@ pub fn spawn_dev_tools_palette_system(
                                 ));
                             });
                     }
+                });
+
+                body.spawn((
+                    Text::new("Brand / Thermal Sandbox:"),
+                    TextFont {
+                        font_size: FontSize::Px(11.0),
+                        weight: FontWeight::BOLD,
+                        ..default()
+                    },
+                    TextColor(hud_palette::TEXT_MUTED),
+                ));
+
+                body.spawn((
+                    Button,
+                    Hovered::default(),
+                    DevToggleMismatchButton,
+                    Node {
+                        padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+                        border: UiRect::all(Val::Px(1.0)),
+                        border_radius: BorderRadius::all(Val::Px(4.0)),
+                        justify_content: JustifyContent::FlexStart,
+                        ..default()
+                    },
+                    BackgroundColor(hud_palette::BTN_IDLE_BG),
+                    BorderColor::all(hud_palette::BTN_IDLE_BORDER),
+                    observe(
+                        |_activate: On<Activate>,
+                         selected: Res<SelectedTileState>,
+                         mut writer: MessageWriter<DevToggleCrossBrandMismatchCommand>| {
+                            let target = selected.selected.or(selected.hovered);
+                            writer.write(DevToggleCrossBrandMismatchCommand {
+                                ship_entity: target.map(|t| t.ship_entity),
+                                preferred_tile: target.map(|t| t.pos),
+                            });
+                        },
+                    ),
+                ))
+                .with_children(|btn| {
+                    btn.spawn((
+                        DevToggleMismatchButtonText,
+                        Text::new("Mismatch 1.20x: Inject (Helios)"),
+                        TextFont {
+                            font_size: FontSize::Px(11.0),
+                            weight: FontWeight::MEDIUM,
+                            ..default()
+                        },
+                        TextColor(hud_palette::TEXT_PRIMARY),
+                    ));
+                });
+
+                body.spawn((
+                    Button,
+                    Hovered::default(),
+                    DevToggleBusAdapterButton,
+                    Node {
+                        padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+                        border: UiRect::all(Val::Px(1.0)),
+                        border_radius: BorderRadius::all(Val::Px(4.0)),
+                        justify_content: JustifyContent::FlexStart,
+                        ..default()
+                    },
+                    BackgroundColor(hud_palette::BTN_IDLE_BG),
+                    BorderColor::all(hud_palette::BTN_IDLE_BORDER),
+                    observe(
+                        |_activate: On<Activate>,
+                         selected: Res<SelectedTileState>,
+                         mut writer: MessageWriter<DevToggleBusAdapterCommand>| {
+                            let target = selected.selected.or(selected.hovered);
+                            writer.write(DevToggleBusAdapterCommand {
+                                ship_entity: target.map(|t| t.ship_entity),
+                                preferred_tile: target.map(|t| t.pos),
+                            });
+                        },
+                    ),
+                ))
+                .with_children(|btn| {
+                    btn.spawn((
+                        DevToggleBusAdapterButtonText,
+                        Text::new("BusAdapter: Install (Mitigate)"),
+                        TextFont {
+                            font_size: FontSize::Px(11.0),
+                            weight: FontWeight::MEDIUM,
+                            ..default()
+                        },
+                        TextColor(hud_palette::TEXT_PRIMARY),
+                    ));
                 });
 
                 body.spawn((
@@ -1021,6 +1125,141 @@ pub fn sync_dev_tools_palette_system(
     }
     for (hovered, pressed, mut bg, mut border) in &mut drone_btn_query {
         let (next_bg, next_border) = dev_button_colors(true, false, hovered.get(), pressed);
+        bg.0 = next_bg;
+        *border = BorderColor::all(next_border);
+    }
+}
+
+/// Synchronizes the `dev-tools` Brand / Thermal Sandbox button labels and highlight states.
+#[allow(clippy::type_complexity)]
+pub fn sync_dev_brand_sandbox_system(
+    selected: Res<SelectedTileState>,
+    catalog: Option<Res<DataRegistry>>,
+    ships: Query<(Option<&PersistentId>, Option<&ShipHull>), With<ShipInteriorGrid>>,
+    submodules: Query<(
+        &Submodule,
+        Has<DevTestMismatchSubmodule>,
+        Has<DevTestBusAdapterSubmodule>,
+    )>,
+    mut text_sets: ParamSet<(
+        Query<(&mut Text, &mut TextColor), With<DevToggleMismatchButtonText>>,
+        Query<(&mut Text, &mut TextColor), With<DevToggleBusAdapterButtonText>>,
+    )>,
+    mut mismatch_btn_query: Query<
+        (
+            &Hovered,
+            Has<Pressed>,
+            &mut BackgroundColor,
+            &mut BorderColor,
+        ),
+        (
+            With<DevToggleMismatchButton>,
+            Without<DevToggleBusAdapterButton>,
+        ),
+    >,
+    mut bus_adapter_btn_query: Query<
+        (
+            &Hovered,
+            Has<Pressed>,
+            &mut BackgroundColor,
+            &mut BorderColor,
+        ),
+        (
+            With<DevToggleBusAdapterButton>,
+            Without<DevToggleMismatchButton>,
+        ),
+    >,
+) {
+    let active_target = selected.selected.or(selected.hovered);
+    let active_ship = active_target
+        .and_then(|t| ships.get(t.ship_entity).ok())
+        .or_else(|| ships.iter().next());
+    let active_ship_pid = active_ship.and_then(|(pid, _)| pid.copied());
+    let active_hull = active_ship.and_then(|(_, hull_opt)| hull_opt);
+
+    let mismatch_pos = active_ship_pid.and_then(|ship_pid| {
+        submodules.iter().find_map(|(sub, is_dev_mismatch, _)| {
+            (is_dev_mismatch && sub.ship_id == ship_pid).then_some(sub.grid_pos)
+        })
+    });
+    let mismatch_can_inject = match (active_hull, catalog.as_deref()) {
+        (Some(hull), Some(reg)) => reg.submodule(DEV_MISMATCH_SUBMODULE_ID).is_some_and(|def| {
+            let is_exempt = reg
+                .manufacturer(&def.manufacturer_id)
+                .is_some_and(|m| m.cross_brand_penalty_exempt);
+            !is_exempt && def.manufacturer_id != hull.manufacturer_id
+        }),
+        (Some(hull), None) => hull.manufacturer_id != "helios_dynamics",
+        _ => false,
+    };
+    let mismatch_applicable = mismatch_pos.is_some() || mismatch_can_inject;
+    let mismatch_active = mismatch_pos.is_some();
+    let mismatch_label = match mismatch_pos {
+        Some(pos) => format!("Mismatch 1.20x: Remove @({}, {})", pos.x(), pos.y()),
+        None if mismatch_can_inject => "Mismatch 1.20x: Inject (Helios)".to_string(),
+        None => "Mismatch 1.20x (Non-Helios hull)".to_string(),
+    };
+    for (mut text, mut color) in &mut text_sets.p0() {
+        text.0 = mismatch_label.clone();
+        color.0 = if mismatch_applicable {
+            hud_palette::TEXT_PRIMARY
+        } else {
+            hud_palette::TEXT_MUTED
+        };
+    }
+    for (hovered, pressed, mut bg, mut border) in &mut mismatch_btn_query {
+        let (next_bg, next_border) =
+            dev_button_colors(mismatch_applicable, mismatch_active, hovered.get(), pressed);
+        bg.0 = next_bg;
+        *border = BorderColor::all(next_border);
+    }
+
+    let dev_adapter_pos = active_ship_pid.and_then(|ship_pid| {
+        submodules.iter().find_map(|(sub, _, is_dev_adapter)| {
+            (is_dev_adapter
+                && sub.category == SubmoduleCategory::BusAdapter
+                && sub.ship_id == ship_pid)
+                .then_some(sub.grid_pos)
+        })
+    });
+    let existing_adapter_active = active_ship_pid.and_then(|ship_pid| {
+        submodules.iter().find_map(|(sub, _, is_dev_adapter)| {
+            (!is_dev_adapter
+                && sub.category == SubmoduleCategory::BusAdapter
+                && sub.ship_id == ship_pid)
+                .then_some(sub.active)
+        })
+    });
+    let adapter_applicable = active_ship_pid.is_some();
+    let (adapter_active_highlight, adapter_label) = if let Some(pos) = dev_adapter_pos {
+        (
+            true,
+            format!("BusAdapter: Remove @({}, {})", pos.x(), pos.y()),
+        )
+    } else if let Some(is_active) = existing_adapter_active {
+        if is_active {
+            (true, "BusAdapter: Deactivate [ACTIVE]".to_string())
+        } else {
+            (false, "BusAdapter: Activate [OFF]".to_string())
+        }
+    } else {
+        (false, "BusAdapter: Install (Mitigate)".to_string())
+    };
+    for (mut text, mut color) in &mut text_sets.p1() {
+        text.0 = adapter_label.clone();
+        color.0 = if adapter_applicable {
+            hud_palette::TEXT_PRIMARY
+        } else {
+            hud_palette::TEXT_MUTED
+        };
+    }
+    for (hovered, pressed, mut bg, mut border) in &mut bus_adapter_btn_query {
+        let (next_bg, next_border) = dev_button_colors(
+            adapter_applicable,
+            adapter_active_highlight,
+            hovered.get(),
+            pressed,
+        );
         bg.0 = next_bg;
         *border = BorderColor::all(next_border);
     }

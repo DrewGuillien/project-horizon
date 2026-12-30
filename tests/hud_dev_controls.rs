@@ -4,9 +4,18 @@ use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use bevy::ui_widgets::Activate;
 use project_horizon::components::{GridPos, ShipInteriorGrid, ShipTile, TileKind};
+#[cfg(feature = "dev-tools")]
+use project_horizon::components::{
+    PersistentId, ShipHull, Submodule, SubmoduleCategory, ThermalState,
+};
 use project_horizon::resources::{DataRegistry, SimClock};
 #[cfg(feature = "dev-tools")]
-use project_horizon::systems::{DevHazardAction, DevHazardCommand, apply_dev_hazard_action};
+use project_horizon::systems::{
+    DEV_BUS_ADAPTER_SUBMODULE_ID, DEV_MISMATCH_SUBMODULE_ID, DevHazardAction, DevHazardCommand,
+    DevSwitchShipHullCommand, DevTestBusAdapterSubmodule, DevTestMismatchSubmodule,
+    DevToggleBusAdapterCommand, DevToggleCrossBrandMismatchCommand, apply_dev_hazard_action,
+    find_free_pressurized_floor_tile, submodule_thermal_multipliers,
+};
 use project_horizon::systems::{SetSimClock, SimPlugin, ToggleDoor};
 use project_horizon::ui::{
     CameraRig, ClockButtonKind, CrewStatusHudRoot, HudInputBlocker, MainCamera, SelectedTileState,
@@ -19,8 +28,10 @@ use project_horizon::ui::{
 };
 #[cfg(feature = "dev-tools")]
 use project_horizon::ui::{
-    DevActionButton, DevActionButtonText, DevGasAdjustButton, DevPaletteAction, DevToolsDrawerBody,
-    DevToolsState, DevToolsToggleButton,
+    DevActionButton, DevActionButtonText, DevGasAdjustButton, DevPaletteAction,
+    DevToggleBusAdapterButton, DevToggleBusAdapterButtonText, DevToggleMismatchButton,
+    DevToggleMismatchButtonText, DevToolsDrawerBody, DevToolsState, DevToolsTelemetryText,
+    DevToolsToggleButton,
 };
 use std::time::Duration;
 
@@ -1349,4 +1360,545 @@ fn dev_tools_deep_scar_buttons_increment_clear_and_clear_hazards_preserves_scars
         assert_eq!(tile.scar_stress, 0.0);
     }
     assert!(label_for(&mut app, DevPaletteAction::ClearDeepScar).contains("[CLEAN]"));
+}
+
+#[cfg(feature = "dev-tools")]
+#[test]
+fn dev_tools_brand_mismatch_and_bus_adapter_ui_only_emits_commands_without_mutating() {
+    let mut ui_only = App::new();
+    ui_only.add_plugins((MinimalPlugins, UiPlugin));
+    let dummy_ship = ui_only
+        .world_mut()
+        .spawn(ShipInteriorGrid {
+            width: 3,
+            height: 3,
+            tiles: vec![make_sample_tile(TileKind::Floor, false); 9],
+        })
+        .id();
+    ui_only.update();
+
+    ui_only
+        .world_mut()
+        .resource_mut::<SelectedTileState>()
+        .selected = Some(TileTarget {
+        ship_entity: dummy_ship,
+        pos: GridPos(1, 2),
+    });
+
+    let mismatch_btn = {
+        let mut q = ui_only
+            .world_mut()
+            .query_filtered::<Entity, With<DevToggleMismatchButton>>();
+        q.single(ui_only.world()).expect("mismatch button")
+    };
+    let adapter_btn = {
+        let mut q = ui_only
+            .world_mut()
+            .query_filtered::<Entity, With<DevToggleBusAdapterButton>>();
+        q.single(ui_only.world()).expect("bus adapter button")
+    };
+
+    ui_only.world_mut().trigger(Activate {
+        entity: mismatch_btn,
+    });
+    ui_only.world_mut().trigger(Activate {
+        entity: adapter_btn,
+    });
+
+    assert_eq!(
+        read_all_messages::<DevToggleCrossBrandMismatchCommand>(ui_only.world()),
+        vec![DevToggleCrossBrandMismatchCommand {
+            ship_entity: Some(dummy_ship),
+            preferred_tile: Some(GridPos(1, 2)),
+        }]
+    );
+    assert_eq!(
+        read_all_messages::<DevToggleBusAdapterCommand>(ui_only.world()),
+        vec![DevToggleBusAdapterCommand {
+            ship_entity: Some(dummy_ship),
+            preferred_tile: Some(GridPos(1, 2)),
+        }]
+    );
+
+    // No Submodule entities spawned in UiPlugin-only app.
+    let mut sub_q = ui_only.world_mut().query::<&Submodule>();
+    assert_eq!(sub_q.iter(ui_only.world()).count(), 0);
+}
+
+#[cfg(feature = "dev-tools")]
+fn assert_all_submodule_ids_unique_and_linked(app: &mut App, ship_entity: Entity) {
+    let (ship_pid, grid) = {
+        let mut q = app
+            .world_mut()
+            .query::<(&PersistentId, &ShipInteriorGrid)>();
+        let (pid, g) = q.get(app.world(), ship_entity).expect("active ship");
+        (*pid, g.clone())
+    };
+    let mut seen_pids = std::collections::HashSet::new();
+    let mut sub_q = app.world_mut().query::<(&PersistentId, &Submodule)>();
+    for (pid, sub) in sub_q.iter(app.world()) {
+        assert!(seen_pids.insert(*pid), "duplicate PersistentId {pid:?}");
+        if sub.ship_id == ship_pid {
+            let tile = grid
+                .get(sub.grid_pos.x(), sub.grid_pos.y())
+                .expect("submodule tile in bounds");
+            assert_eq!(tile.submodule_id, Some(*pid));
+        }
+    }
+}
+
+#[cfg(feature = "dev-tools")]
+#[test]
+fn dev_tools_cross_brand_mismatch_and_bus_adapter_toggle_live_on_aegis_mule() {
+    let mut app = setup_sim_ui_app(true);
+
+    let (ship_entity, ship_pid, hull_id) = {
+        let mut q = app
+            .world_mut()
+            .query::<(Entity, &PersistentId, &ShipHull)>();
+        let (e, pid, hull) = q.single(app.world()).expect("starter ship");
+        (e, *pid, hull.hull_id.clone())
+    };
+    assert_eq!(hull_id, "aegis_mule_mk1");
+
+    let initial_sub_count = {
+        let mut q = app.world_mut().query::<&Submodule>();
+        q.iter(app.world()).count()
+    };
+
+    let mismatch_btn = {
+        let mut q = app
+            .world_mut()
+            .query_filtered::<Entity, With<DevToggleMismatchButton>>();
+        q.single(app.world()).expect("mismatch button")
+    };
+    let adapter_btn = {
+        let mut q = app
+            .world_mut()
+            .query_filtered::<Entity, With<DevToggleBusAdapterButton>>();
+        q.single(app.world()).expect("bus adapter button")
+    };
+
+    // 1. Toggle Cross-Brand Mismatch ON.
+    app.world_mut().trigger(Activate {
+        entity: mismatch_btn,
+    });
+    app.update();
+
+    assert_all_submodule_ids_unique_and_linked(&mut app, ship_entity);
+
+    let (mismatch_ent, mismatch_pid, mismatch_pos) = {
+        let mut q = app
+            .world_mut()
+            .query_filtered::<(Entity, &PersistentId, &Submodule), With<DevTestMismatchSubmodule>>(
+            );
+        let (ent, pid, sub) = q.single(app.world()).expect("dev mismatch spawned");
+        assert_eq!(sub.def_id, DEV_MISMATCH_SUBMODULE_ID);
+        assert_eq!(sub.manufacturer_id, "helios_dynamics");
+        assert_eq!(sub.ship_id, ship_pid);
+        (ent, *pid, sub.grid_pos)
+    };
+    assert!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship_entity)
+            .unwrap()
+            .get(mismatch_pos.x(), mismatch_pos.y())
+            .unwrap()
+            .power_connected
+    );
+
+    // Thermal multiplier is strictly 1.20x before BusAdapter mitigation.
+    let mult_mismatch = {
+        let mut q = app.world_mut().query::<&Submodule>();
+        let world = app.world();
+        let registry = world.resource::<DataRegistry>();
+        let hull = world.get::<ShipHull>(ship_entity).unwrap();
+        let grid = world.get::<ShipInteriorGrid>(ship_entity).unwrap();
+        let all_subs: Vec<&Submodule> = q.iter(world).collect();
+        let target = world.get::<Submodule>(mismatch_ent).unwrap();
+        let def = registry.submodule(&target.def_id);
+        submodule_thermal_multipliers(Some(hull), target, def, grid, &all_subs, Some(registry))
+    };
+    assert!((mult_mismatch.0 - 1.20).abs() < 1e-4);
+
+    // Select mismatch tile and verify both inspector and dev-tools telemetry show "Mismatch 1.20x".
+    app.world_mut().resource_mut::<SelectedTileState>().selected = Some(TileTarget {
+        ship_entity,
+        pos: mismatch_pos,
+    });
+    app.update();
+    {
+        let mut insp_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<TileInspectorTelemetryText>>();
+        assert!(
+            insp_q
+                .single(app.world())
+                .unwrap()
+                .0
+                .contains("Mismatch 1.20x")
+        );
+        let mut dev_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<DevToolsTelemetryText>>();
+        assert!(
+            dev_q
+                .single(app.world())
+                .unwrap()
+                .0
+                .contains("Mismatch 1.20x")
+        );
+        let mut btn_txt_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<DevToggleMismatchButtonText>>();
+        assert!(btn_txt_q.single(app.world()).unwrap().0.contains("Remove"));
+    }
+
+    // Measure live heat rise under 1.20x mismatch.
+    app.world_mut().write_message(SetSimClock::SetPaused(false));
+    for _ in 0..30 {
+        app.update();
+    }
+    let heat_after_mismatch = app
+        .world()
+        .get::<Submodule>(mismatch_ent)
+        .unwrap()
+        .thermal
+        .heat;
+    assert!(heat_after_mismatch > 0.0);
+
+    // 2. Toggle BusAdapter ON -> drops thermal multiplier from 1.20x to 1.00x and mitigates telemetry.
+    app.world_mut()
+        .get_mut::<Submodule>(mismatch_ent)
+        .unwrap()
+        .thermal = ThermalState::default();
+    app.world_mut().write_message(SetSimClock::SetPaused(true));
+    app.update();
+    app.world_mut().trigger(Activate {
+        entity: adapter_btn,
+    });
+    app.update();
+
+    assert_all_submodule_ids_unique_and_linked(&mut app, ship_entity);
+
+    let (adapter_pid, adapter_pos) = {
+        let mut q = app
+            .world_mut()
+            .query_filtered::<(&PersistentId, &Submodule), With<DevTestBusAdapterSubmodule>>();
+        let (pid, sub) = q.single(app.world()).expect("dev bus adapter spawned");
+        assert_eq!(sub.def_id, DEV_BUS_ADAPTER_SUBMODULE_ID);
+        assert_eq!(sub.category, SubmoduleCategory::BusAdapter);
+        assert_eq!(sub.ship_id, ship_pid);
+        assert_ne!(sub.grid_pos, mismatch_pos);
+        assert_ne!(*pid, mismatch_pid);
+        (*pid, sub.grid_pos)
+    };
+    assert!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship_entity)
+            .unwrap()
+            .get(adapter_pos.x(), adapter_pos.y())
+            .unwrap()
+            .power_connected
+    );
+
+    let mult_adapted = {
+        let mut q = app.world_mut().query::<&Submodule>();
+        let world = app.world();
+        let registry = world.resource::<DataRegistry>();
+        let hull = world.get::<ShipHull>(ship_entity).unwrap();
+        let grid = world.get::<ShipInteriorGrid>(ship_entity).unwrap();
+        let all_subs: Vec<&Submodule> = q.iter(world).collect();
+        let target = world.get::<Submodule>(mismatch_ent).unwrap();
+        let def = registry.submodule(&target.def_id);
+        submodule_thermal_multipliers(Some(hull), target, def, grid, &all_subs, Some(registry))
+    };
+    assert!((mult_adapted.0 - 1.00).abs() < 1e-4);
+
+    {
+        let mut insp_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<TileInspectorTelemetryText>>();
+        assert!(
+            insp_q
+                .single(app.world())
+                .unwrap()
+                .0
+                .contains("BusAdapter (Mitigated)")
+        );
+        let mut dev_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<DevToolsTelemetryText>>();
+        assert!(
+            dev_q
+                .single(app.world())
+                .unwrap()
+                .0
+                .contains("BusAdapter (Mitigated)")
+        );
+        let mut btn_txt_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<DevToggleBusAdapterButtonText>>();
+        assert!(btn_txt_q.single(app.world()).unwrap().0.contains("Remove"));
+    }
+
+    // Measure live heat rise under BusAdapter mitigation (strictly lower than 1.20x!).
+    app.world_mut().write_message(SetSimClock::SetPaused(false));
+    for _ in 0..30 {
+        app.update();
+    }
+    let heat_after_adapted = app
+        .world()
+        .get::<Submodule>(mismatch_ent)
+        .unwrap()
+        .thermal
+        .heat;
+    assert!(
+        heat_after_adapted < heat_after_mismatch,
+        "expected adapted heat {heat_after_adapted} < mismatch heat {heat_after_mismatch}"
+    );
+    app.world_mut().write_message(SetSimClock::SetPaused(true));
+
+    // Selecting the BusAdapter tile shows "BusAdapter (Active)".
+    app.world_mut().resource_mut::<SelectedTileState>().selected = Some(TileTarget {
+        ship_entity,
+        pos: adapter_pos,
+    });
+    app.update();
+    {
+        let mut insp_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<TileInspectorTelemetryText>>();
+        assert!(
+            insp_q
+                .single(app.world())
+                .unwrap()
+                .0
+                .contains("BusAdapter (Active)")
+        );
+    }
+
+    // 3. Toggle BusAdapter OFF -> despawned, tile link cleared, mismatch returns to 1.20x.
+    app.world_mut().resource_mut::<SelectedTileState>().selected = Some(TileTarget {
+        ship_entity,
+        pos: mismatch_pos,
+    });
+    app.world_mut().trigger(Activate {
+        entity: adapter_btn,
+    });
+    app.update();
+    assert!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship_entity)
+            .unwrap()
+            .get(adapter_pos.x(), adapter_pos.y())
+            .unwrap()
+            .submodule_id
+            .is_none()
+    );
+    {
+        let mut q = app
+            .world_mut()
+            .query_filtered::<Entity, With<DevTestBusAdapterSubmodule>>();
+        assert_eq!(q.iter(app.world()).count(), 0);
+        let mut insp_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<TileInspectorTelemetryText>>();
+        assert!(
+            insp_q
+                .single(app.world())
+                .unwrap()
+                .0
+                .contains("Mismatch 1.20x")
+        );
+        let tile_refs = app
+            .world()
+            .get::<ShipInteriorGrid>(ship_entity)
+            .unwrap()
+            .tiles
+            .iter()
+            .filter(|t| t.submodule_id == Some(adapter_pid))
+            .count();
+        assert_eq!(tile_refs, 0);
+    }
+
+    // 4. Toggle Mismatch OFF -> despawned, tile link cleared, factory submodule count restored.
+    app.world_mut().trigger(Activate {
+        entity: mismatch_btn,
+    });
+    app.update();
+    assert!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship_entity)
+            .unwrap()
+            .get(mismatch_pos.x(), mismatch_pos.y())
+            .unwrap()
+            .submodule_id
+            .is_none()
+    );
+    {
+        let mut q = app.world_mut().query::<&Submodule>();
+        assert_eq!(q.iter(app.world()).count(), initial_sub_count);
+    }
+    assert_all_submodule_ids_unique_and_linked(&mut app, ship_entity);
+}
+
+#[cfg(feature = "dev-tools")]
+#[test]
+fn dev_tools_bus_adapter_reuses_existing_adapter_and_mismatch_refuses_helios_hull() {
+    let mut app = setup_sim_ui_app(true);
+
+    // Switch to helios_gladius_mk1.
+    app.world_mut().write_message(DevSwitchShipHullCommand {
+        hull_id: "helios_gladius_mk1".to_string(),
+    });
+    app.update();
+    app.update();
+
+    let (ship_entity, ship_pid, free_pos) = {
+        let mut q = app
+            .world_mut()
+            .query::<(Entity, &PersistentId, &ShipHull, &ShipInteriorGrid)>();
+        let (e, pid, hull, grid) = q.single(app.world()).expect("gladius ship");
+        assert_eq!(hull.hull_id, "helios_gladius_mk1");
+        let pos = find_free_pressurized_floor_tile(grid, None).expect("free floor tile");
+        (e, *pid, pos)
+    };
+
+    // Mismatch button clearly indicates non-Helios hull only and refuses spawning a non-mismatched module.
+    let mismatch_btn = {
+        let mut q = app
+            .world_mut()
+            .query_filtered::<Entity, With<DevToggleMismatchButton>>();
+        q.single(app.world()).expect("mismatch button")
+    };
+    {
+        let mut txt_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<DevToggleMismatchButtonText>>();
+        assert!(
+            txt_q
+                .single(app.world())
+                .unwrap()
+                .0
+                .contains("Non-Helios hull")
+        );
+    }
+    app.world_mut().trigger(Activate {
+        entity: mismatch_btn,
+    });
+    app.update();
+    {
+        let mut q = app
+            .world_mut()
+            .query_filtered::<Entity, With<DevTestMismatchSubmodule>>();
+        assert_eq!(q.iter(app.world()).count(), 0);
+    }
+
+    // Install a pre-existing non-dev BusAdapter and verify the toggle flips `active` instead of duplicating.
+    let adapter_pid = PersistentId(999_001);
+    app.world_mut()
+        .get_mut::<ShipInteriorGrid>(ship_entity)
+        .unwrap()
+        .get_mut(free_pos.x(), free_pos.y())
+        .unwrap()
+        .submodule_id = Some(adapter_pid);
+    let adapter_ent = app
+        .world_mut()
+        .spawn((
+            adapter_pid,
+            Submodule {
+                def_id: DEV_BUS_ADAPTER_SUBMODULE_ID.to_string(),
+                display_name: "Universal Conduit Bus Adapter".to_string(),
+                manufacturer_id: "civilian_contractors".to_string(),
+                category: SubmoduleCategory::BusAdapter,
+                ship_id: ship_pid,
+                grid_pos: free_pos,
+                footprint: project_horizon::components::GridSize {
+                    width: 1,
+                    height: 1,
+                },
+                power_output_mw: 0.0,
+                power_draw_mw: 1.0,
+                gas_generation: std::collections::HashMap::new(),
+                gas_scrubbing: std::collections::HashMap::new(),
+                supports_automation: false,
+                hardpoint_id: None,
+                active: true,
+                health: 100.0,
+                thermal: ThermalState::default(),
+            },
+        ))
+        .id();
+    app.update();
+
+    let adapter_btn = {
+        let mut q = app
+            .world_mut()
+            .query_filtered::<Entity, With<DevToggleBusAdapterButton>>();
+        q.single(app.world()).expect("bus adapter button")
+    };
+    {
+        let mut txt_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<DevToggleBusAdapterButtonText>>();
+        assert!(
+            txt_q
+                .single(app.world())
+                .unwrap()
+                .0
+                .contains("Deactivate [ACTIVE]")
+        );
+    }
+
+    app.world_mut().trigger(Activate {
+        entity: adapter_btn,
+    });
+    app.update();
+    assert!(!app.world().get::<Submodule>(adapter_ent).unwrap().active);
+    {
+        let mut txt_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<DevToggleBusAdapterButtonText>>();
+        assert!(
+            txt_q
+                .single(app.world())
+                .unwrap()
+                .0
+                .contains("Activate [OFF]")
+        );
+        let mut dev_q = app
+            .world_mut()
+            .query_filtered::<Entity, With<DevTestBusAdapterSubmodule>>();
+        assert_eq!(dev_q.iter(app.world()).count(), 0);
+    }
+
+    app.world_mut().trigger(Activate {
+        entity: adapter_btn,
+    });
+    app.update();
+    assert!(app.world().get::<Submodule>(adapter_ent).unwrap().active);
+}
+
+#[cfg(feature = "dev-tools")]
+#[test]
+fn factory_hulls_remain_free_of_dev_mismatch_and_bus_adapter_loadouts() {
+    let registry = DataRegistry::load_default().expect("starter catalog loads");
+    let mule = registry.hull("aegis_mule_mk1").expect("aegis_mule_mk1");
+    assert!(
+        !mule
+            .factory_loadout
+            .iter()
+            .any(|e| e.submodule_id == DEV_MISMATCH_SUBMODULE_ID
+                || e.submodule_id == DEV_BUS_ADAPTER_SUBMODULE_ID)
+    );
+    let gladius = registry
+        .hull("helios_gladius_mk1")
+        .expect("helios_gladius_mk1");
+    assert!(
+        !gladius
+            .factory_loadout
+            .iter()
+            .any(|e| e.submodule_id == DEV_BUS_ADAPTER_SUBMODULE_ID)
+    );
 }
