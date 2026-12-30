@@ -22,10 +22,15 @@ pub use commands::{
 };
 #[cfg(feature = "dev-tools")]
 pub use commands::{
-    DevClearDronesCommand, DevHazardAction, DevHazardCommand, DevSpawnDroneCommand,
-    DevSwitchShipHullCommand, apply_dev_clear_drones_commands_system, apply_dev_hazard_action,
-    apply_dev_hazard_commands_system, apply_dev_spawn_drone_commands_system,
-    apply_dev_switch_ship_hull_commands_system,
+    DEV_BUS_ADAPTER_SUBMODULE_ID, DEV_MISMATCH_SUBMODULE_ID, DevClearDronesCommand,
+    DevHazardAction, DevHazardCommand, DevSpawnDroneCommand, DevSwitchShipHullCommand,
+    DevTestBusAdapterSubmodule, DevTestMismatchSubmodule, DevToggleBusAdapterCommand,
+    DevToggleCrossBrandMismatchCommand, apply_dev_clear_drones_commands_system,
+    apply_dev_hazard_action, apply_dev_hazard_commands_system,
+    apply_dev_spawn_drone_commands_system, apply_dev_switch_ship_hull_commands_system,
+    apply_dev_toggle_bus_adapter_commands_system,
+    apply_dev_toggle_cross_brand_mismatch_commands_system, dev_mismatch_submodule_def,
+    find_free_pressurized_floor_tile,
 };
 pub use crew::{
     CrewSimConfig, compute_crew_order_path, compute_crew_order_path_for_species,
@@ -89,7 +94,9 @@ impl Plugin for SimPlugin {
         app.add_message::<DevHazardCommand>()
             .add_message::<DevSpawnDroneCommand>()
             .add_message::<DevClearDronesCommand>()
-            .add_message::<DevSwitchShipHullCommand>();
+            .add_message::<DevSwitchShipHullCommand>()
+            .add_message::<DevToggleCrossBrandMismatchCommand>()
+            .add_message::<DevToggleBusAdapterCommand>();
 
         app.add_systems(
             Startup,
@@ -121,6 +128,8 @@ impl Plugin for SimPlugin {
                 apply_dev_spawn_drone_commands_system,
                 apply_dev_clear_drones_commands_system,
                 apply_dev_switch_ship_hull_commands_system,
+                apply_dev_toggle_cross_brand_mismatch_commands_system,
+                apply_dev_toggle_bus_adapter_commands_system,
             )
                 .in_set(SimCommandSet::Apply),
         );
