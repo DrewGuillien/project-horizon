@@ -1443,83 +1443,67 @@ fn select_weapon_target(
         }
         WeaponFiringMode::FireAtWill => {
             let range_sq = f64::from(w_spec.range) * f64::from(w_spec.range);
-            let in_range: Vec<TargetCandidate> = candidates
-                .iter()
-                .copied()
-                .filter(|c| candidate_dist_sq(shooter_pos, *c) <= range_sq)
-                .collect();
+            let in_range = || {
+                candidates
+                    .iter()
+                    .copied()
+                    .filter(|c| candidate_dist_sq(shooter_pos, *c) <= range_sq)
+            };
 
             match w_spec.weapon_role {
                 WeaponRole::PointDefense => {
                     // 1. Interceptable Guided Ordnance first (preferring in-arc, then closest).
-                    let best_ordnance = in_range
-                        .iter()
-                        .copied()
-                        .filter(|c| c.is_guided_ordnance)
-                        .min_by(|a, b| {
+                    let best_ordnance =
+                        in_range().filter(|c| c.is_guided_ordnance).min_by(|a, b| {
                             cmp_in_arc_then_closest(shooter_pos, shooter_rot, w_spec, *a, *b)
                         });
                     if best_ordnance.is_some() {
                         return best_ordnance;
                     }
                     // 2. Closest small craft / drone.
-                    let best_small = in_range
-                        .iter()
-                        .copied()
-                        .filter(|c| c.is_small_craft)
-                        .min_by(|a, b| {
-                            cmp_in_arc_then_closest(shooter_pos, shooter_rot, w_spec, *a, *b)
-                        });
+                    let best_small = in_range().filter(|c| c.is_small_craft).min_by(|a, b| {
+                        cmp_in_arc_then_closest(shooter_pos, shooter_rot, w_spec, *a, *b)
+                    });
                     if best_small.is_some() {
                         return best_small;
                     }
                 }
                 WeaponRole::AntiSmallCraft => {
-                    let best_small = in_range
-                        .iter()
-                        .copied()
-                        .filter(|c| !c.is_guided_ordnance)
-                        .min_by(|a, b| {
-                            let a_arc = candidate_in_arc(shooter_pos, shooter_rot, w_spec, *a);
-                            let b_arc = candidate_in_arc(shooter_pos, shooter_rot, w_spec, *b);
-                            b_arc
-                                .cmp(&a_arc)
-                                .then_with(|| b.is_small_craft.cmp(&a.is_small_craft))
-                                .then_with(|| {
-                                    candidate_dist_sq(shooter_pos, *a)
-                                        .total_cmp(&candidate_dist_sq(shooter_pos, *b))
-                                })
-                        });
+                    let best_small = in_range().filter(|c| !c.is_guided_ordnance).min_by(|a, b| {
+                        let a_arc = candidate_in_arc(shooter_pos, shooter_rot, w_spec, *a);
+                        let b_arc = candidate_in_arc(shooter_pos, shooter_rot, w_spec, *b);
+                        b_arc
+                            .cmp(&a_arc)
+                            .then_with(|| b.is_small_craft.cmp(&a.is_small_craft))
+                            .then_with(|| {
+                                candidate_dist_sq(shooter_pos, *a)
+                                    .total_cmp(&candidate_dist_sq(shooter_pos, *b))
+                            })
+                    });
                     if best_small.is_some() {
                         return best_small;
                     }
                 }
                 WeaponRole::AntiLargeCraft => {
-                    let best_large = in_range
-                        .iter()
-                        .copied()
-                        .filter(|c| !c.is_guided_ordnance)
-                        .max_by(|a, b| {
-                            let a_arc = candidate_in_arc(shooter_pos, shooter_rot, w_spec, *a);
-                            let b_arc = candidate_in_arc(shooter_pos, shooter_rot, w_spec, *b);
-                            a_arc
-                                .cmp(&b_arc)
-                                .then_with(|| a.max_hull_hp.total_cmp(&b.max_hull_hp))
-                                .then_with(|| {
-                                    candidate_dist_sq(shooter_pos, *b)
-                                        .total_cmp(&candidate_dist_sq(shooter_pos, *a))
-                                })
-                        });
+                    let best_large = in_range().filter(|c| !c.is_guided_ordnance).max_by(|a, b| {
+                        let a_arc = candidate_in_arc(shooter_pos, shooter_rot, w_spec, *a);
+                        let b_arc = candidate_in_arc(shooter_pos, shooter_rot, w_spec, *b);
+                        a_arc
+                            .cmp(&b_arc)
+                            .then_with(|| a.max_hull_hp.total_cmp(&b.max_hull_hp))
+                            .then_with(|| {
+                                candidate_dist_sq(shooter_pos, *b)
+                                    .total_cmp(&candidate_dist_sq(shooter_pos, *a))
+                            })
+                    });
                     if best_large.is_some() {
                         return best_large;
                     }
                 }
                 WeaponRole::AllPurpose => {
                     if let Some(sel_pid) = selected_target
-                        && let Some(sel) = in_range
-                            .iter()
-                            .copied()
-                            .find(|c| c.pid == sel_pid && !c.is_guided_ordnance)
+                        && let Some(sel) =
+                            in_range().find(|c| c.pid == sel_pid && !c.is_guided_ordnance)
                         && candidate_in_arc(shooter_pos, shooter_rot, w_spec, sel)
                     {
                         return Some(sel);
@@ -1528,9 +1512,7 @@ fn select_weapon_target(
             }
 
             // Fallback: closest non-ordnance target in range (preferring in-arc, then global selected).
-            in_range
-                .iter()
-                .copied()
+            in_range()
                 .filter(|c| !c.is_guided_ordnance)
                 .min_by(|a, b| cmp_in_arc_then_closest(shooter_pos, shooter_rot, w_spec, *a, *b))
                 .or_else(|| {
@@ -2065,6 +2047,43 @@ pub fn apply_projectile_interior_raycast_with_scar(
     gas_defs: Option<&HashMap<String, GasDef>>,
     min_fire_oxidizer_pct: f32,
 ) -> PenetrationReport {
+    apply_projectile_interior_raycast_impl(
+        grid,
+        ship_tf,
+        world_impact_point,
+        world_dir,
+        penetrating_energy,
+        armor_penetration,
+        scar_impulse,
+        damage_profile,
+        gas_defs,
+        min_fire_oxidizer_pct,
+        &mut |tile_sub_pid, tile_damage| {
+            let (_, sub) = submodules
+                .iter_mut()
+                .find(|(pid, s)| s.ship_id == ship_pid && **pid == tile_sub_pid)?;
+            let cur_hp = sanitize_nonneg(sub.health);
+            let next_hp = (cur_hp - tile_damage).max(0.0);
+            sub.health = next_hp;
+            Some(cur_hp - next_hp)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_projectile_interior_raycast_impl(
+    grid: &mut ShipInteriorGrid,
+    ship_tf: &SpaceTransform,
+    world_impact_point: [f64; 2],
+    world_dir: [f32; 2],
+    penetrating_energy: f32,
+    armor_penetration: f32,
+    scar_impulse: f32,
+    damage_profile: DamageProfile,
+    gas_defs: Option<&HashMap<String, GasDef>>,
+    min_fire_oxidizer_pct: f32,
+    damage_submodule: &mut impl FnMut(PersistentId, f32) -> Option<f32>,
+) -> PenetrationReport {
     let mut report = PenetrationReport::default();
     let mut energy = sanitize_nonneg(penetrating_energy);
     if energy <= 0.0 {
@@ -2178,14 +2197,8 @@ pub fn apply_projectile_interior_raycast_with_scar(
             // Damage installed submodule on traversed tile.
             if let Some(tile_sub_pid) = tile.submodule_id
                 && tile_damage > 0.0
-                && let Some((_, sub)) = submodules
-                    .iter_mut()
-                    .find(|(pid, s)| s.ship_id == ship_pid && **pid == tile_sub_pid)
+                && let Some(applied) = damage_submodule(tile_sub_pid, tile_damage)
             {
-                let cur_hp = sanitize_nonneg(sub.health);
-                let next_hp = (cur_hp - tile_damage).max(0.0);
-                let applied = cur_hp - next_hp;
-                sub.health = next_hp;
                 report.total_submodule_damage += applied;
                 if !report.submodules_damaged.contains(&tile_sub_pid) {
                     report.submodules_damaged.push(tile_sub_pid);
@@ -2309,21 +2322,94 @@ type SubmoduleRow<'a> = (
 
 type ExistingProjRow<'a> = (Entity, &'a PersistentId, Mut<'a, Projectile>);
 
-struct ActiveProjectile {
-    pid: PersistentId,
-    existing_idx: Option<usize>,
-    proj: Projectile,
-    alive: bool,
+#[derive(Default)]
+struct SpaceSubstepScratch {
+    ship_candidates: Vec<TargetCandidate>,
+    drone_candidates: Vec<TargetCandidate>,
+    ship_weapon_candidates: Vec<TargetCandidate>,
+    ship_manning: Vec<ShipStationManning>,
+    thermal_params: Vec<(f32, f32, bool)>,
+    expired_existing_flags: Vec<bool>,
+    pending_expired: Vec<bool>,
+}
+
+struct ProjectileStep {
+    owner_id: PersistentId,
+    damage: f32,
+    is_guided_ordnance: bool,
+    weapon_role: WeaponRole,
+    p0: [f64; 2],
+    p1: [f64; 2],
+}
+
+fn begin_projectile_step(proj: &mut Projectile, step_dt: f32) -> Option<ProjectileStep> {
+    let speed = (proj.vx * proj.vx + proj.vy * proj.vy).sqrt();
+    if !speed.is_finite()
+        || speed <= 0.0
+        || proj.remaining_range <= 0.0
+        || (proj.is_guided_ordnance && proj.ordnance_hp <= 0.0)
+    {
+        return None;
+    }
+
+    let p0 = [proj.x, proj.y];
+    let p1 = [
+        proj.x + f64::from(proj.vx) * f64::from(step_dt),
+        proj.y + f64::from(proj.vy) * f64::from(step_dt),
+    ];
+    proj.x = p1[0];
+    proj.y = p1[1];
+    proj.remaining_range -= speed * step_dt;
+
+    Some(ProjectileStep {
+        owner_id: proj.owner_id,
+        damage: proj.damage,
+        is_guided_ordnance: proj.is_guided_ordnance,
+        weapon_role: proj.weapon_role,
+        p0,
+        p1,
+    })
+}
+
+#[inline]
+fn try_pd_intercept<'a>(
+    proj_owner: PersistentId,
+    proj_damage: f32,
+    p0: [f64; 2],
+    p1: [f64; 2],
+    targets: impl Iterator<Item = (&'a mut Projectile, &'a mut bool)>,
+    skip_idx: Option<usize>,
+) -> bool {
+    for (j, (other, expired)) in targets.enumerate() {
+        if skip_idx == Some(j)
+            || *expired
+            || !other.is_guided_ordnance
+            || other.ordnance_hp <= 0.0
+            || other.owner_id == proj_owner
+        {
+            continue;
+        }
+        if segment_intersects_circle(p0, p1, [other.x, other.y], PD_ORDNANCE_INTERCEPT_RADIUS)
+            .is_some()
+        {
+            other.ordnance_hp = (other.ordnance_hp - proj_damage).max(0.0);
+            if other.ordnance_hp <= 0.0 {
+                *expired = true;
+            }
+            return true;
+        }
+    }
+    false
 }
 
 fn collect_step_candidates(
     ship_items: &[ShipRow<'_>],
     drone_items: &[DroneRow<'_>],
     existing_proj_items: &[ExistingProjRow<'_>],
-    expired_existing_proj: &HashSet<Entity>,
     pending_projectiles: &[(PersistentId, Projectile)],
     target_positions: &mut HashMap<PersistentId, [f64; 2]>,
-) -> (Vec<TargetCandidate>, Vec<TargetCandidate>) {
+    scratch: &mut SpaceSubstepScratch,
+) {
     for (pid, _, _, tf, _, _, _, _) in ship_items {
         target_positions.insert(**pid, [tf.x, tf.y]);
     }
@@ -2333,39 +2419,43 @@ fn collect_step_candidates(
         }
     }
 
-    let ship_candidates = ship_items
-        .iter()
-        .filter(|(_, hull, _, _, _, _, _, _)| hull.current_hull_hp > 0.0)
-        .map(|(pid, hull, _, tf, vel, _, _, _)| TargetCandidate {
-            pid: **pid,
-            x: tf.x,
-            y: tf.y,
-            vx: vel.vx,
-            vy: vel.vy,
-            is_guided_ordnance: false,
-            is_small_craft: matches!(hull.hull_class, HullClass::LightCourier),
-            max_hull_hp: hull.base_hull_hp,
-        })
-        .collect();
+    scratch.ship_candidates.clear();
+    scratch.ship_candidates.extend(
+        ship_items
+            .iter()
+            .filter(|(_, hull, _, _, _, _, _, _)| hull.current_hull_hp > 0.0)
+            .map(|(pid, hull, _, tf, vel, _, _, _)| TargetCandidate {
+                pid: **pid,
+                x: tf.x,
+                y: tf.y,
+                vx: vel.vx,
+                vy: vel.vy,
+                is_guided_ordnance: false,
+                is_small_craft: matches!(hull.hull_class, HullClass::LightCourier),
+                max_hull_hp: hull.base_hull_hp,
+            }),
+    );
 
-    let mut drone_candidates: Vec<TargetCandidate> = drone_items
-        .iter()
-        .filter(|(_, _, d, _, _, _)| d.hull_hp > 0.0)
-        .map(|(_, pid, d, tf, vel, _)| TargetCandidate {
-            pid: **pid,
-            x: tf.x,
-            y: tf.y,
-            vx: vel.vx,
-            vy: vel.vy,
-            is_guided_ordnance: false,
-            is_small_craft: !matches!(d.behavior, DroneBehavior::HostileGunship),
-            max_hull_hp: d.max_hull_hp,
-        })
-        .collect();
+    scratch.drone_candidates.clear();
+    scratch.drone_candidates.extend(
+        drone_items
+            .iter()
+            .filter(|(_, _, d, _, _, _)| d.hull_hp > 0.0)
+            .map(|(_, pid, d, tf, vel, _)| TargetCandidate {
+                pid: **pid,
+                x: tf.x,
+                y: tf.y,
+                vx: vel.vx,
+                vy: vel.vy,
+                is_guided_ordnance: false,
+                is_small_craft: !matches!(d.behavior, DroneBehavior::HostileGunship),
+                max_hull_hp: d.max_hull_hp,
+            }),
+    );
 
     let mut push_ordnance = |pid: PersistentId, proj: &Projectile| {
         if proj.is_guided_ordnance && proj.ordnance_hp > 0.0 {
-            drone_candidates.push(TargetCandidate {
+            scratch.drone_candidates.push(TargetCandidate {
                 pid,
                 x: proj.x,
                 y: proj.y,
@@ -2377,64 +2467,66 @@ fn collect_step_candidates(
             });
         }
     };
-    for (ent, pid, proj) in existing_proj_items {
-        if !expired_existing_proj.contains(ent) {
+    for ((_, pid, proj), expired) in existing_proj_items
+        .iter()
+        .zip(scratch.expired_existing_flags.iter())
+    {
+        if !*expired {
             push_ordnance(**pid, proj);
         }
     }
     for (pid, proj) in pending_projectiles {
         push_ordnance(*pid, proj);
     }
-
-    (ship_candidates, drone_candidates)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn step_ships_substep(
     ship_items: &mut [ShipRow<'_>],
     sub_items: &mut [SubmoduleRow<'_>],
+    sub_indices_by_ship: &HashMap<PersistentId, Vec<usize>>,
     crew_by_ship: &HashMap<PersistentId, Vec<(&CrewMember, &CrewLocation)>>,
-    ship_candidates: &[TargetCandidate],
-    drone_candidates: &[TargetCandidate],
+    scratch: &mut SpaceSubstepScratch,
     target_positions: &mut HashMap<PersistentId, [f64; 2]>,
     pending_projectiles: &mut Vec<(PersistentId, Projectile)>,
     registry: Option<&DataRegistry>,
-    config: &SpaceFlightConfig,
+    effective_cfg: &SpaceFlightConfig,
     atmo_config: &AtmosphereFireConfig,
     id_gen: &mut PersistentIdGenerator,
     step_dt: f32,
 ) {
-    for (ship_pid, hull, grid, tf, vel, plan, shields_opt, target_state_opt) in ship_items {
+    scratch.ship_manning.clear();
+    scratch.thermal_params.clear();
+
+    // Pass 1 (immutable `sub_items`): resolve manning, thrust, shields, flight, and thermal params
+    // while reusing a single pair of slice buffers across all ships in this substep.
+    let mut ship_station_subs: Vec<(&PersistentId, &Submodule)> = Vec::new();
+    let mut ship_subs_only: Vec<&Submodule> = Vec::new();
+    for (ship_pid, hull, grid, tf, vel, plan, shields_opt, _) in ship_items.iter_mut() {
         let ship_crew: &[(&CrewMember, &CrewLocation)] = crew_by_ship
             .get(*ship_pid)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let ship_sub_indices: &[usize] = sub_indices_by_ship
+            .get(*ship_pid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
 
-        let (manning, authority) = {
-            let ship_station_subs: Vec<(&PersistentId, &Submodule)> = sub_items
-                .iter()
-                .filter(|(_, s, _)| s.ship_id == **ship_pid)
-                .map(|(pid, s, _)| (*pid, &**s))
-                .collect();
-            let ship_subs_only: Vec<&Submodule> =
-                ship_station_subs.iter().map(|&(_, s)| s).collect();
-
-            let manning = resolve_station_manning(**ship_pid, grid, &ship_station_subs, ship_crew);
-            let authority =
-                compute_ship_thrust_authority(hull, grid, &ship_subs_only, registry, config);
-            if let Some(shields) = shields_opt.as_deref_mut() {
-                sync_ship_shield_arcs(Some(hull), grid, shields, &ship_subs_only, registry);
-            }
-            (manning, authority)
-        };
-
-        let mut effective_cfg = config.clone();
-        if let Some(reg) = registry {
-            let fc_factor = reg.flight_controls().agility_limit_factor;
-            if fc_factor.is_finite() && fc_factor > 0.0 {
-                effective_cfg.curve_agility_factor = fc_factor;
-            }
+        ship_station_subs.clear();
+        ship_subs_only.clear();
+        for &sub_idx in ship_sub_indices {
+            let (pid, sub, _) = &sub_items[sub_idx];
+            ship_station_subs.push((*pid, &**sub));
+            ship_subs_only.push(&**sub);
         }
+
+        let manning = resolve_station_manning(**ship_pid, grid, &ship_station_subs, ship_crew);
+        let authority =
+            compute_ship_thrust_authority(hull, grid, &ship_subs_only, registry, effective_cfg);
+        if let Some(shields) = shields_opt.as_deref_mut() {
+            sync_ship_shield_arcs(Some(hull), grid, shields, &ship_subs_only, registry);
+        }
+
         step_ship_space_flight(
             tf,
             vel,
@@ -2443,7 +2535,7 @@ fn step_ships_substep(
             &manning,
             target_positions,
             step_dt,
-            &effective_cfg,
+            effective_cfg,
         );
         target_positions.insert(**ship_pid, [tf.x, tf.y]);
 
@@ -2451,57 +2543,61 @@ fn step_ships_substep(
             step_shield_arcs(shields, step_dt);
         }
 
-        let thermal_params: Vec<(PersistentId, f32, f32, bool)> = {
-            let ship_subs_only: Vec<&Submodule> = sub_items
-                .iter()
-                .filter(|(_, s, _)| s.ship_id == **ship_pid)
-                .map(|(_, s, _)| &**s)
-                .collect();
-            sub_items
-                .iter()
-                .filter(|(_, s, _)| s.ship_id == **ship_pid)
-                .map(|(sub_pid, s, _)| {
-                    let def = registry.and_then(|r| r.submodule(&s.def_id));
-                    let base_heat = def.map_or(0.0, |d| d.heat_generation);
-                    let (heat_mult, _) = submodule_thermal_multipliers(
-                        Some(hull),
-                        s,
-                        def,
-                        grid,
-                        &ship_subs_only,
-                        registry,
-                    );
-                    let is_generating = match s.category {
-                        SubmoduleCategory::Reactor => {
-                            s.active && s.health.is_finite() && s.health > 0.0
-                        }
-                        _ => is_submodule_powered_and_intact(grid, s),
-                    };
-                    (**sub_pid, base_heat, heat_mult, is_generating)
-                })
-                .collect()
-        };
+        for &sub_idx in ship_sub_indices {
+            let (_, s, _) = &sub_items[sub_idx];
+            let def = registry.and_then(|r| r.submodule(&s.def_id));
+            let base_heat = def.map_or(0.0, |d| d.heat_generation);
+            let (heat_mult, _) =
+                submodule_thermal_multipliers(Some(hull), s, def, grid, &ship_subs_only, registry);
+            let is_generating = match s.category {
+                SubmoduleCategory::Reactor => s.active && s.health.is_finite() && s.health > 0.0,
+                _ => is_submodule_powered_and_intact(grid, s),
+            };
+            scratch
+                .thermal_params
+                .push((base_heat, heat_mult, is_generating));
+        }
+
+        scratch.ship_manning.push(manning);
+    }
+    drop(ship_subs_only);
+    drop(ship_station_subs);
+
+    // Pass 2 (mutable `sub_items`): step submodule thermal load and weapon mounts/firing.
+    let mut thermal_cursor = 0_usize;
+    for (ship_idx, (ship_pid, hull, grid, tf, _, _, _, target_state_opt)) in
+        ship_items.iter_mut().enumerate()
+    {
+        let ship_sub_indices: &[usize] = sub_indices_by_ship
+            .get(*ship_pid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let manning = &scratch.ship_manning[ship_idx];
+        let ship_thermal =
+            &scratch.thermal_params[thermal_cursor..thermal_cursor + ship_sub_indices.len()];
+        thermal_cursor += ship_sub_indices.len();
 
         let selected_target = target_state_opt.and_then(|t| t.selected_target);
-        let mut ship_weapon_candidates = drone_candidates.to_vec();
+        scratch.ship_weapon_candidates.clear();
+        scratch
+            .ship_weapon_candidates
+            .extend_from_slice(&scratch.drone_candidates);
         if let Some(sel_pid) = selected_target
-            && !ship_weapon_candidates.iter().any(|c| c.pid == sel_pid)
-            && let Some(&other_ship) = ship_candidates
+            && !scratch
+                .ship_weapon_candidates
+                .iter()
+                .any(|c| c.pid == sel_pid)
+            && let Some(&other_ship) = scratch
+                .ship_candidates
                 .iter()
                 .find(|c| c.pid == sel_pid && c.pid != **ship_pid)
         {
-            ship_weapon_candidates.push(other_ship);
+            scratch.ship_weapon_candidates.push(other_ship);
         }
 
-        for (sub_pid, sub, weapon_state_opt) in sub_items.iter_mut() {
-            if sub.ship_id != **ship_pid {
-                continue;
-            }
-            let (_, base_heat, heat_mult, is_generating) = thermal_params
-                .iter()
-                .find(|(pid, _, _, _)| pid == *sub_pid)
-                .copied()
-                .unwrap_or((**sub_pid, 0.0, 1.0, false));
+        for (local_idx, &sub_idx) in ship_sub_indices.iter().enumerate() {
+            let (sub_pid, sub, weapon_state_opt) = &mut sub_items[sub_idx];
+            let (base_heat, heat_mult, is_generating) = ship_thermal[local_idx];
 
             step_submodule_thermal(
                 sub,
@@ -2572,7 +2668,7 @@ fn step_ships_substep(
                 gunnery_skill,
                 sub.thermal.overheated,
                 selected_target,
-                &ship_weapon_candidates,
+                &scratch.ship_weapon_candidates,
                 step_dt,
             ) {
                 apply_submodule_heat_impulse(sub, eval_spec.heat_per_shot * heat_mult);
@@ -2630,13 +2726,14 @@ fn step_drones_substep(
 
 #[allow(clippy::too_many_arguments)]
 fn step_projectile_against_targets(
-    proj: &mut Projectile,
+    proj: &Projectile,
     p0: [f64; 2],
     p1: [f64; 2],
     drone_items: &mut [DroneRow<'_>],
     destroyed_drones: &mut HashSet<Entity>,
     ship_items: &mut [ShipRow<'_>],
     sub_items: &mut [SubmoduleRow<'_>],
+    sub_indices_by_ship: &HashMap<PersistentId, Vec<usize>>,
     gas_defs: Option<&HashMap<String, GasDef>>,
     min_fire_oxidizer_pct: f32,
 ) -> bool {
@@ -2686,14 +2783,13 @@ fn step_projectile_against_targets(
                 hull.current_hull_hp = (hull.current_hull_hp - dmg).max(0.0);
                 dmg
             };
+            let ship_sub_indices: &[usize] = sub_indices_by_ship
+                .get(*ship_pid)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             if hull_dmg > 0.0 {
-                let mut ship_subs: Vec<(&PersistentId, &mut Submodule)> = sub_items
-                    .iter_mut()
-                    .filter(|(_, s, _)| s.ship_id == **ship_pid)
-                    .map(|(p, s, _)| (*p, &mut **s))
-                    .collect();
-                apply_projectile_interior_raycast_with_scar(
-                    **ship_pid,
+                let target_ship_pid = **ship_pid;
+                apply_projectile_interior_raycast_impl(
                     grid,
                     s_tf,
                     obb_hit.world_entry,
@@ -2702,19 +2798,29 @@ fn step_projectile_against_targets(
                     proj.armor_penetration,
                     proj.scar_impulse,
                     proj.damage_profile,
-                    &mut ship_subs,
                     gas_defs,
                     min_fire_oxidizer_pct,
+                    &mut |tile_sub_pid, tile_damage| {
+                        let sub_idx = ship_sub_indices.iter().copied().find(|&idx| {
+                            let (pid, s, _) = &sub_items[idx];
+                            s.ship_id == target_ship_pid && **pid == tile_sub_pid
+                        })?;
+                        let sub = &mut sub_items[sub_idx].1;
+                        let cur_hp = sanitize_nonneg(sub.health);
+                        let next_hp = (cur_hp - tile_damage).max(0.0);
+                        sub.health = next_hp;
+                        Some(cur_hp - next_hp)
+                    },
                 );
             }
             if proj.heat_impulse > 0.0 {
                 let heat_scale = if hull_dmg > 0.0 { 1.0 } else { 0.35 };
                 let impulse = proj.heat_impulse * heat_scale;
-                if let Some((_, sub, _)) = sub_items
-                    .iter_mut()
-                    .find(|(_, s, _)| s.ship_id == **ship_pid && s.active && s.health > 0.0)
-                {
-                    apply_submodule_heat_impulse(sub, impulse);
+                if let Some(sub_idx) = ship_sub_indices.iter().copied().find(|&idx| {
+                    let s = &sub_items[idx].1;
+                    s.ship_id == **ship_pid && s.active && s.health > 0.0
+                }) {
+                    apply_submodule_heat_impulse(&mut sub_items[sub_idx].1, impulse);
                 }
             }
             return false;
@@ -2727,120 +2833,141 @@ fn step_projectile_against_targets(
 #[allow(clippy::too_many_arguments)]
 fn step_projectiles_substep(
     existing_proj_items: &mut [ExistingProjRow<'_>],
-    expired_existing_proj: &mut HashSet<Entity>,
+    expired_existing_flags: &mut [bool],
     pending_projectiles: &mut Vec<(PersistentId, Projectile)>,
+    pending_expired: &mut Vec<bool>,
     drone_items: &mut [DroneRow<'_>],
     destroyed_drones: &mut HashSet<Entity>,
     ship_items: &mut [ShipRow<'_>],
     sub_items: &mut [SubmoduleRow<'_>],
+    sub_indices_by_ship: &HashMap<PersistentId, Vec<usize>>,
     gas_defs: Option<&HashMap<String, GasDef>>,
     min_fire_oxidizer_pct: f32,
     step_dt: f32,
 ) {
-    let mut all_projs: Vec<ActiveProjectile> =
-        Vec::with_capacity(existing_proj_items.len() + pending_projectiles.len());
-    for (idx, (ent, pid, proj)) in existing_proj_items.iter().enumerate() {
-        if !expired_existing_proj.contains(ent) {
-            all_projs.push(ActiveProjectile {
-                pid: **pid,
-                existing_idx: Some(idx),
-                proj: (**proj).clone(),
-                alive: true,
-            });
-        }
-    }
-    for (pid, proj) in pending_projectiles.drain(..) {
-        all_projs.push(ActiveProjectile {
-            pid,
-            existing_idx: None,
-            proj,
-            alive: true,
-        });
-    }
+    pending_expired.clear();
+    pending_expired.resize(pending_projectiles.len(), false);
 
-    for idx in 0..all_projs.len() {
-        if !all_projs[idx].alive {
+    // Process existing projectiles first (already sorted by PersistentId), then pending spawns,
+    // mutating in place without cloning any Projectile structs.
+    for idx in 0..existing_proj_items.len() {
+        if expired_existing_flags[idx] {
             continue;
         }
-        let mut proj = all_projs[idx].proj.clone();
-        let speed = (proj.vx * proj.vx + proj.vy * proj.vy).sqrt();
-        if !speed.is_finite()
-            || speed <= 0.0
-            || proj.remaining_range <= 0.0
-            || (proj.is_guided_ordnance && proj.ordnance_hp <= 0.0)
-        {
-            all_projs[idx].alive = false;
+        let Some(step) = begin_projectile_step(&mut existing_proj_items[idx].2, step_dt) else {
+            expired_existing_flags[idx] = true;
             continue;
-        }
+        };
 
-        let p0 = [proj.x, proj.y];
-        let p1 = [
-            proj.x + f64::from(proj.vx) * f64::from(step_dt),
-            proj.y + f64::from(proj.vy) * f64::from(step_dt),
-        ];
-        proj.x = p1[0];
-        proj.y = p1[1];
-        proj.remaining_range -= speed * step_dt;
-
-        // Unified swept PointDefense interception across all active projectiles (existing & pending).
-        let mut intercepted_ordnance = false;
-        if !proj.is_guided_ordnance && proj.weapon_role == WeaponRole::PointDefense {
-            for (j, other) in all_projs.iter_mut().enumerate() {
-                if j == idx || !other.alive {
-                    continue;
-                }
-                let ord = &mut other.proj;
-                if !ord.is_guided_ordnance
-                    || ord.ordnance_hp <= 0.0
-                    || ord.owner_id == proj.owner_id
-                {
-                    continue;
-                }
-                if segment_intersects_circle(p0, p1, [ord.x, ord.y], PD_ORDNANCE_INTERCEPT_RADIUS)
-                    .is_some()
-                {
-                    ord.ordnance_hp = (ord.ordnance_hp - proj.damage).max(0.0);
-                    if ord.ordnance_hp <= 0.0 {
-                        other.alive = false;
-                    }
-                    intercepted_ordnance = true;
-                    break;
-                }
-            }
-        }
+        let intercepted_ordnance =
+            !step.is_guided_ordnance && step.weapon_role == WeaponRole::PointDefense && {
+                try_pd_intercept(
+                    step.owner_id,
+                    step.damage,
+                    step.p0,
+                    step.p1,
+                    existing_proj_items
+                        .iter_mut()
+                        .zip(expired_existing_flags.iter_mut())
+                        .map(|((_, _, p), e)| (&mut **p, e)),
+                    Some(idx),
+                ) || try_pd_intercept(
+                    step.owner_id,
+                    step.damage,
+                    step.p0,
+                    step.p1,
+                    pending_projectiles
+                        .iter_mut()
+                        .zip(pending_expired.iter_mut())
+                        .map(|((_, p), e)| (p, e)),
+                    None,
+                )
+            };
 
         let alive = if intercepted_ordnance {
             false
         } else {
             step_projectile_against_targets(
-                &mut proj,
-                p0,
-                p1,
+                &existing_proj_items[idx].2,
+                step.p0,
+                step.p1,
                 drone_items,
                 destroyed_drones,
                 ship_items,
                 sub_items,
+                sub_indices_by_ship,
                 gas_defs,
                 min_fire_oxidizer_pct,
             )
         };
-        all_projs[idx].proj = proj;
-        all_projs[idx].alive = alive;
-    }
-
-    for entry in all_projs {
-        let still_alive =
-            entry.alive && (!entry.proj.is_guided_ordnance || entry.proj.ordnance_hp > 0.0);
-        if let Some(idx) = entry.existing_idx {
-            let ent = existing_proj_items[idx].0;
-            *existing_proj_items[idx].2 = entry.proj;
-            if !still_alive {
-                expired_existing_proj.insert(ent);
-            }
-        } else if still_alive {
-            pending_projectiles.push((entry.pid, entry.proj));
+        let proj = &existing_proj_items[idx].2;
+        if !(alive && (!proj.is_guided_ordnance || proj.ordnance_hp > 0.0)) {
+            expired_existing_flags[idx] = true;
         }
     }
+
+    for idx in 0..pending_projectiles.len() {
+        if pending_expired[idx] {
+            continue;
+        }
+        let Some(step) = begin_projectile_step(&mut pending_projectiles[idx].1, step_dt) else {
+            pending_expired[idx] = true;
+            continue;
+        };
+
+        let intercepted_ordnance =
+            !step.is_guided_ordnance && step.weapon_role == WeaponRole::PointDefense && {
+                try_pd_intercept(
+                    step.owner_id,
+                    step.damage,
+                    step.p0,
+                    step.p1,
+                    existing_proj_items
+                        .iter_mut()
+                        .zip(expired_existing_flags.iter_mut())
+                        .map(|((_, _, p), e)| (&mut **p, e)),
+                    None,
+                ) || try_pd_intercept(
+                    step.owner_id,
+                    step.damage,
+                    step.p0,
+                    step.p1,
+                    pending_projectiles
+                        .iter_mut()
+                        .zip(pending_expired.iter_mut())
+                        .map(|((_, p), e)| (p, e)),
+                    Some(idx),
+                )
+            };
+
+        let alive = if intercepted_ordnance {
+            false
+        } else {
+            step_projectile_against_targets(
+                &pending_projectiles[idx].1,
+                step.p0,
+                step.p1,
+                drone_items,
+                destroyed_drones,
+                ship_items,
+                sub_items,
+                sub_indices_by_ship,
+                gas_defs,
+                min_fire_oxidizer_pct,
+            )
+        };
+        let proj = &pending_projectiles[idx].1;
+        if !(alive && (!proj.is_guided_ordnance || proj.ordnance_hp > 0.0)) {
+            pending_expired[idx] = true;
+        }
+    }
+
+    let mut keep_idx = 0;
+    pending_projectiles.retain(|_| {
+        let keep = !pending_expired[keep_idx];
+        keep_idx += 1;
+        keep
+    });
 }
 
 /// `FixedUpdate` system simulating Semi-Newtonian 2D flight, Bezier autopilot, 4-arc shields,
@@ -2916,36 +3043,54 @@ pub fn space_flight_system(
     let mut sub_items: Vec<_> = submodules.iter_mut().collect();
     sub_items.sort_by_key(|(pid, _, _)| pid.0);
 
+    let mut sub_indices_by_ship: HashMap<PersistentId, Vec<usize>> = HashMap::new();
+    for (idx, (_, sub, _)) in sub_items.iter().enumerate() {
+        sub_indices_by_ship
+            .entry(sub.ship_id)
+            .or_default()
+            .push(idx);
+    }
+
     let mut existing_proj_items: Vec<_> = projectiles.iter_mut().collect();
     existing_proj_items.sort_by_key(|(_, pid, _)| pid.0);
 
-    let mut expired_existing_proj: HashSet<Entity> = HashSet::new();
+    let mut scratch = SpaceSubstepScratch {
+        expired_existing_flags: vec![false; existing_proj_items.len()],
+        ..Default::default()
+    };
     let mut pending_projectiles: Vec<(PersistentId, Projectile)> = Vec::new();
     let mut destroyed_drones: HashSet<Entity> = HashSet::new();
 
     let default_atmo_config = AtmosphereFireConfig::default();
     let atmo_cfg = atmo_config.as_deref().unwrap_or(&default_atmo_config);
+    let mut effective_cfg = config.clone();
+    if let Some(reg) = registry.as_deref() {
+        let fc_factor = reg.flight_controls().agility_limit_factor;
+        if fc_factor.is_finite() && fc_factor > 0.0 {
+            effective_cfg.curve_agility_factor = fc_factor;
+        }
+    }
 
     for _ in 0..total_steps {
-        let (ship_candidates, drone_candidates) = collect_step_candidates(
+        collect_step_candidates(
             &ship_items,
             &drone_items,
             &existing_proj_items,
-            &expired_existing_proj,
             &pending_projectiles,
             &mut target_positions,
+            &mut scratch,
         );
 
         step_ships_substep(
             &mut ship_items,
             &mut sub_items,
+            &sub_indices_by_ship,
             &crew_by_ship,
-            &ship_candidates,
-            &drone_candidates,
+            &mut scratch,
             &mut target_positions,
             &mut pending_projectiles,
             registry.as_deref(),
-            &config,
+            &effective_cfg,
             atmo_cfg,
             &mut id_gen,
             step_dt,
@@ -2954,7 +3099,7 @@ pub fn space_flight_system(
         step_drones_substep(
             &mut drone_items,
             &destroyed_drones,
-            &ship_candidates,
+            &scratch.ship_candidates,
             &mut target_positions,
             &mut pending_projectiles,
             registry.as_deref(),
@@ -2964,20 +3109,24 @@ pub fn space_flight_system(
 
         step_projectiles_substep(
             &mut existing_proj_items,
-            &mut expired_existing_proj,
+            &mut scratch.expired_existing_flags,
             &mut pending_projectiles,
+            &mut scratch.pending_expired,
             &mut drone_items,
             &mut destroyed_drones,
             &mut ship_items,
             &mut sub_items,
+            &sub_indices_by_ship,
             registry.as_deref().map(|r| &r.gases),
             atmo_cfg.fire_combustion_min_o2_pct,
             step_dt,
         );
     }
 
-    for ent in expired_existing_proj {
-        commands.entity(ent).despawn();
+    for (idx, (ent, _, _)) in existing_proj_items.iter().enumerate() {
+        if scratch.expired_existing_flags[idx] {
+            commands.entity(*ent).despawn();
+        }
     }
     for (pid, proj) in pending_projectiles {
         if !proj.is_guided_ordnance || proj.ordnance_hp > 0.0 {
