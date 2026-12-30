@@ -25,6 +25,7 @@ use crate::ui::tile_picker::{
     primary_cursor_world_2d,
 };
 use bevy::ecs::entity::Entities;
+use bevy::ecs::system::SystemParam;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::text::{FontSize, FontWeight};
@@ -39,9 +40,31 @@ pub const Z_ORDER_TARGET: f32 = 5.4;
 pub const Z_CREW_SELECTION: f32 = 6.0;
 pub const Z_CREW_TOKEN: f32 = 6.2;
 pub const Z_CREW_BADGE: f32 = 6.4;
+pub const Z_CREW_NAMEPLATE: f32 = 6.8;
 
 /// World-space hit radius for selecting a crew token with the pointer.
 pub const CREW_PICK_RADIUS: f32 = 20.0;
+
+/// Inside-tile selection & hover geometry constants (all strictly inside `TILE_SIZE = 48.0`).
+pub const SELECT_UNDERGLOW_DIAMETER: f32 = 34.0;
+pub const SELECT_BRACKET_HALF_EXTENT: f32 = 18.0;
+pub const SELECT_BRACKET_ARM_LEN: f32 = 6.5;
+pub const SELECT_BRACKET_THICKNESS: f32 = 1.6;
+pub const SELECT_ORDER_BRACKET_HALF_EXTENT: f32 = 20.0;
+pub const SELECT_ORDER_BRACKET_ARM_LEN: f32 = 7.5;
+pub const SELECT_ORDER_BRACKET_THICKNESS: f32 = 2.2;
+pub const HOVER_RING_DIAMETER: f32 = 31.0;
+pub const HOVER_NAMEPLATE_OFFSET_Y: f32 = 24.0;
+pub const HOVER_NAMEPLATE_HEIGHT: f32 = 14.5;
+pub const MAX_NAMEPLATE_CHARS: usize = 25;
+
+/// `1280×720` layout budget constants for the bottom-left Selected Crew Dossier (`CrewStatusHudRoot`).
+/// Keeps `right = 368px` (`8px` gap to `TacticalCombatHudRoot` wrapper at `376px`) and worst-case
+/// height `<= 200px` (`>= 8px` clearance below expanded `PowerPanelRoot` bottom at `~500px`).
+pub const DOSSIER_LEFT_PX: f32 = 12.0;
+pub const DOSSIER_BOTTOM_PX: f32 = 12.0;
+pub const DOSSIER_WIDTH_PX: f32 = 356.0;
+pub const DOSSIER_MAX_HEIGHT_BUDGET_PX: f32 = 200.0;
 
 /// Okabe-Ito colorblind-safe colors for crew departments and order markers.
 pub mod crew_palette {
@@ -61,8 +84,23 @@ pub mod crew_palette {
     pub const RANK_SPECIALIST: Color = Color::srgb(0.78, 0.85, 0.94);
     pub const RANK_JUNIOR: Color = Color::srgb(0.46, 0.54, 0.66);
 
-    pub const SELECT_RING: Color = Color::srgb(0.94, 0.89, 0.26);
-    pub const HOVER_RING: Color = Color::srgba(0.34, 0.71, 0.91, 0.88);
+    /// Cool ice-white / soft cyan selection brackets (~72% opacity) confined inside the tile.
+    pub const SELECT_BRACKET: Color = Color::srgba(0.74, 0.93, 0.99, 0.72);
+    pub const SELECT_UNDERGLOW: Color = Color::srgba(0.46, 0.84, 0.96, 0.22);
+    /// Distinct subtle Order Mode accent (Okabe-Ito teal/mint paired with expanded brackets).
+    pub const SELECT_ORDER_MODE_BRACKET: Color = Color::srgba(0.00, 0.82, 0.62, 0.82);
+    pub const SELECT_ORDER_MODE_UNDERGLOW: Color = Color::srgba(0.00, 0.70, 0.52, 0.26);
+    pub const SELECT_RING: Color = SELECT_BRACKET;
+    pub const HOVER_RING: Color = Color::srgba(0.68, 0.88, 0.96, 0.48);
+
+    pub const NAMEPLATE_BG: Color = Color::srgba(0.05, 0.08, 0.12, 0.90);
+    pub const NAMEPLATE_BORDER: Color = Color::srgba(0.56, 0.80, 0.92, 0.70);
+    pub const NAMEPLATE_TEXT: Color = Color::srgb(0.95, 0.97, 0.99);
+
+    pub const DOSSIER_PORTRAIT_BG: Color = Color::srgb(0.06, 0.09, 0.13);
+    pub const DOSSIER_SLOT_BG: Color = Color::srgba(0.07, 0.10, 0.15, 0.92);
+    pub const DOSSIER_SLOT_BORDER: Color = Color::srgba(0.24, 0.31, 0.41, 0.85);
+    pub const DOSSIER_BADGE_BG: Color = Color::srgb(0.10, 0.14, 0.20);
 
     pub const HEALTH_OK: Color = Color::srgb(0.00, 0.62, 0.45);
     pub const HEALTH_WARN: Color = Color::srgb(0.94, 0.89, 0.26);
@@ -280,6 +318,69 @@ pub const fn department_badge(dept: Department) -> (&'static str, &'static str, 
         Department::Gunnery => ("GUN", "[X]", "Gunnery"),
         Department::Medbay => ("MED", "[H]", "Medbay"),
         Department::Logistics => ("LOG", "[=]", "Logistics"),
+    }
+}
+
+/// Pure, testable geometry & color spec for the inside-tile crew selection brackets & under-glow.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrewSelectionVisualSpec {
+    pub half_extent: f32,
+    pub arm_len: f32,
+    pub thickness: f32,
+    pub bracket_color: Color,
+    pub underglow_color: Color,
+}
+
+/// Derives the inside-tile selection bracket spec; Order Mode shifts both geometry and color so
+/// the active targeting state is unmistakable without relying on color alone.
+pub fn crew_selection_visual_spec(order_mode: bool) -> CrewSelectionVisualSpec {
+    if order_mode {
+        CrewSelectionVisualSpec {
+            half_extent: SELECT_ORDER_BRACKET_HALF_EXTENT,
+            arm_len: SELECT_ORDER_BRACKET_ARM_LEN,
+            thickness: SELECT_ORDER_BRACKET_THICKNESS,
+            bracket_color: crew_palette::SELECT_ORDER_MODE_BRACKET,
+            underglow_color: crew_palette::SELECT_ORDER_MODE_UNDERGLOW,
+        }
+    } else {
+        CrewSelectionVisualSpec {
+            half_extent: SELECT_BRACKET_HALF_EXTENT,
+            arm_len: SELECT_BRACKET_ARM_LEN,
+            thickness: SELECT_BRACKET_THICKNESS,
+            bracket_color: crew_palette::SELECT_BRACKET,
+            underglow_color: crew_palette::SELECT_UNDERGLOW,
+        }
+    }
+}
+
+/// Formats the concise world-space hover nameplate label shown above a hovered crew token,
+/// ellipsizing names longer than `MAX_NAMEPLATE_CHARS` characters.
+pub fn format_crew_hover_nameplate(member: &CrewMember) -> String {
+    let trimmed = member.name.trim();
+    if trimmed.is_empty() {
+        let (dept_tag, _, _) = department_badge(member.department);
+        return format!("[{dept_tag}] Crew");
+    }
+    if trimmed.chars().count() > MAX_NAMEPLATE_CHARS {
+        let prefix: String = trimmed.chars().take(MAX_NAMEPLATE_CHARS - 3).collect();
+        format!("{prefix}...")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Computes the world-space pill background width for a hover nameplate label.
+pub fn compute_nameplate_width(label: &str) -> f32 {
+    let char_count = label.chars().count() as f32;
+    (char_count * 5.6 + 12.0).clamp(44.0, 152.0)
+}
+
+/// Returns a compact rank glyph + tag (e.g. `"[***] SR"`) for the Dossier rank badge.
+pub const fn rank_badge_label(rank: CrewRank) -> &'static str {
+    match rank {
+        CrewRank::SeniorOfficer => "[***] SR",
+        CrewRank::Specialist => "[**] SPEC",
+        CrewRank::Junior => "[*] JR",
     }
 }
 
@@ -547,12 +648,11 @@ pub fn pick_crew_at_world_pos<'a>(
     best.map(|(_, _, entity)| entity)
 }
 
-/// Shared procedural `ColorMaterial` and rank-frame mesh cache for crew tokens, selection rings, and order markers.
+/// Shared procedural `ColorMaterial` and thin ring mesh cache for crew tokens, selection brackets,
+/// hover nameplates, and order markers.
 #[derive(Resource, Clone)]
 pub struct CrewRenderAssets {
-    pub rank_frame_junior: Handle<Mesh>,
-    pub rank_frame_specialist: Handle<Mesh>,
-    pub rank_frame_senior: Handle<Mesh>,
+    pub hover_ring_mesh: Handle<Mesh>,
     pub dept_helm_mat: Handle<ColorMaterial>,
     pub dept_engineering_mat: Handle<ColorMaterial>,
     pub dept_gunnery_mat: Handle<ColorMaterial>,
@@ -561,11 +661,13 @@ pub struct CrewRenderAssets {
     pub chassis_dark_mat: Handle<ColorMaterial>,
     pub chassis_downed_mat: Handle<ColorMaterial>,
     pub visor_light_mat: Handle<ColorMaterial>,
-    pub rank_senior_mat: Handle<ColorMaterial>,
-    pub rank_specialist_mat: Handle<ColorMaterial>,
-    pub rank_junior_mat: Handle<ColorMaterial>,
-    pub select_ring_mat: Handle<ColorMaterial>,
+    pub select_bracket_mat: Handle<ColorMaterial>,
+    pub select_underglow_mat: Handle<ColorMaterial>,
+    pub select_order_bracket_mat: Handle<ColorMaterial>,
+    pub select_order_underglow_mat: Handle<ColorMaterial>,
     pub hover_ring_mat: Handle<ColorMaterial>,
+    pub nameplate_bg_mat: Handle<ColorMaterial>,
+    pub nameplate_border_mat: Handle<ColorMaterial>,
     pub health_ok_mat: Handle<ColorMaterial>,
     pub health_warn_mat: Handle<ColorMaterial>,
     pub health_crit_mat: Handle<ColorMaterial>,
@@ -578,19 +680,13 @@ pub struct CrewRenderAssets {
 
 impl FromWorld for CrewRenderAssets {
     fn from_world(world: &mut World) -> Self {
-        let (rank_frame_junior, rank_frame_specialist, rank_frame_senior) = {
+        let hover_ring_mesh = {
             let mut meshes = world.resource_mut::<Assets<Mesh>>();
-            (
-                meshes.add(Annulus::new(0.45, 0.50)),
-                meshes.add(Annulus::new(0.40, 0.50)),
-                meshes.add(Annulus::new(0.34, 0.50)),
-            )
+            meshes.add(Annulus::new(0.45, 0.50))
         };
         let mut materials = world.resource_mut::<Assets<ColorMaterial>>();
         Self {
-            rank_frame_junior,
-            rank_frame_specialist,
-            rank_frame_senior,
+            hover_ring_mesh,
             dept_helm_mat: materials.add(ColorMaterial::from_color(crew_palette::DEPT_HELM)),
             dept_engineering_mat: materials
                 .add(ColorMaterial::from_color(crew_palette::DEPT_ENGINEERING)),
@@ -602,12 +698,20 @@ impl FromWorld for CrewRenderAssets {
             chassis_downed_mat: materials
                 .add(ColorMaterial::from_color(crew_palette::CHASSIS_DOWNED)),
             visor_light_mat: materials.add(ColorMaterial::from_color(crew_palette::VISOR_LIGHT)),
-            rank_senior_mat: materials.add(ColorMaterial::from_color(crew_palette::RANK_SENIOR)),
-            rank_specialist_mat: materials
-                .add(ColorMaterial::from_color(crew_palette::RANK_SPECIALIST)),
-            rank_junior_mat: materials.add(ColorMaterial::from_color(crew_palette::RANK_JUNIOR)),
-            select_ring_mat: materials.add(ColorMaterial::from_color(crew_palette::SELECT_RING)),
+            select_bracket_mat: materials
+                .add(ColorMaterial::from_color(crew_palette::SELECT_BRACKET)),
+            select_underglow_mat: materials
+                .add(ColorMaterial::from_color(crew_palette::SELECT_UNDERGLOW)),
+            select_order_bracket_mat: materials.add(ColorMaterial::from_color(
+                crew_palette::SELECT_ORDER_MODE_BRACKET,
+            )),
+            select_order_underglow_mat: materials.add(ColorMaterial::from_color(
+                crew_palette::SELECT_ORDER_MODE_UNDERGLOW,
+            )),
             hover_ring_mat: materials.add(ColorMaterial::from_color(crew_palette::HOVER_RING)),
+            nameplate_bg_mat: materials.add(ColorMaterial::from_color(crew_palette::NAMEPLATE_BG)),
+            nameplate_border_mat: materials
+                .add(ColorMaterial::from_color(crew_palette::NAMEPLATE_BORDER)),
             health_ok_mat: materials.add(ColorMaterial::from_color(crew_palette::HEALTH_OK)),
             health_warn_mat: materials.add(ColorMaterial::from_color(crew_palette::HEALTH_WARN)),
             health_crit_mat: materials.add(ColorMaterial::from_color(crew_palette::HEALTH_CRIT)),
@@ -636,7 +740,13 @@ pub struct CrewVisualRoot {
     pub head_chassis: Entity,
     pub body_chassis: Entity,
     pub selection_ring: Entity,
+    pub selection_underglow: Entity,
+    pub selection_brackets: Vec<Entity>,
     pub hover_ring: Entity,
+    pub hover_nameplate: Entity,
+    pub hover_nameplate_bg: Entity,
+    pub hover_nameplate_border: Entity,
+    pub hover_nameplate_text: Entity,
     pub health_bar_fill: Entity,
     pub downed_markers: Vec<Entity>,
     pub target_glyph_root: Entity,
@@ -648,11 +758,43 @@ pub struct CrewVisualRoot {
     pub last_rendered_tile: GridPos,
     pub last_rendered_path: Vec<GridPos>,
     pub last_rendered_order: CrewOrder,
+    pub last_selection_order_mode: Option<bool>,
+    pub last_nameplate_label: String,
 }
 
-/// Marker component for the world-space selection highlight ring around a crew member.
+/// Marker component for the world-space inside-tile selection indicator root around a crew member.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct CrewSelectionRing {
+    pub crew_entity: Entity,
+}
+
+/// Marker component for the soft under-glow disc beneath a selected crew member.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct CrewSelectionUnderglow {
+    pub crew_entity: Entity,
+}
+
+/// Marker component for each thin corner bracket segment of a selected crew member.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct CrewSelectionBracket {
+    pub crew_entity: Entity,
+}
+
+/// Marker component for the low-profile world-space hover ring around a hovered crew member.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct CrewHoverRing {
+    pub crew_entity: Entity,
+}
+
+/// Marker component for the world-space hover nameplate pill displayed above a hovered crew token.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct CrewHoverNameplate {
+    pub crew_entity: Entity,
+}
+
+/// Marker component for the `Text2d` label inside a hovered crew member's world-space nameplate.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct CrewHoverNameplateText {
     pub crew_entity: Entity,
 }
 
@@ -668,13 +810,37 @@ pub struct CrewOrderPathSegment {
     pub crew_entity: Entity,
 }
 
-/// Marker component for the pinned bottom-left selected crew status HUD card.
+/// Marker component for the pinned bottom-left Selected Crew Dossier HUD card.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct CrewStatusHudRoot;
 
 /// Marker component for the selected crew header text (`[DEPT | RANK] Name`).
 #[derive(Component, Debug, Clone, Copy)]
 pub struct CrewHudHeaderText;
+
+/// Marker component for the procedural species portrait preview box in the Dossier.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct CrewHudPortraitBox;
+
+/// Marker component for the Species badge chip in the Dossier.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct CrewHudSpeciesBadge;
+
+/// Marker component for the Rank badge chip in the Dossier.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct CrewHudRankBadge;
+
+/// Marker component for the Department badge chip in the Dossier.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct CrewHudDeptBadge;
+
+/// Marker component for the extensible Service Tenure slot (ready for #66).
+#[derive(Component, Debug, Clone, Copy)]
+pub struct CrewHudTenureSlot;
+
+/// Marker component for the extensible Condition & Traits slot (ready for #66).
+#[derive(Component, Debug, Clone, Copy)]
+pub struct CrewHudConditionSlot;
 
 /// Marker component for the selected crew department/health telemetry text.
 #[derive(Component, Debug, Clone, Copy)]
@@ -696,6 +862,10 @@ pub struct CrewOrderModeButton;
 #[derive(Component, Debug, Clone, Copy)]
 pub struct CrewOrderModeText;
 
+/// Marker component for the `[H] Man Station` button in the Dossier action row.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct CrewManStationButton;
+
 /// Marker component for the Cancel Order (`FollowDepartmentStance`) button.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct CrewCancelOrderButton;
@@ -703,6 +873,153 @@ pub struct CrewCancelOrderButton;
 /// Marker component for the Deselect Crew `[X]` button.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct CrewDeselectButton;
+
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+enum CrewDossierText {
+    Header,
+    SpeciesBadge,
+    RankBadge,
+    DeptBadge,
+    Stats,
+    Order,
+    OrderMode,
+    PortraitSpeciesTag,
+    PortraitDownedTag,
+    TenureValue,
+    ConditionValue,
+}
+
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+enum CrewDossierStyle {
+    Root,
+    HealthBarFill,
+    PortraitBox,
+    PortraitHead,
+    PortraitTorso,
+    PortraitAccent,
+    SpeciesBadge,
+    RankBadge,
+    DeptBadge,
+}
+
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+enum CrewDossierNode {
+    Root,
+    HealthBarFill,
+    PortraitDownedOverlay,
+}
+
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+enum CrewDossierActionButton {
+    OrderMode,
+    ManStation,
+    CancelOrder,
+    Deselect,
+}
+
+fn set_text_if_changed(text: &mut Text, next: &str) {
+    if text.0 != next {
+        text.0.clear();
+        text.0.push_str(next);
+    }
+}
+
+fn set_text2d_if_changed(text: &mut Text2d, next: &str) {
+    if text.0 != next {
+        text.0.clear();
+        text.0.push_str(next);
+    }
+}
+
+fn set_text_color_if_changed(color: &mut TextColor, next: Color) {
+    if color.0 != next {
+        color.0 = next;
+    }
+}
+
+fn set_bg_if_changed(bg: &mut BackgroundColor, next: Color) {
+    if bg.0 != next {
+        bg.0 = next;
+    }
+}
+
+fn set_border_if_changed(border: &mut BorderColor, next: BorderColor) {
+    if *border != next {
+        *border = next;
+    }
+}
+
+fn set_vis_if_changed(vis: &mut Visibility, next: Visibility) {
+    if *vis != next {
+        *vis = next;
+    }
+}
+
+fn set_mat_if_changed(mat: &mut MeshMaterial2d<ColorMaterial>, next: &Handle<ColorMaterial>) {
+    if mat.0 != *next {
+        mat.0 = next.clone();
+    }
+}
+
+fn set_display_if_changed(node: &mut Node, next: Display) {
+    if node.display != next {
+        node.display = next;
+    }
+}
+
+fn set_width_if_changed(node: &mut Node, next: Val) {
+    if node.width != next {
+        node.width = next;
+    }
+}
+
+fn set_border_width_if_changed(node: &mut Node, next: UiRect) {
+    if node.border != next {
+        node.border = next;
+    }
+}
+
+fn position_selection_brackets(
+    brackets: &[Entity],
+    spec: CrewSelectionVisualSpec,
+    transforms: &mut Query<&mut Transform, (Without<CrewVisualRoot>, Without<ShipInteriorGrid>)>,
+) {
+    let h = spec.half_extent;
+    let l = spec.arm_len;
+    let t = spec.thickness;
+    let v_len = (l - t).max(0.5);
+    let corners = [(1.0_f32, 1.0_f32), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)];
+
+    for (idx, &(sx, sy)) in corners.iter().enumerate() {
+        let h_entity = brackets.get(idx * 2).copied();
+        let v_entity = brackets.get(idx * 2 + 1).copied();
+
+        if let Some(e) = h_entity
+            && let Ok(mut tf) = transforms.get_mut(e)
+        {
+            let target_pos = Vec3::new(sx * (h + t * 0.5 - l * 0.5), sy * h, 0.02);
+            let target_scale = Vec3::new(l, t, 1.0);
+            if (tf.translation - target_pos).length_squared() > 1e-6 {
+                tf.translation = target_pos;
+            }
+            if (tf.scale - target_scale).length_squared() > 1e-6 {
+                tf.scale = target_scale;
+            }
+        }
+        if let Some(e) = v_entity
+            && let Ok(mut tf) = transforms.get_mut(e)
+        {
+            let target_pos = Vec3::new(sx * h, sy * (h - l * 0.5), 0.02);
+            let target_scale = Vec3::new(t, v_len, 1.0);
+            if (tf.translation - target_pos).length_squared() > 1e-6 {
+                tf.translation = target_pos;
+            }
+            if (tf.scale - target_scale).length_squared() > 1e-6 {
+                tf.scale = target_scale;
+            }
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn try_emit_tile_order(
@@ -945,8 +1262,19 @@ pub fn crew_pointer_picking_system(
     }
 }
 
-/// Spawns and updates world-space crew tokens, selection rings, health micro-bars,
-/// active order paths, and target tile glyphs (strictly read-only on simulation state).
+#[derive(SystemParam)]
+pub struct CrewVisualQueries<'w, 's> {
+    visual_roots: Query<'w, 's, (&'static mut CrewVisualRoot, &'static mut Transform)>,
+    part_transforms:
+        Query<'w, 's, &'static mut Transform, (Without<CrewVisualRoot>, Without<ShipInteriorGrid>)>,
+    visibility: Query<'w, 's, &'static mut Visibility>,
+    materials: Query<'w, 's, &'static mut MeshMaterial2d<ColorMaterial>>,
+    text2d: Query<'w, 's, &'static mut Text2d>,
+}
+
+/// Spawns and updates world-space crew tokens, inside-tile selection brackets & under-glow,
+/// hover rings & nameplates, health micro-bars, active order paths, and target tile glyphs
+/// (strictly read-only on simulation state).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sync_crew_visuals_system(
     mut commands: Commands,
@@ -960,19 +1288,13 @@ pub fn sync_crew_visuals_system(
     ships: Query<(&PersistentId, &ShipInteriorGrid)>,
     submodules: Query<(&PersistentId, &Submodule)>,
     crew_query: Query<(Entity, &CrewMember, &CrewLocation)>,
-    mut visual_roots: Query<(&mut CrewVisualRoot, &mut Transform)>,
-    mut part_transforms: Query<
-        &mut Transform,
-        (Without<CrewVisualRoot>, Without<ShipInteriorGrid>),
-    >,
-    mut visibility_query: Query<&mut Visibility>,
-    mut material_query: Query<&mut MeshMaterial2d<ColorMaterial>>,
+    mut q: CrewVisualQueries,
     mut removed_crew: RemovedComponents<CrewMember>,
 ) {
     // 1. Despawn visual hierarchies for removed crew members.
     for removed_entity in removed_crew.read() {
         if let Some(root_entity) = crew_registry.crew_roots.remove(&removed_entity) {
-            if let Ok((root, _)) = visual_roots.get(root_entity) {
+            if let Ok((root, _)) = q.visual_roots.get(root_entity) {
                 if entities.contains(root.target_glyph_root) {
                     commands.entity(root.target_glyph_root).despawn();
                 }
@@ -1020,7 +1342,8 @@ pub fn sync_crew_visuals_system(
         crew_registry.crew_roots.insert(crew_entity, root_entity);
     }
 
-    // 3. Synchronize crew positions, health micro-bars, selection rings, and active order paths/targets.
+    // 3. Synchronize crew positions, health micro-bars, selection brackets, hover nameplates,
+    //    and active order paths/targets (equality-guarded for steady-frame hygiene).
     for (crew_entity, member, loc) in &crew_query {
         let Some(&root_entity) = crew_registry.crew_roots.get(&crew_entity) else {
             continue;
@@ -1028,14 +1351,15 @@ pub fn sync_crew_visuals_system(
         let Some(grid) = ship_grids.get(&loc.ship_id) else {
             continue;
         };
-        let Ok((mut root, mut root_tf)) = visual_roots.get_mut(root_entity) else {
+        let Ok((mut root, mut root_tf)) = q.visual_roots.get_mut(root_entity) else {
             continue;
         };
 
         let local_pos = crew_local_position(loc, grid);
-        root_tf.translation.x = local_pos.x;
-        root_tf.translation.y = local_pos.y;
-        root_tf.translation.z = Z_CREW_TOKEN;
+        let target_root_pos = Vec3::new(local_pos.x, local_pos.y, Z_CREW_TOKEN);
+        if (root_tf.translation - target_root_pos).length_squared() > 1e-6 {
+            root_tf.translation = target_root_pos;
+        }
 
         let species_def = catalog
             .as_deref()
@@ -1043,63 +1367,138 @@ pub fn sync_crew_visuals_system(
         let spec = crew_visual_spec_for_species(member, species_def);
         let is_selected = selected_crew.selected == Some(crew_entity);
         let is_hovered = !is_selected && selected_crew.hovered == Some(crew_entity);
+        let effective_order_mode = is_selected && selected_crew.order_mode;
 
-        if let Ok(mut vis) = visibility_query.get_mut(root.selection_ring) {
-            *vis = if is_selected {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            };
+        if let Ok(mut vis) = q.visibility.get_mut(root.selection_ring) {
+            set_vis_if_changed(
+                &mut vis,
+                if is_selected {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                },
+            );
         }
-        if let Ok(mut vis) = visibility_query.get_mut(root.hover_ring) {
-            *vis = if is_hovered {
-                Visibility::Inherited
+        if root.last_selection_order_mode != Some(effective_order_mode) {
+            let sel_spec = crew_selection_visual_spec(effective_order_mode);
+            let bracket_mat = if effective_order_mode {
+                &crew_assets.select_order_bracket_mat
             } else {
-                Visibility::Hidden
+                &crew_assets.select_bracket_mat
             };
+            let underglow_mat = if effective_order_mode {
+                &crew_assets.select_order_underglow_mat
+            } else {
+                &crew_assets.select_underglow_mat
+            };
+            position_selection_brackets(&root.selection_brackets, sel_spec, &mut q.part_transforms);
+            for &bracket_e in &root.selection_brackets {
+                if let Ok(mut mat) = q.materials.get_mut(bracket_e) {
+                    set_mat_if_changed(&mut mat, bracket_mat);
+                }
+            }
+            if let Ok(mut mat) = q.materials.get_mut(root.selection_underglow) {
+                set_mat_if_changed(&mut mat, underglow_mat);
+            }
+            root.last_selection_order_mode = Some(effective_order_mode);
+        }
+
+        if let Ok(mut vis) = q.visibility.get_mut(root.hover_ring) {
+            set_vis_if_changed(
+                &mut vis,
+                if is_hovered {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                },
+            );
+        }
+        if let Ok(mut vis) = q.visibility.get_mut(root.hover_nameplate) {
+            set_vis_if_changed(
+                &mut vis,
+                if is_hovered {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                },
+            );
+        }
+
+        let nameplate_label = format_crew_hover_nameplate(member);
+        if root.last_nameplate_label != nameplate_label {
+            let pill_w = compute_nameplate_width(&nameplate_label);
+            if let Ok(mut text) = q.text2d.get_mut(root.hover_nameplate_text) {
+                set_text2d_if_changed(&mut text, &nameplate_label);
+            }
+            if let Ok(mut bg_tf) = q.part_transforms.get_mut(root.hover_nameplate_bg) {
+                let target_scale = Vec3::new(pill_w, HOVER_NAMEPLATE_HEIGHT, 1.0);
+                if (bg_tf.scale - target_scale).length_squared() > 1e-6 {
+                    bg_tf.scale = target_scale;
+                }
+            }
+            if let Ok(mut border_tf) = q.part_transforms.get_mut(root.hover_nameplate_border) {
+                let target_scale = Vec3::new(pill_w + 2.0, HOVER_NAMEPLATE_HEIGHT + 2.0, 1.0);
+                if (border_tf.scale - target_scale).length_squared() > 1e-6 {
+                    border_tf.scale = target_scale;
+                }
+            }
+            root.last_nameplate_label = nameplate_label;
         }
 
         // Update chassis downed state and health bar.
         let chassis_mat = if spec.downed {
-            crew_assets.chassis_downed_mat.clone()
+            &crew_assets.chassis_downed_mat
         } else {
-            crew_assets.chassis_dark_mat.clone()
+            &crew_assets.chassis_dark_mat
         };
         for chassis_e in [root.head_chassis, root.body_chassis] {
-            if let Ok(mut mat) = material_query.get_mut(chassis_e) {
-                mat.0 = chassis_mat.clone();
+            if let Ok(mut mat) = q.materials.get_mut(chassis_e) {
+                set_mat_if_changed(&mut mat, chassis_mat);
             }
         }
         for &downed_e in &root.downed_markers {
-            if let Ok(mut vis) = visibility_query.get_mut(downed_e) {
-                *vis = if spec.downed {
+            if let Ok(mut vis) = q.visibility.get_mut(downed_e) {
+                set_vis_if_changed(
+                    &mut vis,
+                    if spec.downed {
+                        Visibility::Inherited
+                    } else {
+                        Visibility::Hidden
+                    },
+                );
+            }
+        }
+        if let Ok(mut bar_tf) = q.part_transforms.get_mut(root.health_bar_fill) {
+            let max_w = 20.0;
+            let fill_w = (spec.health_norm * max_w).max(0.0);
+            let target_sx = fill_w.max(0.001);
+            let target_tx = -max_w * 0.5 + fill_w * 0.5;
+            if (bar_tf.scale.x - target_sx).abs() > 1e-4 {
+                bar_tf.scale.x = target_sx;
+            }
+            if (bar_tf.translation.x - target_tx).abs() > 1e-4 {
+                bar_tf.translation.x = target_tx;
+            }
+        }
+        if let Ok(mut bar_vis) = q.visibility.get_mut(root.health_bar_fill) {
+            set_vis_if_changed(
+                &mut bar_vis,
+                if spec.health_norm > 0.005 {
                     Visibility::Inherited
                 } else {
                     Visibility::Hidden
-                };
-            }
+                },
+            );
         }
-        if let Ok(mut bar_tf) = part_transforms.get_mut(root.health_bar_fill) {
-            let max_w = 24.0;
-            let fill_w = (spec.health_norm * max_w).max(0.0);
-            bar_tf.scale.x = fill_w.max(0.001);
-            bar_tf.translation.x = -max_w * 0.5 + fill_w * 0.5;
-        }
-        if let Ok(mut bar_vis) = visibility_query.get_mut(root.health_bar_fill) {
-            *bar_vis = if spec.health_norm > 0.005 {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            };
-        }
-        if let Ok(mut bar_mat) = material_query.get_mut(root.health_bar_fill) {
-            bar_mat.0 = if spec.health_norm < 0.25 {
-                crew_assets.health_crit_mat.clone()
+        if let Ok(mut bar_mat) = q.materials.get_mut(root.health_bar_fill) {
+            let next_mat = if spec.health_norm < 0.25 {
+                &crew_assets.health_crit_mat
             } else if spec.health_norm < 0.60 {
-                crew_assets.health_warn_mat.clone()
+                &crew_assets.health_warn_mat
             } else {
-                crew_assets.health_ok_mat.clone()
+                &crew_assets.health_ok_mat
             };
+            set_mat_if_changed(&mut bar_mat, next_mat);
         }
 
         // Rebuild order path segments & target glyph whenever tile, path, or active order changes.
@@ -1126,8 +1525,8 @@ pub fn sync_crew_visuals_system(
                 &member.current_order,
                 station_target,
                 &root,
-                &mut part_transforms,
-                &mut visibility_query,
+                &mut q.part_transforms,
+                &mut q.visibility,
             );
             root.last_rendered_tile = loc.tile;
             root.last_rendered_path = loc.path.clone();
@@ -1157,23 +1556,18 @@ fn spawn_crew_visual_hierarchy(
         Department::Medbay => crew_assets.dept_medbay_mat.clone(),
         Department::Logistics => crew_assets.dept_logistics_mat.clone(),
     };
-    let (rank_mat, rank_frame_mesh) = match member.rank {
-        CrewRank::SeniorOfficer => (
-            crew_assets.rank_senior_mat.clone(),
-            crew_assets.rank_frame_senior.clone(),
-        ),
-        CrewRank::Specialist => (
-            crew_assets.rank_specialist_mat.clone(),
-            crew_assets.rank_frame_specialist.clone(),
-        ),
-        CrewRank::Junior => (
-            crew_assets.rank_junior_mat.clone(),
-            crew_assets.rank_frame_junior.clone(),
-        ),
-    };
+    let initial_sel_spec = crew_selection_visual_spec(false);
+    let initial_nameplate = format_crew_hover_nameplate(member);
+    let initial_pill_w = compute_nameplate_width(&initial_nameplate);
 
     let mut selection_ring = Entity::PLACEHOLDER;
+    let mut selection_underglow = Entity::PLACEHOLDER;
+    let mut selection_brackets = Vec::with_capacity(8);
     let mut hover_ring = Entity::PLACEHOLDER;
+    let mut hover_nameplate = Entity::PLACEHOLDER;
+    let mut hover_nameplate_bg = Entity::PLACEHOLDER;
+    let mut hover_nameplate_border = Entity::PLACEHOLDER;
+    let mut hover_nameplate_text = Entity::PLACEHOLDER;
     let mut head_chassis = Entity::PLACEHOLDER;
     let mut body_chassis = Entity::PLACEHOLDER;
     let mut health_bar_fill = Entity::PLACEHOLDER;
@@ -1186,65 +1580,121 @@ fn spawn_crew_visual_hierarchy(
             Visibility::Inherited,
         ))
         .with_children(|parent| {
-            // Selection highlight ring + corner brackets (hidden unless selected).
+            // Subtle inside-tile selection indicator: soft under-glow disc + thin corner brackets.
             selection_ring = parent
                 .spawn((
                     CrewSelectionRing { crew_entity },
-                    Mesh2d(ship_assets.annulus.clone()),
-                    MeshMaterial2d(crew_assets.select_ring_mat.clone()),
-                    Transform::from_xyz(0.0, 0.0, Z_CREW_SELECTION - Z_CREW_TOKEN)
-                        .with_scale(Vec3::new(37.0, 37.0, 1.0)),
+                    Transform::from_xyz(0.0, 0.0, Z_CREW_SELECTION - Z_CREW_TOKEN),
                     Visibility::Hidden,
                 ))
-                .with_children(|ring| {
-                    for angle in [
-                        0.0_f32,
-                        std::f32::consts::FRAC_PI_2,
-                        std::f32::consts::PI,
-                        -std::f32::consts::FRAC_PI_2,
-                    ] {
-                        let offset = Vec2::from_angle(angle) * 0.52;
-                        ring.spawn((
-                            Mesh2d(ship_assets.unit_square.clone()),
-                            MeshMaterial2d(crew_assets.select_ring_mat.clone()),
-                            Transform::from_xyz(offset.x, offset.y, 0.05)
-                                .with_rotation(Quat::from_rotation_z(angle))
-                                .with_scale(Vec3::new(0.18, 0.09, 1.0)),
-                        ));
+                .with_children(|sel| {
+                    selection_underglow = sel
+                        .spawn((
+                            CrewSelectionUnderglow { crew_entity },
+                            Mesh2d(ship_assets.circle.clone()),
+                            MeshMaterial2d(crew_assets.select_underglow_mat.clone()),
+                            Transform::from_xyz(0.0, 0.0, -0.02).with_scale(Vec3::new(
+                                SELECT_UNDERGLOW_DIAMETER,
+                                SELECT_UNDERGLOW_DIAMETER,
+                                1.0,
+                            )),
+                        ))
+                        .id();
+
+                    let h = initial_sel_spec.half_extent;
+                    let l = initial_sel_spec.arm_len;
+                    let t = initial_sel_spec.thickness;
+                    let v_len = (l - t).max(0.5);
+                    for (sx, sy) in [(1.0_f32, 1.0_f32), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
+                        selection_brackets.push(
+                            sel.spawn((
+                                CrewSelectionBracket { crew_entity },
+                                Mesh2d(ship_assets.unit_square.clone()),
+                                MeshMaterial2d(crew_assets.select_bracket_mat.clone()),
+                                Transform::from_xyz(sx * (h + t * 0.5 - l * 0.5), sy * h, 0.02)
+                                    .with_scale(Vec3::new(l, t, 1.0)),
+                            ))
+                            .id(),
+                        );
+                        selection_brackets.push(
+                            sel.spawn((
+                                CrewSelectionBracket { crew_entity },
+                                Mesh2d(ship_assets.unit_square.clone()),
+                                MeshMaterial2d(crew_assets.select_bracket_mat.clone()),
+                                Transform::from_xyz(sx * h, sy * (h - l * 0.5), 0.02)
+                                    .with_scale(Vec3::new(t, v_len, 1.0)),
+                            ))
+                            .id(),
+                        );
                     }
                 })
                 .id();
 
-            // Hover highlight ring.
+            // Low-profile thin hover ring (hidden unless hovered and not selected).
             hover_ring = parent
                 .spawn((
-                    Mesh2d(ship_assets.annulus.clone()),
+                    CrewHoverRing { crew_entity },
+                    Mesh2d(crew_assets.hover_ring_mesh.clone()),
                     MeshMaterial2d(crew_assets.hover_ring_mat.clone()),
-                    Transform::from_xyz(0.0, 0.0, Z_CREW_SELECTION - Z_CREW_TOKEN - 0.05)
-                        .with_scale(Vec3::new(34.0, 34.0, 1.0)),
+                    Transform::from_xyz(0.0, 0.0, Z_CREW_SELECTION - Z_CREW_TOKEN - 0.04)
+                        .with_scale(Vec3::new(HOVER_RING_DIAMETER, HOVER_RING_DIAMETER, 1.0)),
                     Visibility::Hidden,
                 ))
                 .id();
 
-            // Channel 3 (Rank): outer frame/border weight + chevron pip badges (never obscures silhouette).
-            parent.spawn((
-                Mesh2d(rank_frame_mesh),
-                MeshMaterial2d(rank_mat.clone()),
-                Transform::from_xyz(0.0, 0.0, 0.0).with_scale(Vec3::new(30.0, 30.0, 1.0)),
-            ));
-            let badge_z = Z_CREW_BADGE - Z_CREW_TOKEN;
-            for pip_idx in 0..spec.rank_badge_count {
-                let pip_y = 2.0 + f32::from(pip_idx) * 4.2;
-                parent.spawn((
-                    Mesh2d(ship_assets.triangle_right.clone()),
-                    MeshMaterial2d(rank_mat.clone()),
-                    Transform::from_xyz(14.5, pip_y, badge_z + 0.04)
-                        .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2))
-                        .with_scale(Vec3::new(4.2, 4.8, 1.0)),
-                ));
-            }
+            // Crisp world-space hover nameplate above the crew member's head.
+            hover_nameplate = parent
+                .spawn((
+                    CrewHoverNameplate { crew_entity },
+                    Transform::from_xyz(
+                        0.0,
+                        HOVER_NAMEPLATE_OFFSET_Y,
+                        Z_CREW_NAMEPLATE - Z_CREW_TOKEN,
+                    ),
+                    Visibility::Hidden,
+                ))
+                .with_children(|plate| {
+                    hover_nameplate_border = plate
+                        .spawn((
+                            Mesh2d(ship_assets.unit_square.clone()),
+                            MeshMaterial2d(crew_assets.nameplate_border_mat.clone()),
+                            Transform::from_xyz(0.0, 0.0, -0.02).with_scale(Vec3::new(
+                                initial_pill_w + 2.0,
+                                HOVER_NAMEPLATE_HEIGHT + 2.0,
+                                1.0,
+                            )),
+                        ))
+                        .id();
+                    hover_nameplate_bg = plate
+                        .spawn((
+                            Mesh2d(ship_assets.unit_square.clone()),
+                            MeshMaterial2d(crew_assets.nameplate_bg_mat.clone()),
+                            Transform::from_xyz(0.0, 0.0, 0.0).with_scale(Vec3::new(
+                                initial_pill_w,
+                                HOVER_NAMEPLATE_HEIGHT,
+                                1.0,
+                            )),
+                        ))
+                        .id();
+                    hover_nameplate_text = plate
+                        .spawn((
+                            CrewHoverNameplateText { crew_entity },
+                            Text2d::new(initial_nameplate.clone()),
+                            TextFont {
+                                font_size: FontSize::Px(9.5),
+                                weight: FontWeight::SEMIBOLD,
+                                ..default()
+                            },
+                            TextColor(crew_palette::NAMEPLATE_TEXT),
+                            Transform::from_xyz(0.0, 0.0, 0.04),
+                        ))
+                        .id();
+                })
+                .id();
 
-            // Channel 1 (Species silhouette) + Channel 2 (Department uniform & icon).
+            let badge_z = Z_CREW_BADGE - Z_CREW_TOKEN;
+
+            // Clean world-space token: Species silhouette + Department uniform & icon (no bulky outer Rank ring).
             match spec.species_silhouette {
                 SpeciesSilhouette::HumanoidStandard => {
                     head_chassis = parent
@@ -1350,18 +1800,18 @@ fn spawn_crew_visual_hierarchy(
                 );
             }
 
-            // World-space health micro-bar underneath token.
+            // World-space health micro-bar tucked cleanly inside selection brackets.
             parent.spawn((
                 Mesh2d(ship_assets.unit_square.clone()),
                 MeshMaterial2d(crew_assets.health_track_mat.clone()),
-                Transform::from_xyz(0.0, -17.5, badge_z).with_scale(Vec3::new(26.0, 5.0, 1.0)),
+                Transform::from_xyz(0.0, -14.2, badge_z).with_scale(Vec3::new(22.0, 4.0, 1.0)),
             ));
             health_bar_fill = parent
                 .spawn((
                     Mesh2d(ship_assets.unit_square.clone()),
                     MeshMaterial2d(crew_assets.health_ok_mat.clone()),
-                    Transform::from_xyz(0.0, -17.5, badge_z + 0.02)
-                        .with_scale(Vec3::new(24.0, 3.0, 1.0)),
+                    Transform::from_xyz(0.0, -14.2, badge_z + 0.02)
+                        .with_scale(Vec3::new(20.0, 2.4, 1.0)),
                 ))
                 .id();
         })
@@ -1487,7 +1937,13 @@ fn spawn_crew_visual_hierarchy(
         head_chassis,
         body_chassis,
         selection_ring,
+        selection_underglow,
+        selection_brackets,
         hover_ring,
+        hover_nameplate,
+        hover_nameplate_bg,
+        hover_nameplate_border,
+        hover_nameplate_text,
         health_bar_fill,
         downed_markers,
         target_glyph_root,
@@ -1500,6 +1956,8 @@ fn spawn_crew_visual_hierarchy(
         last_rendered_tile: GridPos(u16::MAX, u16::MAX),
         last_rendered_path: Vec::new(),
         last_rendered_order: CrewOrder::FollowDepartmentStance,
+        last_selection_order_mode: None,
+        last_nameplate_label: initial_nameplate,
     };
     commands.entity(root_entity).insert(root);
 
@@ -1528,7 +1986,7 @@ fn sync_crew_order_visuals(
 
     let Some(order_spec) = order_visual_spec_with_target(order, station_target) else {
         if let Ok(mut vis) = visibility_query.get_mut(root.target_glyph_root) {
-            *vis = Visibility::Hidden;
+            set_vis_if_changed(&mut vis, Visibility::Hidden);
         }
         return;
     };
@@ -1542,12 +2000,13 @@ fn sync_crew_order_visuals(
         TILE_SIZE,
     );
     if let Ok(mut tf) = part_transforms.get_mut(root.target_glyph_root) {
-        tf.translation.x = target_local.x;
-        tf.translation.y = target_local.y;
-        tf.translation.z = Z_ORDER_TARGET;
+        let target_pos = Vec3::new(target_local.x, target_local.y, Z_ORDER_TARGET);
+        if (tf.translation - target_pos).length_squared() > 1e-6 {
+            tf.translation = target_pos;
+        }
     }
     if let Ok(mut vis) = visibility_query.get_mut(root.target_glyph_root) {
-        *vis = Visibility::Inherited;
+        set_vis_if_changed(&mut vis, Visibility::Inherited);
     }
 
     let show_move = order_spec.kind == OrderGlyphKind::Move;
@@ -1639,12 +2098,67 @@ fn set_parts_vis(
     };
     for &entity in entities {
         if let Ok(mut vis) = visibility_query.get_mut(entity) {
-            *vis = target;
+            set_vis_if_changed(&mut vis, target);
         }
     }
 }
 
-/// Spawns the bottom-left Selected Crew Status HUD card on `Startup`.
+fn find_default_helm_station(
+    ship_id: PersistentId,
+    submodules: &Query<(&PersistentId, &Submodule)>,
+) -> Option<PersistentId> {
+    submodules.iter().find_map(|(pid, sub)| {
+        (sub.ship_id == ship_id
+            && sub.category == SubmoduleCategory::Helm
+            && sub.health.is_finite()
+            && sub.health > 0.0)
+            .then_some(*pid)
+    })
+}
+
+type CrewDossierActionButtonItem = (
+    &'static CrewDossierActionButton,
+    &'static Hovered,
+    Has<Pressed>,
+    &'static mut BackgroundColor,
+    &'static mut BorderColor,
+);
+
+#[derive(SystemParam)]
+pub struct CrewDossierQueries<'w, 's> {
+    texts: Query<
+        'w,
+        's,
+        (
+            &'static CrewDossierText,
+            &'static mut Text,
+            Option<&'static mut TextColor>,
+        ),
+    >,
+    styles: Query<
+        'w,
+        's,
+        (
+            &'static CrewDossierStyle,
+            &'static mut BackgroundColor,
+            &'static mut BorderColor,
+        ),
+    >,
+    nodes: Query<'w, 's, (&'static CrewDossierNode, &'static mut Node)>,
+    action_buttons: Query<'w, 's, CrewDossierActionButtonItem, Without<CrewDossierStyle>>,
+}
+
+/// Spawns the compact bottom-left Selected Crew Dossier HUD card on `Startup`.
+///
+/// `1280×720` pixel budget (`left: 12`, `bottom: 12`, `width: 356`, `right: 368 < 376`):
+/// - Outer border `4px` + vertical padding `12px` + `5` gaps × `3px` = `31px`
+/// - Row 1 (Header + `[X]`): `~17px`
+/// - Row 2 (Portrait `48×54` + Badge chips + 2-line Stats): `~54px`
+/// - Row 3 (Health bar): `6px`
+/// - Row 4 (Tenure + Status side-by-side 1-line slots): `~19px`
+/// - Row 5 (Order 1-line readout): `~14px`
+/// - Row 6 (Action row `[M] / [H] / Clear`): `~22px`
+/// - Total computed height: `~163px` (`<= 200px`, leaving `>= 45px` below expanded `PowerPanelRoot`).
 pub fn spawn_crew_status_hud_system(
     mut commands: Commands,
     existing: Query<(), With<CrewStatusHudRoot>>,
@@ -1656,18 +2170,21 @@ pub fn spawn_crew_status_hud_system(
     commands
         .spawn((
             CrewStatusHudRoot,
+            CrewDossierNode::Root,
+            CrewDossierStyle::Root,
             HudInputBlocker,
             Hovered::default(),
             FocusPolicy::Block,
             Node {
                 position_type: PositionType::Absolute,
-                bottom: Val::Px(12.0),
-                left: Val::Px(12.0),
-                width: Val::Px(356.0),
+                bottom: Val::Px(DOSSIER_BOTTOM_PX),
+                left: Val::Px(DOSSIER_LEFT_PX),
+                width: Val::Px(DOSSIER_WIDTH_PX),
+                max_width: Val::Vw(92.0),
                 display: Display::None,
                 flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(6.0),
-                padding: UiRect::all(Val::Px(10.0)),
+                row_gap: Val::Px(3.0),
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
                 border: UiRect::all(Val::Px(2.0)),
                 border_radius: BorderRadius::all(Val::Px(6.0)),
                 ..default()
@@ -1676,20 +2193,21 @@ pub fn spawn_crew_status_hud_system(
             BorderColor::all(hud_palette::PANEL_BORDER),
         ))
         .with_children(|root| {
-            // Top row: Crew header + [X] Deselect button.
+            // Row 1: Dossier header + [X] Deselect button.
             root.spawn(Node {
                 flex_direction: FlexDirection::Row,
                 justify_content: JustifyContent::SpaceBetween,
                 align_items: AlignItems::Center,
-                column_gap: Val::Px(8.0),
+                column_gap: Val::Px(6.0),
                 ..default()
             })
             .with_children(|header| {
                 header.spawn((
                     CrewHudHeaderText,
+                    CrewDossierText::Header,
                     Text::new("[CREW] None Selected"),
                     TextFont {
-                        font_size: FontSize::Px(14.0),
+                        font_size: FontSize::Px(12.5),
                         weight: FontWeight::BOLD,
                         ..default()
                     },
@@ -1701,10 +2219,11 @@ pub fn spawn_crew_status_hud_system(
                         Button,
                         Hovered::default(),
                         CrewDeselectButton,
+                        CrewDossierActionButton::Deselect,
                         Node {
-                            padding: UiRect::axes(Val::Px(7.0), Val::Px(2.0)),
+                            padding: UiRect::axes(Val::Px(5.0), Val::Px(1.0)),
                             border: UiRect::all(Val::Px(1.0)),
-                            border_radius: BorderRadius::all(Val::Px(4.0)),
+                            border_radius: BorderRadius::all(Val::Px(3.0)),
                             ..default()
                         },
                         BackgroundColor(hud_palette::BTN_IDLE_BG),
@@ -1721,7 +2240,7 @@ pub fn spawn_crew_status_hud_system(
                         btn.spawn((
                             Text::new("[X]"),
                             TextFont {
-                                font_size: FontSize::Px(12.0),
+                                font_size: FontSize::Px(10.0),
                                 weight: FontWeight::BOLD,
                                 ..default()
                             },
@@ -1730,22 +2249,264 @@ pub fn spawn_crew_status_hud_system(
                     });
             });
 
-            // Department & health summary text.
-            root.spawn((
-                CrewHudStatsText,
-                Text::new("Dept: - | Health: -"),
-                TextFont {
-                    font_size: FontSize::Px(12.0),
-                    ..default()
-                },
-                TextColor(hud_palette::TEXT_PRIMARY),
-            ));
+            // Row 2: Compact Portrait + Identity / Badges / 2-line Stats row.
+            root.spawn(Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(8.0),
+                ..default()
+            })
+            .with_children(|body| {
+                // Procedural Species Silhouette Portrait Preview Box (extensible for future customization).
+                body.spawn((
+                    CrewHudPortraitBox,
+                    CrewDossierStyle::PortraitBox,
+                    Node {
+                        width: Val::Px(48.0),
+                        min_width: Val::Px(48.0),
+                        height: Val::Px(54.0),
+                        flex_direction: FlexDirection::Column,
+                        justify_content: JustifyContent::FlexEnd,
+                        align_items: AlignItems::Center,
+                        padding: UiRect::all(Val::Px(2.0)),
+                        border: UiRect::all(Val::Px(1.5)),
+                        border_radius: BorderRadius::all(Val::Px(4.0)),
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                    BackgroundColor(crew_palette::DOSSIER_PORTRAIT_BG),
+                    BorderColor::all(hud_palette::PANEL_BORDER),
+                ))
+                .with_children(|portrait| {
+                    // Silhouette head.
+                    portrait
+                        .spawn((
+                            CrewDossierStyle::PortraitHead,
+                            Node {
+                                width: Val::Px(16.0),
+                                height: Val::Px(16.0),
+                                margin: UiRect::bottom(Val::Px(1.0)),
+                                border: UiRect::all(Val::Px(1.0)),
+                                border_radius: BorderRadius::all(Val::Px(8.0)),
+                                justify_content: JustifyContent::Center,
+                                align_items: AlignItems::Center,
+                                ..default()
+                            },
+                            BackgroundColor(crew_palette::CHASSIS_DARK),
+                            BorderColor::all(hud_palette::BTN_IDLE_BORDER),
+                        ))
+                        .with_children(|head| {
+                            // Visor strip.
+                            head.spawn((
+                                Node {
+                                    width: Val::Px(9.0),
+                                    height: Val::Px(3.0),
+                                    border_radius: BorderRadius::all(Val::Px(1.5)),
+                                    ..default()
+                                },
+                                BackgroundColor(crew_palette::VISOR_LIGHT),
+                            ));
+                        });
 
-            // Health progress bar.
+                    // Silhouette shoulders/torso with department accent stripe.
+                    portrait
+                        .spawn((
+                            CrewDossierStyle::PortraitTorso,
+                            Node {
+                                width: Val::Px(32.0),
+                                height: Val::Px(16.0),
+                                border: UiRect::all(Val::Px(1.0)),
+                                border_radius: BorderRadius::new(
+                                    Val::Px(8.0),
+                                    Val::Px(8.0),
+                                    Val::Px(2.0),
+                                    Val::Px(2.0),
+                                ),
+                                justify_content: JustifyContent::Center,
+                                align_items: AlignItems::Center,
+                                ..default()
+                            },
+                            BackgroundColor(crew_palette::CHASSIS_DARK),
+                            BorderColor::all(hud_palette::BTN_IDLE_BORDER),
+                        ))
+                        .with_children(|torso| {
+                            torso.spawn((
+                                CrewDossierStyle::PortraitAccent,
+                                Node {
+                                    width: Val::Px(20.0),
+                                    height: Val::Px(6.0),
+                                    border: UiRect::all(Val::Px(1.0)),
+                                    border_radius: BorderRadius::all(Val::Px(2.0)),
+                                    ..default()
+                                },
+                                BackgroundColor(crew_palette::DEPT_HELM),
+                                BorderColor::all(crew_palette::CHASSIS_DARK),
+                            ));
+                        });
+
+                    // Compact species tag underneath portrait silhouette.
+                    portrait.spawn((
+                        CrewDossierText::PortraitSpeciesTag,
+                        Text::new("HUM"),
+                        TextFont {
+                            font_size: FontSize::Px(8.0),
+                            weight: FontWeight::BOLD,
+                            ..default()
+                        },
+                        TextColor(hud_palette::TEXT_MUTED),
+                        Node {
+                            margin: UiRect::top(Val::Px(1.0)),
+                            ..default()
+                        },
+                    ));
+
+                    // Downed overlay tag (hidden while alive).
+                    portrait
+                        .spawn((
+                            CrewDossierNode::PortraitDownedOverlay,
+                            Node {
+                                position_type: PositionType::Absolute,
+                                top: Val::Px(2.0),
+                                left: Val::Px(2.0),
+                                right: Val::Px(2.0),
+                                display: Display::None,
+                                justify_content: JustifyContent::Center,
+                                padding: UiRect::vertical(Val::Px(1.0)),
+                                border_radius: BorderRadius::all(Val::Px(2.0)),
+                                ..default()
+                            },
+                            BackgroundColor(crew_palette::HEALTH_CRIT),
+                        ))
+                        .with_children(|overlay| {
+                            overlay.spawn((
+                                CrewDossierText::PortraitDownedTag,
+                                Text::new("DOWN"),
+                                TextFont {
+                                    font_size: FontSize::Px(7.5),
+                                    weight: FontWeight::BOLD,
+                                    ..default()
+                                },
+                                TextColor(hud_palette::TEXT_PRIMARY),
+                            ));
+                        });
+                });
+
+                // Right column: non-color-only badge chips + compact 2-line telemetry.
+                body.spawn(Node {
+                    flex_grow: 1.0,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(2.0),
+                    min_width: Val::Px(0.0),
+                    ..default()
+                })
+                .with_children(|info| {
+                    // Badge row: Species, Rank, Department.
+                    info.spawn(Node {
+                        flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::Wrap,
+                        column_gap: Val::Px(4.0),
+                        row_gap: Val::Px(2.0),
+                        ..default()
+                    })
+                    .with_children(|badges| {
+                        badges
+                            .spawn((
+                                CrewHudSpeciesBadge,
+                                CrewDossierStyle::SpeciesBadge,
+                                Node {
+                                    padding: UiRect::axes(Val::Px(4.0), Val::Px(1.0)),
+                                    border: UiRect::all(Val::Px(1.0)),
+                                    border_radius: BorderRadius::all(Val::Px(3.0)),
+                                    ..default()
+                                },
+                                BackgroundColor(crew_palette::DOSSIER_BADGE_BG),
+                                BorderColor::all(hud_palette::BTN_IDLE_BORDER),
+                            ))
+                            .with_children(|b| {
+                                b.spawn((
+                                    CrewDossierText::SpeciesBadge,
+                                    Text::new("[HUM] Human"),
+                                    TextFont {
+                                        font_size: FontSize::Px(9.5),
+                                        weight: FontWeight::SEMIBOLD,
+                                        ..default()
+                                    },
+                                    TextColor(hud_palette::TEXT_PRIMARY),
+                                ));
+                            });
+
+                        badges
+                            .spawn((
+                                CrewHudRankBadge,
+                                CrewDossierStyle::RankBadge,
+                                Node {
+                                    padding: UiRect::axes(Val::Px(4.0), Val::Px(1.0)),
+                                    border: UiRect::all(Val::Px(1.0)),
+                                    border_radius: BorderRadius::all(Val::Px(3.0)),
+                                    ..default()
+                                },
+                                BackgroundColor(crew_palette::DOSSIER_BADGE_BG),
+                                BorderColor::all(crew_palette::RANK_JUNIOR),
+                            ))
+                            .with_children(|b| {
+                                b.spawn((
+                                    CrewDossierText::RankBadge,
+                                    Text::new("[*] JR"),
+                                    TextFont {
+                                        font_size: FontSize::Px(9.5),
+                                        weight: FontWeight::BOLD,
+                                        ..default()
+                                    },
+                                    TextColor(crew_palette::RANK_JUNIOR),
+                                ));
+                            });
+
+                        badges
+                            .spawn((
+                                CrewHudDeptBadge,
+                                CrewDossierStyle::DeptBadge,
+                                Node {
+                                    padding: UiRect::axes(Val::Px(4.0), Val::Px(1.0)),
+                                    border: UiRect::all(Val::Px(1.0)),
+                                    border_radius: BorderRadius::all(Val::Px(3.0)),
+                                    ..default()
+                                },
+                                BackgroundColor(crew_palette::DOSSIER_BADGE_BG),
+                                BorderColor::all(crew_palette::DEPT_HELM),
+                            ))
+                            .with_children(|b| {
+                                b.spawn((
+                                    CrewDossierText::DeptBadge,
+                                    Text::new("[>] HLM"),
+                                    TextFont {
+                                        font_size: FontSize::Px(9.5),
+                                        weight: FontWeight::BOLD,
+                                        ..default()
+                                    },
+                                    TextColor(crew_palette::DEPT_HELM),
+                                ));
+                            });
+                    });
+
+                    // Compact 2-line Species, Department, Exertion, and Health (`hp / max_hp`) summary.
+                    info.spawn((
+                        CrewHudStatsText,
+                        CrewDossierText::Stats,
+                        Text::new("Human | Dept: - | Idle\nHP: - / -"),
+                        TextFont {
+                            font_size: FontSize::Px(10.5),
+                            ..default()
+                        },
+                        TextColor(hud_palette::TEXT_PRIMARY),
+                    ));
+                });
+            });
+
+            // Row 3: Health progress bar.
             root.spawn((
                 Node {
                     width: Val::Percent(100.0),
-                    height: Val::Px(8.0),
+                    height: Val::Px(6.0),
                     border: UiRect::all(Val::Px(1.0)),
                     border_radius: BorderRadius::all(Val::Px(3.0)),
                     ..default()
@@ -1756,31 +2517,97 @@ pub fn spawn_crew_status_hud_system(
             .with_children(|track| {
                 track.spawn((
                     CrewHudHealthBarFill,
+                    CrewDossierNode::HealthBarFill,
+                    CrewDossierStyle::HealthBarFill,
                     Node {
                         width: Val::Percent(100.0),
                         height: Val::Percent(100.0),
                         ..default()
                     },
                     BackgroundColor(crew_palette::HEALTH_OK),
+                    BorderColor::all(Color::NONE),
                 ));
             });
 
-            // Current order readout.
+            // Row 4: Compact side-by-side extensible slots (1-line placeholders ready for #66).
+            root.spawn(Node {
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(5.0),
+                ..default()
+            })
+            .with_children(|slots| {
+                slots
+                    .spawn((
+                        CrewHudTenureSlot,
+                        Node {
+                            flex_grow: 1.0,
+                            flex_basis: Val::Px(0.0),
+                            padding: UiRect::axes(Val::Px(5.0), Val::Px(2.0)),
+                            border: UiRect::all(Val::Px(1.0)),
+                            border_radius: BorderRadius::all(Val::Px(3.0)),
+                            overflow: Overflow::clip(),
+                            ..default()
+                        },
+                        BackgroundColor(crew_palette::DOSSIER_SLOT_BG),
+                        BorderColor::all(crew_palette::DOSSIER_SLOT_BORDER),
+                    ))
+                    .with_children(|slot| {
+                        slot.spawn((
+                            CrewDossierText::TenureValue,
+                            Text::new("TENURE: [--] Pending"),
+                            TextFont {
+                                font_size: FontSize::Px(9.5),
+                                ..default()
+                            },
+                            TextColor(hud_palette::TEXT_MUTED),
+                        ));
+                    });
+
+                slots
+                    .spawn((
+                        CrewHudConditionSlot,
+                        Node {
+                            flex_grow: 1.0,
+                            flex_basis: Val::Px(0.0),
+                            padding: UiRect::axes(Val::Px(5.0), Val::Px(2.0)),
+                            border: UiRect::all(Val::Px(1.0)),
+                            border_radius: BorderRadius::all(Val::Px(3.0)),
+                            overflow: Overflow::clip(),
+                            ..default()
+                        },
+                        BackgroundColor(crew_palette::DOSSIER_SLOT_BG),
+                        BorderColor::all(crew_palette::DOSSIER_SLOT_BORDER),
+                    ))
+                    .with_children(|slot| {
+                        slot.spawn((
+                            CrewDossierText::ConditionValue,
+                            Text::new("STATUS: [OK] Pending"),
+                            TextFont {
+                                font_size: FontSize::Px(9.5),
+                                ..default()
+                            },
+                            TextColor(hud_palette::TEXT_MUTED),
+                        ));
+                    });
+            });
+
+            // Row 5: Current order readout (1 line).
             root.spawn((
                 CrewHudOrderText,
+                CrewDossierText::Order,
                 Text::new("Order: [~] Dept Stance (Idle)"),
                 TextFont {
-                    font_size: FontSize::Px(13.0),
+                    font_size: FontSize::Px(10.5),
                     weight: FontWeight::MEDIUM,
                     ..default()
                 },
                 TextColor(Color::srgb(0.94, 0.89, 0.26)),
             ));
 
-            // Action row: Order Mode toggle & Cancel Order.
+            // Row 6: Action row (Order Mode toggle, Man Helm, Clear).
             root.spawn(Node {
                 flex_direction: FlexDirection::Row,
-                column_gap: Val::Px(6.0),
+                column_gap: Val::Px(5.0),
                 ..default()
             })
             .with_children(|actions| {
@@ -1789,11 +2616,12 @@ pub fn spawn_crew_status_hud_system(
                         Button,
                         Hovered::default(),
                         CrewOrderModeButton,
+                        CrewDossierActionButton::OrderMode,
                         Node {
                             flex_grow: 1.0,
-                            padding: UiRect::axes(Val::Px(8.0), Val::Px(5.0)),
+                            padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)),
                             border: UiRect::all(Val::Px(1.0)),
-                            border_radius: BorderRadius::all(Val::Px(4.0)),
+                            border_radius: BorderRadius::all(Val::Px(3.0)),
                             justify_content: JustifyContent::Center,
                             ..default()
                         },
@@ -1811,9 +2639,64 @@ pub fn spawn_crew_status_hud_system(
                     .with_children(|btn| {
                         btn.spawn((
                             CrewOrderModeText,
+                            CrewDossierText::OrderMode,
                             Text::new("[M] Order Mode: OFF"),
                             TextFont {
-                                font_size: FontSize::Px(12.0),
+                                font_size: FontSize::Px(10.0),
+                                weight: FontWeight::MEDIUM,
+                                ..default()
+                            },
+                            TextColor(hud_palette::TEXT_PRIMARY),
+                        ));
+                    });
+
+                actions
+                    .spawn((
+                        Button,
+                        Hovered::default(),
+                        CrewManStationButton,
+                        CrewDossierActionButton::ManStation,
+                        Node {
+                            padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)),
+                            border: UiRect::all(Val::Px(1.0)),
+                            border_radius: BorderRadius::all(Val::Px(3.0)),
+                            justify_content: JustifyContent::Center,
+                            ..default()
+                        },
+                        BackgroundColor(hud_palette::BTN_IDLE_BG),
+                        BorderColor::all(hud_palette::BTN_IDLE_BORDER),
+                        observe(
+                            |_activate: On<Activate>,
+                             mut selected_crew: ResMut<SelectedCrewState>,
+                             crew: Query<(&CrewMember, &CrewLocation)>,
+                             submodules: Query<(&PersistentId, &Submodule)>,
+                             mut writer: MessageWriter<AssignCrewOrder>| {
+                                let Some(crew_entity) = selected_crew.selected else {
+                                    return;
+                                };
+                                let Ok((member, loc)) = crew.get(crew_entity) else {
+                                    return;
+                                };
+                                if !member.health.is_finite() || member.health <= 0.0 {
+                                    return;
+                                }
+                                if let Some(helm_pid) =
+                                    find_default_helm_station(loc.ship_id, &submodules)
+                                {
+                                    writer.write(AssignCrewOrder {
+                                        crew_entity,
+                                        order: CrewOrder::ManStation(helm_pid),
+                                    });
+                                    selected_crew.order_mode = false;
+                                }
+                            },
+                        ),
+                    ))
+                    .with_children(|btn| {
+                        btn.spawn((
+                            Text::new("[H] Man Helm"),
+                            TextFont {
+                                font_size: FontSize::Px(10.0),
                                 weight: FontWeight::MEDIUM,
                                 ..default()
                             },
@@ -1826,10 +2709,11 @@ pub fn spawn_crew_status_hud_system(
                         Button,
                         Hovered::default(),
                         CrewCancelOrderButton,
+                        CrewDossierActionButton::CancelOrder,
                         Node {
-                            padding: UiRect::axes(Val::Px(8.0), Val::Px(5.0)),
+                            padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)),
                             border: UiRect::all(Val::Px(1.0)),
-                            border_radius: BorderRadius::all(Val::Px(4.0)),
+                            border_radius: BorderRadius::all(Val::Px(3.0)),
                             justify_content: JustifyContent::Center,
                             ..default()
                         },
@@ -1850,9 +2734,9 @@ pub fn spawn_crew_status_hud_system(
                     ))
                     .with_children(|btn| {
                         btn.spawn((
-                            Text::new("Clear Order"),
+                            Text::new("Clear"),
                             TextFont {
-                                font_size: FontSize::Px(12.0),
+                                font_size: FontSize::Px(10.0),
                                 weight: FontWeight::MEDIUM,
                                 ..default()
                             },
@@ -1860,101 +2744,26 @@ pub fn spawn_crew_status_hud_system(
                         ));
                     });
             });
-
-            root.spawn((
-                Text::new("R-Click tile/station: Move / Repair / [H] Man Station | Esc: Deselect"),
-                TextFont {
-                    font_size: FontSize::Px(11.0),
-                    ..default()
-                },
-                TextColor(hud_palette::TEXT_MUTED),
-            ));
         });
 }
 
-/// Synchronizes the bottom-left Selected Crew Status HUD card with `SelectedCrewState`
-/// and authoritative `CrewMember` / `CrewExertion` components (read-only).
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+/// Synchronizes the bottom-left Selected Crew Dossier HUD card with `SelectedCrewState`
+/// and authoritative `CrewMember` / `CrewExertion` components (read-only, equality-guarded
+/// for steady-frame hygiene).
 pub fn sync_crew_status_hud_system(
     selected_crew: Res<SelectedCrewState>,
     catalog: Option<Res<DataRegistry>>,
     crew: Query<(&CrewMember, Option<&CrewExertion>, &CrewLocation)>,
     submodules: Query<(&PersistentId, &Submodule)>,
-    mut root_query: Query<(&mut Node, &mut BorderColor), With<CrewStatusHudRoot>>,
-    mut header_query: Query<
-        &mut Text,
-        (
-            With<CrewHudHeaderText>,
-            Without<CrewHudStatsText>,
-            Without<CrewHudOrderText>,
-            Without<CrewOrderModeText>,
-        ),
-    >,
-    mut stats_query: Query<
-        &mut Text,
-        (
-            With<CrewHudStatsText>,
-            Without<CrewHudHeaderText>,
-            Without<CrewHudOrderText>,
-            Without<CrewOrderModeText>,
-        ),
-    >,
-    mut health_bar_query: Query<
-        (&mut Node, &mut BackgroundColor),
-        (With<CrewHudHealthBarFill>, Without<CrewStatusHudRoot>),
-    >,
-    mut order_query: Query<
-        &mut Text,
-        (
-            With<CrewHudOrderText>,
-            Without<CrewHudHeaderText>,
-            Without<CrewHudStatsText>,
-            Without<CrewOrderModeText>,
-        ),
-    >,
-    mut order_mode_btn_query: Query<
-        (
-            &Hovered,
-            Has<Pressed>,
-            &mut BackgroundColor,
-            &mut BorderColor,
-        ),
-        (
-            With<CrewOrderModeButton>,
-            Without<CrewStatusHudRoot>,
-            Without<CrewHudHealthBarFill>,
-            Without<CrewCancelOrderButton>,
-        ),
-    >,
-    mut order_mode_text_query: Query<
-        &mut Text,
-        (
-            With<CrewOrderModeText>,
-            Without<CrewHudHeaderText>,
-            Without<CrewHudStatsText>,
-            Without<CrewHudOrderText>,
-        ),
-    >,
-    mut cancel_btn_query: Query<
-        (
-            &Hovered,
-            Has<Pressed>,
-            &mut BackgroundColor,
-            &mut BorderColor,
-        ),
-        (
-            With<CrewCancelOrderButton>,
-            Without<CrewStatusHudRoot>,
-            Without<CrewHudHealthBarFill>,
-            Without<CrewOrderModeButton>,
-        ),
-    >,
+    mut q: CrewDossierQueries,
 ) {
     let selected_data = selected_crew.selected.and_then(|e| crew.get(e).ok());
 
     let Some((member, exertion, loc)) = selected_data else {
-        for (mut node, _) in &mut root_query {
-            node.display = Display::None;
+        for (role, mut node) in &mut q.nodes {
+            if *role == CrewDossierNode::Root {
+                set_display_if_changed(&mut node, Display::None);
+            }
         }
         return;
     };
@@ -1965,6 +2774,7 @@ pub fn sync_crew_status_hud_system(
     let spec = crew_visual_spec_for_species(member, species_def);
     let (dept_tag, dept_glyph, dept_name) = department_badge(member.department);
     let rank = rank_tag(member.rank);
+    let rank_chip = rank_badge_label(member.rank);
     let species_name = resolve_species_display_name(&member.species_id, species_def);
     let species_tag = species_badge_tag(&member.species_id, species_def);
     let health = crew_health_display(member);
@@ -1974,75 +2784,199 @@ pub fn sync_crew_status_hud_system(
         CrewExertion::Working => "Working",
         CrewExertion::FightingFire => "Fighting Fire",
     };
+    let header_str = format!("[{dept_tag} | {rank}] {}", member.name);
+    let species_chip = format!("[{species_tag}] {species_name}");
+    let dept_chip = format!("{dept_glyph} {dept_tag}");
+    let stats_str = format!(
+        "{species_name} | {dept_name} | {exertion_str}\n\
+         HP: {:.0} / {:.0} | {:.0}% {}",
+        health.hp, health.max_hp, health.pct, health.badge
+    );
+    let order_label = match member.current_order {
+        CrewOrder::ManStation(station_pid) => submodules
+            .iter()
+            .find(|(pid, sub)| **pid == station_pid && sub.ship_id == loc.ship_id)
+            .map(|(_, sub)| format!("[H] Man Station: {}", sub.display_name))
+            .unwrap_or_else(|| format_crew_order_label(&member.current_order)),
+        _ => format_crew_order_label(&member.current_order),
+    };
+    let order_str = format!("Order: {order_label}");
+    let order_mode_str = if selected_crew.order_mode {
+        "[M] ORDER MODE: ON"
+    } else {
+        "[M] Order Mode: OFF"
+    };
+    let condition_str = format!("STATUS: {} Pending", health.badge);
+    let condition_color = if spec.downed || health.pct < 25.0 {
+        crew_palette::HEALTH_CRIT
+    } else if health.pct < 60.0 {
+        crew_palette::HEALTH_WARN
+    } else {
+        hud_palette::TEXT_MUTED
+    };
 
-    for (mut node, mut border) in &mut root_query {
-        node.display = Display::Flex;
-        *border = BorderColor::all(spec.department_color);
-    }
-
-    for mut text in &mut header_query {
-        text.0 = format!("[{dept_tag} | {rank}] {}", member.name);
-    }
-    for mut text in &mut stats_query {
-        text.0 = format!(
-            "Species: [{species_tag}] {species_name} | Dept: {dept_glyph} {dept_name} ({exertion_str})\n\
-             Health: {:.0} / {:.0} | {:.0}% {}",
-            health.hp, health.max_hp, health.pct, health.badge
-        );
-    }
-    for (mut node, mut bg) in &mut health_bar_query {
-        node.width = Val::Percent(health.pct);
-        bg.0 = spec.health_color;
-    }
-    for mut text in &mut order_query {
-        let order_label = match member.current_order {
-            CrewOrder::ManStation(station_pid) => submodules
-                .iter()
-                .find(|(pid, sub)| **pid == station_pid && sub.ship_id == loc.ship_id)
-                .map(|(_, sub)| format!("[H] Man Station: {}", sub.display_name))
-                .unwrap_or_else(|| format_crew_order_label(&member.current_order)),
-            _ => format_crew_order_label(&member.current_order),
-        };
-        text.0 = format!("Order: {order_label}");
-    }
-
-    for (hovered, pressed, mut bg, mut border) in &mut order_mode_btn_query {
-        if selected_crew.order_mode {
-            bg.0 = crew_palette::DEPT_HELM;
-            *border = BorderColor::all(crew_palette::SELECT_RING);
-        } else if pressed {
-            bg.0 = hud_palette::BTN_PRESSED_BG;
-            *border = BorderColor::all(hud_palette::BTN_HOVER_BORDER);
-        } else if hovered.get() {
-            bg.0 = hud_palette::BTN_HOVER_BG;
-            *border = BorderColor::all(hud_palette::BTN_HOVER_BORDER);
-        } else {
-            bg.0 = hud_palette::BTN_IDLE_BG;
-            *border = BorderColor::all(hud_palette::BTN_IDLE_BORDER);
+    for (role, mut node) in &mut q.nodes {
+        match role {
+            CrewDossierNode::Root => {
+                set_display_if_changed(&mut node, Display::Flex);
+                set_border_width_if_changed(&mut node, UiRect::all(Val::Px(2.0)));
+            }
+            CrewDossierNode::HealthBarFill => {
+                set_width_if_changed(&mut node, Val::Percent(health.pct));
+            }
+            CrewDossierNode::PortraitDownedOverlay => {
+                set_display_if_changed(
+                    &mut node,
+                    if spec.downed {
+                        Display::Flex
+                    } else {
+                        Display::None
+                    },
+                );
+            }
         }
     }
-    for mut text in &mut order_mode_text_query {
-        text.0 = if selected_crew.order_mode {
-            "[M] ORDER MODE: ON".to_string()
-        } else {
-            "[M] Order Mode: OFF".to_string()
-        };
+
+    let chassis_color = if spec.downed {
+        crew_palette::CHASSIS_DOWNED
+    } else {
+        crew_palette::CHASSIS_DARK
+    };
+    for (role, mut bg, mut border) in &mut q.styles {
+        match role {
+            CrewDossierStyle::Root => {
+                set_bg_if_changed(&mut bg, hud_palette::PANEL_BG);
+                set_border_if_changed(&mut border, BorderColor::all(spec.department_color));
+            }
+            CrewDossierStyle::HealthBarFill => {
+                set_bg_if_changed(&mut bg, spec.health_color);
+            }
+            CrewDossierStyle::PortraitBox => {
+                set_bg_if_changed(&mut bg, crew_palette::DOSSIER_PORTRAIT_BG);
+                set_border_if_changed(&mut border, BorderColor::all(spec.department_color));
+            }
+            CrewDossierStyle::PortraitHead | CrewDossierStyle::PortraitTorso => {
+                set_bg_if_changed(&mut bg, chassis_color);
+                set_border_if_changed(&mut border, BorderColor::all(hud_palette::BTN_IDLE_BORDER));
+            }
+            CrewDossierStyle::PortraitAccent => {
+                set_bg_if_changed(&mut bg, spec.department_color);
+            }
+            CrewDossierStyle::SpeciesBadge => {
+                set_bg_if_changed(&mut bg, crew_palette::DOSSIER_BADGE_BG);
+                set_border_if_changed(&mut border, BorderColor::all(hud_palette::BTN_IDLE_BORDER));
+            }
+            CrewDossierStyle::RankBadge => {
+                set_bg_if_changed(&mut bg, crew_palette::DOSSIER_BADGE_BG);
+                set_border_if_changed(&mut border, BorderColor::all(spec.rank_color));
+            }
+            CrewDossierStyle::DeptBadge => {
+                set_bg_if_changed(&mut bg, crew_palette::DOSSIER_BADGE_BG);
+                set_border_if_changed(&mut border, BorderColor::all(spec.department_color));
+            }
+        }
+    }
+
+    for (role, mut text, text_color) in &mut q.texts {
+        match role {
+            CrewDossierText::Header => {
+                set_text_if_changed(&mut text, &header_str);
+            }
+            CrewDossierText::SpeciesBadge => {
+                set_text_if_changed(&mut text, &species_chip);
+            }
+            CrewDossierText::RankBadge => {
+                set_text_if_changed(&mut text, rank_chip);
+                if let Some(mut tc) = text_color {
+                    set_text_color_if_changed(&mut tc, spec.rank_color);
+                }
+            }
+            CrewDossierText::DeptBadge => {
+                set_text_if_changed(&mut text, &dept_chip);
+                if let Some(mut tc) = text_color {
+                    set_text_color_if_changed(&mut tc, spec.department_color);
+                }
+            }
+            CrewDossierText::Stats => {
+                set_text_if_changed(&mut text, &stats_str);
+            }
+            CrewDossierText::Order => {
+                set_text_if_changed(&mut text, &order_str);
+            }
+            CrewDossierText::OrderMode => {
+                set_text_if_changed(&mut text, order_mode_str);
+            }
+            CrewDossierText::PortraitSpeciesTag => {
+                set_text_if_changed(&mut text, &species_tag);
+            }
+            CrewDossierText::PortraitDownedTag => {
+                set_text_if_changed(&mut text, "DOWN");
+            }
+            CrewDossierText::TenureValue => {
+                set_text_if_changed(&mut text, "TENURE: [--] Pending");
+            }
+            CrewDossierText::ConditionValue => {
+                set_text_if_changed(&mut text, &condition_str);
+                if let Some(mut tc) = text_color {
+                    set_text_color_if_changed(&mut tc, condition_color);
+                }
+            }
+        }
     }
 
     let has_active_order = member.current_order != CrewOrder::FollowDepartmentStance;
-    for (hovered, pressed, mut bg, mut border) in &mut cancel_btn_query {
-        if !has_active_order {
-            bg.0 = Color::srgb(0.08, 0.10, 0.14);
-            *border = BorderColor::all(Color::srgb(0.18, 0.22, 0.28));
-        } else if pressed {
-            bg.0 = hud_palette::BTN_PRESSED_BG;
-            *border = BorderColor::all(hud_palette::BTN_HOVER_BORDER);
-        } else if hovered.get() {
-            bg.0 = hud_palette::BTN_HOVER_BG;
-            *border = BorderColor::all(hud_palette::BTN_HOVER_BORDER);
-        } else {
-            bg.0 = hud_palette::BTN_IDLE_BG;
-            *border = BorderColor::all(hud_palette::BTN_IDLE_BORDER);
-        }
+    let can_man_helm =
+        !spec.downed && find_default_helm_station(loc.ship_id, &submodules).is_some();
+
+    for (kind, hovered, pressed, mut bg, mut border) in &mut q.action_buttons {
+        let (next_bg, next_border) = match kind {
+            CrewDossierActionButton::OrderMode => {
+                if selected_crew.order_mode {
+                    (
+                        Color::srgb(0.00, 0.42, 0.32),
+                        crew_palette::SELECT_ORDER_MODE_BRACKET,
+                    )
+                } else if pressed {
+                    (hud_palette::BTN_PRESSED_BG, hud_palette::BTN_HOVER_BORDER)
+                } else if hovered.get() {
+                    (hud_palette::BTN_HOVER_BG, hud_palette::BTN_HOVER_BORDER)
+                } else {
+                    (hud_palette::BTN_IDLE_BG, hud_palette::BTN_IDLE_BORDER)
+                }
+            }
+            CrewDossierActionButton::ManStation => {
+                if !can_man_helm {
+                    (Color::srgb(0.08, 0.10, 0.14), Color::srgb(0.18, 0.22, 0.28))
+                } else if pressed {
+                    (hud_palette::BTN_PRESSED_BG, hud_palette::BTN_HOVER_BORDER)
+                } else if hovered.get() {
+                    (hud_palette::BTN_HOVER_BG, hud_palette::BTN_HOVER_BORDER)
+                } else {
+                    (hud_palette::BTN_IDLE_BG, hud_palette::BTN_IDLE_BORDER)
+                }
+            }
+            CrewDossierActionButton::CancelOrder => {
+                if !has_active_order {
+                    (Color::srgb(0.08, 0.10, 0.14), Color::srgb(0.18, 0.22, 0.28))
+                } else if pressed {
+                    (hud_palette::BTN_PRESSED_BG, hud_palette::BTN_HOVER_BORDER)
+                } else if hovered.get() {
+                    (hud_palette::BTN_HOVER_BG, hud_palette::BTN_HOVER_BORDER)
+                } else {
+                    (hud_palette::BTN_IDLE_BG, hud_palette::BTN_IDLE_BORDER)
+                }
+            }
+            CrewDossierActionButton::Deselect => {
+                if pressed {
+                    (hud_palette::BTN_PRESSED_BG, hud_palette::BTN_HOVER_BORDER)
+                } else if hovered.get() {
+                    (hud_palette::BTN_HOVER_BG, hud_palette::BTN_HOVER_BORDER)
+                } else {
+                    (hud_palette::BTN_IDLE_BG, hud_palette::BTN_IDLE_BORDER)
+                }
+            }
+        };
+        set_bg_if_changed(&mut bg, next_bg);
+        set_border_if_changed(&mut border, BorderColor::all(next_border));
     }
 }
