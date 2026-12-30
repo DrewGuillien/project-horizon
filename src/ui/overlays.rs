@@ -88,6 +88,72 @@ pub enum OxygenVisualTier {
     Vacuum,
 }
 
+/// Pure visual severity tier for persistent `ShipTile::deep_scar_level` (`0..=3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DeepScarVisualTier {
+    /// No persistent scar (`deep_scar_level == 0`).
+    None,
+    /// `deep_scar_level == 1`: scorched plating.
+    Scorched,
+    /// `deep_scar_level == 2`: buckled structural ribs + hash marks.
+    Buckled,
+    /// `deep_scar_level >= 3`: jagged breach weld + hazard badge.
+    BreachWeld,
+}
+
+impl DeepScarVisualTier {
+    /// Returns the clamped numeric scar level (`0..=3`).
+    pub const fn level(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Scorched => 1,
+            Self::Buckled => 2,
+            Self::BreachWeld => 3,
+        }
+    }
+}
+
+/// Classifies `deep_scar_level` into its discrete `DeepScarVisualTier` (`0..=3`).
+pub const fn classify_deep_scar_tier(deep_scar_level: u8) -> DeepScarVisualTier {
+    match deep_scar_level {
+        0 => DeepScarVisualTier::None,
+        1 => DeepScarVisualTier::Scorched,
+        2 => DeepScarVisualTier::Buckled,
+        _ => DeepScarVisualTier::BreachWeld,
+    }
+}
+
+/// Returns the non-color-only penalty tags active for a scarred `ShipTile`.
+pub fn deep_scar_penalty_tags(tile: &ShipTile) -> Vec<&'static str> {
+    if tile.clamped_deep_scar_level() == 0 {
+        return Vec::new();
+    }
+    let mut tags = vec!["Integrity Cap"];
+    if tile.kind.is_pressurized() {
+        tags.push("Atmo Leak");
+    }
+    if tile.kind.supports_conduit() && tile.conduit_reliability() < 1.0 {
+        tags.push("Conduit Unstable");
+    }
+    tags
+}
+
+/// Formats the Deep Scar telemetry line for `TileInspectorHudRoot` and `DevToolsTelemetryText`.
+pub fn format_deep_scar_telemetry(tile: &ShipTile) -> String {
+    let lv = tile.clamped_deep_scar_level();
+    if lv == 0 {
+        return "[CLEAN] None".to_string();
+    }
+    let eff_max = tile.effective_max_integrity();
+    let cur = if tile.integrity.is_finite() {
+        tile.integrity.clamp(0.0, eff_max)
+    } else {
+        0.0
+    };
+    let tags = deep_scar_penalty_tags(tile).join(", ");
+    format!("SCAR Lv.{lv} ({cur:.0}/{eff_max:.0}) [{tags}]")
+}
+
 /// Active fire intensity tier for a burning tile (`fire_intensity > 0.0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FireIntensityTier {
@@ -408,6 +474,8 @@ pub fn format_tile_telemetry_with_context(
         "[-] UNPOWERED"
     };
 
+    let scar_str = format_deep_scar_telemetry(tile);
+
     format!(
         "Tile ({}, {}) | {kind_str}\n\
          Door:    {door_str}\n\
@@ -415,7 +483,8 @@ pub fn format_tile_telemetry_with_context(
          Gases:   {gases_str}{gas_hazard_badge}\n\
          Fire:    {fire:.1}% {fire_badge}\n\
          Breach:  {breach:.1} {breach_badge}\n\
-         Conduit: {conduit_str}",
+         Conduit: {conduit_str}\n\
+         Scar:    {scar_str}",
         pos.x(),
         pos.y()
     )

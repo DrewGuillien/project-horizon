@@ -211,6 +211,11 @@ pub enum DevHazardAction {
     /// Clears breaches and fires, restores conduits, and restores breathable O2 on the tile.
     /// Leaves persistent `deep_scar_level` and `scar_stress` untouched (drydock overhaul only).
     ClearTileHazards,
+    /// Increments persistent `deep_scar_level` by 1 (clamped to `MAX_DEEP_SCAR_LEVEL`),
+    /// clamping `integrity` to the new `effective_max_integrity()`.
+    IncrementDeepScar,
+    /// Resets persistent `deep_scar_level = 0` and `scar_stress = 0.0` (simulates drydock overhaul).
+    ClearDeepScar,
 }
 
 /// Playtester command message targeting a specific `ShipTile` (`dev-tools` feature).
@@ -329,6 +334,17 @@ pub fn apply_dev_hazard_action(
                 tile.set_gas_pct("oxygen", 100.0);
             }
             true
+        }
+        DevHazardAction::IncrementDeepScar => {
+            let prev_integrity = tile.integrity;
+            let increased = tile.apply_deep_scar_increment(1);
+            increased || tile.integrity.to_bits() != prev_integrity.to_bits()
+        }
+        DevHazardAction::ClearDeepScar => {
+            let changed = tile.deep_scar_level > 0 || tile.scar_stress != 0.0;
+            tile.deep_scar_level = 0;
+            tile.scar_stress = 0.0;
+            changed
         }
     }
 }

@@ -1165,3 +1165,188 @@ fn shift_f_toggles_fire_without_toggling_camera_follow() {
         !initial_follow
     );
 }
+
+#[test]
+fn tile_inspector_hud_displays_deep_scar_telemetry_tags() {
+    let mut app = setup_sim_ui_app(true);
+
+    let (ship_entity, floor_pos, wall_pos) = {
+        let mut q = app.world_mut().query::<(Entity, &ShipInteriorGrid)>();
+        let (e, g) = q.single(app.world()).expect("starter ship");
+        let f_idx = g
+            .tiles
+            .iter()
+            .position(|t| t.kind == TileKind::Floor)
+            .expect("floor tile");
+        let w_idx = g
+            .tiles
+            .iter()
+            .position(|t| t.kind == TileKind::HullWall)
+            .expect("wall tile");
+        (
+            e,
+            GridPos(
+                (f_idx % usize::from(g.width)) as u16,
+                (f_idx / usize::from(g.width)) as u16,
+            ),
+            GridPos(
+                (w_idx % usize::from(g.width)) as u16,
+                (w_idx / usize::from(g.width)) as u16,
+            ),
+        )
+    };
+
+    {
+        let mut grid = app
+            .world_mut()
+            .get_mut::<ShipInteriorGrid>(ship_entity)
+            .unwrap();
+        grid.get_mut(floor_pos.x(), floor_pos.y())
+            .unwrap()
+            .apply_deep_scar_increment(2);
+        grid.get_mut(wall_pos.x(), wall_pos.y())
+            .unwrap()
+            .apply_deep_scar_increment(1);
+    }
+
+    // Select scarred Floor tile -> shows SCAR Lv.2 and all three penalty tags.
+    app.world_mut().resource_mut::<SelectedTileState>().selected = Some(TileTarget {
+        ship_entity,
+        pos: floor_pos,
+    });
+    app.update();
+    {
+        let mut tel_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<TileInspectorTelemetryText>>();
+        let txt = &tel_q.single(app.world()).unwrap().0;
+        assert!(txt.contains("SCAR Lv.2"));
+        assert!(txt.contains("Integrity Cap"));
+        assert!(txt.contains("Atmo Leak"));
+        assert!(txt.contains("Conduit Unstable"));
+    }
+
+    // Select scarred HullWall tile -> shows SCAR Lv.1 and Integrity Cap only.
+    app.world_mut().resource_mut::<SelectedTileState>().selected = Some(TileTarget {
+        ship_entity,
+        pos: wall_pos,
+    });
+    app.update();
+    {
+        let mut tel_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<TileInspectorTelemetryText>>();
+        let txt = &tel_q.single(app.world()).unwrap().0;
+        assert!(txt.contains("SCAR Lv.1"));
+        assert!(txt.contains("Integrity Cap"));
+        assert!(!txt.contains("Atmo Leak"));
+        assert!(!txt.contains("Conduit Unstable"));
+    }
+}
+
+#[cfg(feature = "dev-tools")]
+#[test]
+fn dev_tools_deep_scar_buttons_increment_clear_and_clear_hazards_preserves_scars() {
+    let mut app = setup_sim_ui_app(true);
+
+    let (ship_entity, floor_pos) = {
+        let mut q = app.world_mut().query::<(Entity, &ShipInteriorGrid)>();
+        let (e, g) = q.single(app.world()).expect("starter ship");
+        let idx = g
+            .tiles
+            .iter()
+            .position(|t| t.kind == TileKind::Floor && t.conduit_intact)
+            .expect("floor tile");
+        (
+            e,
+            GridPos(
+                (idx % usize::from(g.width)) as u16,
+                (idx / usize::from(g.width)) as u16,
+            ),
+        )
+    };
+
+    app.world_mut().resource_mut::<SelectedTileState>().selected = Some(TileTarget {
+        ship_entity,
+        pos: floor_pos,
+    });
+    app.update();
+
+    let btn_for = |app: &mut App, action: DevPaletteAction| {
+        let mut q = app.world_mut().query::<(Entity, &DevActionButton)>();
+        q.iter(app.world())
+            .find_map(|(e, b)| (b.action == action).then_some(e))
+            .expect("dev scar button present")
+    };
+    let label_for = |app: &mut App, action: DevPaletteAction| {
+        let mut q = app.world_mut().query::<(&DevActionButtonText, &Text)>();
+        q.iter(app.world())
+            .find_map(|(m, t)| (m.action == action).then(|| t.0.clone()))
+            .expect("dev button text present")
+    };
+
+    let inc_btn = btn_for(&mut app, DevPaletteAction::IncrementDeepScar);
+    let clear_scar_btn = btn_for(&mut app, DevPaletteAction::ClearDeepScar);
+    let clear_hazards_btn = btn_for(&mut app, DevPaletteAction::ClearHazards);
+
+    // Clean initial state.
+    assert!(label_for(&mut app, DevPaletteAction::IncrementDeepScar).contains("Lv.0 -> Lv.1"));
+    assert!(label_for(&mut app, DevPaletteAction::ClearDeepScar).contains("[CLEAN]"));
+
+    // Increment 0 -> 1 -> 2 -> 3 -> 3 (clamped) and verify integrity clamps to effective_max_integrity().
+    for expected_lv in [1_u8, 2, 3, 3] {
+        app.world_mut().trigger(Activate { entity: inc_btn });
+        app.update();
+
+        let grid = app.world().get::<ShipInteriorGrid>(ship_entity).unwrap();
+        let tile = grid.get(floor_pos.x(), floor_pos.y()).unwrap();
+        assert_eq!(tile.deep_scar_level, expected_lv);
+        assert!(
+            tile.integrity <= tile.effective_max_integrity() + 1e-4,
+            "expected integrity {} <= effective_max_integrity {}",
+            tile.integrity,
+            tile.effective_max_integrity()
+        );
+    }
+    assert!(label_for(&mut app, DevPaletteAction::IncrementDeepScar).contains("[MAX Lv.3]"));
+    assert!(label_for(&mut app, DevPaletteAction::ClearDeepScar).contains("Lv.3 -> 0"));
+
+    // Inject transient hazards + scar_stress and verify ClearTileHazards preserves deep_scar_level & stress.
+    {
+        let mut grid = app
+            .world_mut()
+            .get_mut::<ShipInteriorGrid>(ship_entity)
+            .unwrap();
+        let tile = grid.get_mut(floor_pos.x(), floor_pos.y()).unwrap();
+        tile.breach_severity = 1.0;
+        tile.fire_intensity = 65.0;
+        tile.conduit_intact = false;
+        tile.scar_stress = 0.4;
+    }
+    app.world_mut().trigger(Activate {
+        entity: clear_hazards_btn,
+    });
+    app.update();
+    {
+        let grid = app.world().get::<ShipInteriorGrid>(ship_entity).unwrap();
+        let tile = grid.get(floor_pos.x(), floor_pos.y()).unwrap();
+        assert_eq!(tile.breach_severity, 0.0);
+        assert_eq!(tile.fire_intensity, 0.0);
+        assert!(tile.conduit_intact);
+        assert_eq!(tile.deep_scar_level, 3);
+        assert!((tile.scar_stress - 0.4).abs() < 1e-6);
+    }
+
+    // Dedicated ClearDeepScar resets deep_scar_level = 0 and scar_stress = 0.0.
+    app.world_mut().trigger(Activate {
+        entity: clear_scar_btn,
+    });
+    app.update();
+    {
+        let grid = app.world().get::<ShipInteriorGrid>(ship_entity).unwrap();
+        let tile = grid.get(floor_pos.x(), floor_pos.y()).unwrap();
+        assert_eq!(tile.deep_scar_level, 0);
+        assert_eq!(tile.scar_stress, 0.0);
+    }
+    assert!(label_for(&mut app, DevPaletteAction::ClearDeepScar).contains("[CLEAN]"));
+}

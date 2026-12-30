@@ -19,10 +19,10 @@ use crate::ui::hull_cutaway::{
     bevy_asset_path, build_hull_roof_mesh, hull_livery_colors, hull_sprite_size,
 };
 use crate::ui::overlays::{
-    BREACH_EPICENTER_OFFSET, CRITICAL_O2_THRESHOLD_PCT, FIRE_GLYPH_OFFSET, FireIntensityTier,
-    GasHazardTier, OxygenVisualTier, TileOverlayVisual, VENT_DIRECTIONS, classify_fire_tier,
-    classify_gas_hazard, classify_oxygen_tier, fire_glyph_scales, normalized_fire_intensity,
-    normalized_o2_fill, venting_chevron_pose,
+    BREACH_EPICENTER_OFFSET, CRITICAL_O2_THRESHOLD_PCT, DeepScarVisualTier, FIRE_GLYPH_OFFSET,
+    FireIntensityTier, GasHazardTier, OxygenVisualTier, TileOverlayVisual, VENT_DIRECTIONS,
+    classify_deep_scar_tier, classify_fire_tier, classify_gas_hazard, classify_oxygen_tier,
+    fire_glyph_scales, normalized_fire_intensity, normalized_o2_fill, venting_chevron_pose,
 };
 use bevy::ecs::entity::Entities;
 use bevy::ecs::system::SystemParam;
@@ -339,6 +339,8 @@ pub struct TileVisualSpec {
     pub breached: bool,
     pub breach_severity: f32,
     pub has_deep_scar: bool,
+    pub deep_scar_level: u8,
+    pub deep_scar_tier: DeepScarVisualTier,
 }
 
 /// Pure, testable visual specification for an installed `Submodule`.
@@ -399,7 +401,10 @@ pub mod palette {
     pub const FIRE_CORE: Color = Color::srgb(0.94, 0.89, 0.26);
     pub const HAZARD_BREACH: Color = Color::srgb(0.80, 0.47, 0.65); // Reddish purple #CC79A7
     pub const BREACH_VENT: Color = Color::srgb(0.95, 0.96, 0.99);
+    pub const DEEP_SCAR_SCORCH: Color = Color::srgba(0.04, 0.03, 0.03, 0.65);
     pub const DEEP_SCAR: Color = Color::srgb(0.90, 0.62, 0.00);
+    pub const DEEP_SCAR_RIB: Color = Color::srgb(0.76, 0.49, 0.12);
+    pub const DEEP_SCAR_WELD: Color = Color::srgb(0.94, 0.89, 0.26);
 
     pub const GAS_TOXIC_PATTERN: Color = Color::srgba(0.00, 0.62, 0.45, 0.86); // Bluish green #009E73
     pub const GAS_TOXIC_SHADE: Color = Color::srgba(0.00, 0.62, 0.45, 0.16);
@@ -551,6 +556,9 @@ pub fn tile_visual_spec_for_context(
         0.0
     };
 
+    let deep_scar_level = tile.clamped_deep_scar_level();
+    let deep_scar_tier = classify_deep_scar_tier(deep_scar_level);
+
     TileVisualSpec {
         silhouette,
         base_color,
@@ -571,7 +579,9 @@ pub fn tile_visual_spec_for_context(
         on_fire: fire_tier != FireIntensityTier::None,
         breached: breach_severity > 0.0,
         breach_severity,
-        has_deep_scar: tile.deep_scar_level > 0,
+        has_deep_scar: deep_scar_level > 0,
+        deep_scar_level,
+        deep_scar_tier,
     }
 }
 
@@ -696,7 +706,10 @@ pub struct ShipRenderAssets {
     pub fire_core_mat: Handle<ColorMaterial>,
     pub hazard_breach_mat: Handle<ColorMaterial>,
     pub breach_vent_mat: Handle<ColorMaterial>,
+    pub deep_scar_scorch_mat: Handle<ColorMaterial>,
     pub deep_scar_mat: Handle<ColorMaterial>,
+    pub deep_scar_rib_mat: Handle<ColorMaterial>,
+    pub deep_scar_weld_mat: Handle<ColorMaterial>,
     pub gas_toxic_pattern_mat: Handle<ColorMaterial>,
     pub gas_toxic_shade_mat: Handle<ColorMaterial>,
     pub gas_non_breathable_pattern_mat: Handle<ColorMaterial>,
@@ -790,7 +803,11 @@ impl FromWorld for ShipRenderAssets {
             fire_core_mat: materials.add(ColorMaterial::from_color(palette::FIRE_CORE)),
             hazard_breach_mat: materials.add(ColorMaterial::from_color(palette::HAZARD_BREACH)),
             breach_vent_mat: materials.add(ColorMaterial::from_color(palette::BREACH_VENT)),
+            deep_scar_scorch_mat: materials
+                .add(ColorMaterial::from_color(palette::DEEP_SCAR_SCORCH)),
             deep_scar_mat: materials.add(ColorMaterial::from_color(palette::DEEP_SCAR)),
+            deep_scar_rib_mat: materials.add(ColorMaterial::from_color(palette::DEEP_SCAR_RIB)),
+            deep_scar_weld_mat: materials.add(ColorMaterial::from_color(palette::DEEP_SCAR_WELD)),
             gas_toxic_pattern_mat: materials
                 .add(ColorMaterial::from_color(palette::GAS_TOXIC_PATTERN)),
             gas_toxic_shade_mat: materials.add(ColorMaterial::from_color(palette::GAS_TOXIC_SHADE)),
@@ -852,6 +869,9 @@ pub struct TileVisualSlot {
     pub breach_badge: Entity,
     pub breach_vent_chevrons: Vec<Entity>,
     pub scar_badge: Entity,
+    pub scar_lv1_parts: Vec<Entity>,
+    pub scar_lv2_parts: Vec<Entity>,
+    pub scar_lv3_parts: Vec<Entity>,
 }
 
 /// Marker component for the rotating gunner aim indicator inside a `WeaponTurretWell` cutaway.
@@ -1141,7 +1161,11 @@ pub fn sync_ship_visuals_system(
                 }
             }
 
-            set_badge_visibility(&mut visibility_query, slot.scar_badge, spec.has_deep_scar);
+            let scar_lv = spec.deep_scar_level;
+            set_badge_visibility(&mut visibility_query, slot.scar_badge, scar_lv >= 1);
+            set_entities_visibility(&mut visibility_query, &slot.scar_lv1_parts, scar_lv >= 1);
+            set_entities_visibility(&mut visibility_query, &slot.scar_lv2_parts, scar_lv >= 2);
+            set_entities_visibility(&mut visibility_query, &slot.scar_lv3_parts, scar_lv >= 3);
 
             // Multi-gas hazard contamination: stippled/hatched pattern + gas code badge.
             let show_toxic = spec.gas_hazard_tier == GasHazardTier::Toxic;
@@ -1994,16 +2018,184 @@ fn spawn_tile_visuals(
         );
     }
 
+    // Persistent Deep Scar progression (Lv.1–3, non-color-only geometry inside tile bounds):
+    // - Lv.1: scorched plating (darkened soot patch + angled seam + dual scorch notches)
+    // - Lv.2: buckled structural ribs + 3 perpendicular hash marks
+    // - Lv.3: jagged breach weld seam + weld rivets + hazard badge ('!S3' + warning marker)
+    let scar_lv = spec.deep_scar_level;
     let scar_badge = parent
         .spawn((
             Mesh2d(assets.unit_square.clone()),
             MeshMaterial2d(assets.deep_scar_mat.clone()),
-            Transform::from_xyz(center.x, center.y, Z_HAZARD_OVERLAY + 0.1)
+            Transform::from_xyz(center.x, center.y, Z_HAZARD_OVERLAY + 0.08)
                 .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4))
-                .with_scale(Vec3::new(TILE_SIZE * 0.72, 3.5, 1.0)),
-            visibility_from_bool(spec.has_deep_scar),
+                .with_scale(Vec3::new(32.0, 3.0, 1.0)),
+            visibility_from_bool(scar_lv >= 1),
         ))
         .id();
+
+    let mut scar_lv1_parts = Vec::with_capacity(3);
+    // Darkened angled scorch plating strip beneath the seam.
+    scar_lv1_parts.push(
+        parent
+            .spawn((
+                Mesh2d(assets.unit_square.clone()),
+                MeshMaterial2d(assets.deep_scar_scorch_mat.clone()),
+                Transform::from_xyz(center.x, center.y, Z_HAZARD_OVERLAY + 0.07)
+                    .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4))
+                    .with_scale(Vec3::new(34.0, 11.0, 1.0)),
+                visibility_from_bool(scar_lv >= 1),
+            ))
+            .id(),
+    );
+    // Dual angled scorch notch marks flanking the primary seam.
+    for (ox, oy) in [(-8.0_f32, -4.0_f32), (8.0_f32, 4.0_f32)] {
+        scar_lv1_parts.push(
+            parent
+                .spawn((
+                    Mesh2d(assets.unit_square.clone()),
+                    MeshMaterial2d(assets.deep_scar_mat.clone()),
+                    Transform::from_xyz(center.x + ox, center.y + oy, Z_HAZARD_OVERLAY + 0.085)
+                        .with_rotation(Quat::from_rotation_z(-std::f32::consts::FRAC_PI_4))
+                        .with_scale(Vec3::new(9.0, 2.2, 1.0)),
+                    visibility_from_bool(scar_lv >= 1),
+                ))
+                .id(),
+        );
+    }
+
+    let mut scar_lv2_parts = Vec::with_capacity(5);
+    // Divergent buckled structural rib beams.
+    for (ox, oy, angle_deg) in [
+        (-5.0_f32, 6.0_f32, -18.0_f32),
+        (5.0_f32, -6.0_f32, 16.0_f32),
+    ] {
+        scar_lv2_parts.push(
+            parent
+                .spawn((
+                    Mesh2d(assets.unit_square.clone()),
+                    MeshMaterial2d(assets.deep_scar_rib_mat.clone()),
+                    Transform::from_xyz(center.x + ox, center.y + oy, Z_HAZARD_OVERLAY + 0.095)
+                        .with_rotation(Quat::from_rotation_z(angle_deg.to_radians()))
+                        .with_scale(Vec3::new(26.0, 3.2, 1.0)),
+                    visibility_from_bool(scar_lv >= 2),
+                ))
+                .id(),
+        );
+    }
+    // Three perpendicular hash marks across the diagonal structural crease.
+    for offset in [-6.4_f32, 0.0_f32, 6.4_f32] {
+        scar_lv2_parts.push(
+            parent
+                .spawn((
+                    Mesh2d(assets.unit_square.clone()),
+                    MeshMaterial2d(assets.deep_scar_mat.clone()),
+                    Transform::from_xyz(
+                        center.x + offset,
+                        center.y + offset,
+                        Z_HAZARD_OVERLAY + 0.10,
+                    )
+                    .with_rotation(Quat::from_rotation_z(-std::f32::consts::FRAC_PI_4))
+                    .with_scale(Vec3::new(11.0, 2.4, 1.0)),
+                    visibility_from_bool(scar_lv >= 2),
+                ))
+                .id(),
+        );
+    }
+
+    let mut scar_lv3_parts = Vec::with_capacity(11);
+    // 4-segment jagged breach weld seam running diagonally across the tile.
+    for (ox, oy, angle_deg) in [
+        (-11.0_f32, -7.0_f32, 55.0_f32),
+        (-4.0_f32, -2.5_f32, -35.0_f32),
+        (3.5_f32, 2.5_f32, 55.0_f32),
+        (10.5_f32, 7.0_f32, -35.0_f32),
+    ] {
+        scar_lv3_parts.push(
+            parent
+                .spawn((
+                    Mesh2d(assets.unit_square.clone()),
+                    MeshMaterial2d(assets.deep_scar_weld_mat.clone()),
+                    Transform::from_xyz(center.x + ox, center.y + oy, Z_HAZARD_OVERLAY + 0.11)
+                        .with_rotation(Quat::from_rotation_z(angle_deg.to_radians()))
+                        .with_scale(Vec3::new(11.0, 3.4, 1.0)),
+                    visibility_from_bool(scar_lv >= 3),
+                ))
+                .id(),
+        );
+    }
+    // Three riveted weld-bead dots along the jagged seam joints.
+    for (ox, oy) in [(-7.5_f32, -5.0_f32), (0.0_f32, 0.0_f32), (7.0_f32, 4.5_f32)] {
+        scar_lv3_parts.push(
+            parent
+                .spawn((
+                    Mesh2d(assets.rhombus.clone()),
+                    MeshMaterial2d(assets.hazard_fire_mat.clone()),
+                    Transform::from_xyz(center.x + ox, center.y + oy, Z_HAZARD_OVERLAY + 0.12)
+                        .with_scale(Vec3::new(5.2, 5.2, 1.0)),
+                    visibility_from_bool(scar_lv >= 3),
+                ))
+                .id(),
+        );
+    }
+    // High-contrast Lv.3 hazard badge pill ('!S3') + warning diamond marker inside bottom edge.
+    let scar_badge_pos = Vec2::new(center.x - 7.0, center.y - 15.5);
+    scar_lv3_parts.push(
+        parent
+            .spawn((
+                Mesh2d(assets.unit_square.clone()),
+                MeshMaterial2d(assets.hazard_fire_mat.clone()),
+                Transform::from_xyz(scar_badge_pos.x, scar_badge_pos.y, Z_HAZARD_OVERLAY + 0.13)
+                    .with_scale(Vec3::new(20.0, 9.5, 1.0)),
+                visibility_from_bool(scar_lv >= 3),
+            ))
+            .id(),
+    );
+    scar_lv3_parts.push(
+        parent
+            .spawn((
+                Mesh2d(assets.unit_square.clone()),
+                MeshMaterial2d(assets.gas_badge_bg_mat.clone()),
+                Transform::from_xyz(scar_badge_pos.x, scar_badge_pos.y, Z_HAZARD_OVERLAY + 0.14)
+                    .with_scale(Vec3::new(17.5, 7.5, 1.0)),
+                visibility_from_bool(scar_lv >= 3),
+            ))
+            .id(),
+    );
+    scar_lv3_parts.push(
+        parent
+            .spawn((
+                Mesh2d(assets.rhombus.clone()),
+                MeshMaterial2d(assets.deep_scar_weld_mat.clone()),
+                Transform::from_xyz(
+                    scar_badge_pos.x - 10.5,
+                    scar_badge_pos.y,
+                    Z_HAZARD_OVERLAY + 0.15,
+                )
+                .with_scale(Vec3::new(6.0, 6.0, 1.0)),
+                visibility_from_bool(scar_lv >= 3),
+            ))
+            .id(),
+    );
+    scar_lv3_parts.push(
+        parent
+            .spawn((
+                Text2d::new("!S3"),
+                TextFont {
+                    font_size: FontSize::Px(7.0),
+                    weight: FontWeight::BOLD,
+                    ..default()
+                },
+                TextColor(palette::DEEP_SCAR_WELD),
+                Transform::from_xyz(
+                    scar_badge_pos.x + 1.0,
+                    scar_badge_pos.y,
+                    Z_HAZARD_OVERLAY + 0.16,
+                ),
+                visibility_from_bool(scar_lv >= 3),
+            ))
+            .id(),
+    );
 
     // Multi-gas hazard contamination overlays (pressurized tiles):
     // - Toxic gas: diagonal hatched stripe pattern + !CODE badge
@@ -2154,6 +2346,9 @@ fn spawn_tile_visuals(
         breach_badge,
         breach_vent_chevrons,
         scar_badge,
+        scar_lv1_parts,
+        scar_lv2_parts,
+        scar_lv3_parts,
     }
 }
 

@@ -6,10 +6,11 @@ use project_horizon::components::{
 use project_horizon::resources::{DataRegistry, GasDef, SimClock, SpeciesDef, ToxicGasSpec};
 use project_horizon::systems::{SetSimClock, SimPlugin};
 use project_horizon::ui::{
-    ConduitState, DiegeticOverlayState, FireIntensityTier, GasHazardTier, OxygenVisualTier,
-    RenderedShipRegistry, ShipRenderAssets, ShipVisualRoot, TileVisualSlot, UiPlugin,
-    classify_fire_tier, classify_gas_hazard, classify_oxygen_tier, fire_glyph_scales,
-    tile_visual_spec, tile_visual_spec_for_context, venting_chevron_pose,
+    ConduitState, DeepScarVisualTier, DiegeticOverlayState, FireIntensityTier, GasHazardTier,
+    OxygenVisualTier, RenderedShipRegistry, ShipRenderAssets, ShipVisualRoot, TILE_SIZE,
+    TileVisualSlot, UiPlugin, classify_deep_scar_tier, classify_fire_tier, classify_gas_hazard,
+    classify_oxygen_tier, deep_scar_penalty_tags, fire_glyph_scales, format_deep_scar_telemetry,
+    format_tile_telemetry, tile_visual_spec, tile_visual_spec_for_context, venting_chevron_pose,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -840,4 +841,194 @@ fn multi_gas_tile_overlays_render_hatched_stippled_patterns_and_gas_code_badges(
         assert_eq!(vis_of(&app, badge_e), Visibility::Inherited);
         assert_eq!(app.world().get::<Text2d>(badge_e).unwrap().0, "N2");
     }
+}
+
+#[test]
+fn deep_scar_overlays_escalate_levels_1_to_3_within_tile_bounds_and_telemetry_tags() {
+    use project_horizon::components::GridPos;
+
+    // 1. Pure tier classification (clamped 0..=3).
+    assert_eq!(classify_deep_scar_tier(0), DeepScarVisualTier::None);
+    assert_eq!(classify_deep_scar_tier(1), DeepScarVisualTier::Scorched);
+    assert_eq!(classify_deep_scar_tier(2), DeepScarVisualTier::Buckled);
+    assert_eq!(classify_deep_scar_tier(3), DeepScarVisualTier::BreachWeld);
+    assert_eq!(classify_deep_scar_tier(9), DeepScarVisualTier::BreachWeld);
+    assert_eq!(DeepScarVisualTier::None.level(), 0);
+    assert_eq!(DeepScarVisualTier::Scorched.level(), 1);
+    assert_eq!(DeepScarVisualTier::Buckled.level(), 2);
+    assert_eq!(DeepScarVisualTier::BreachWeld.level(), 3);
+
+    // 2. Penalty tags and telemetry formatting across TileKind categories and levels 0..=3.
+    let clean_floor = sample_tile(TileKind::Floor);
+    assert!(deep_scar_penalty_tags(&clean_floor).is_empty());
+    assert_eq!(format_deep_scar_telemetry(&clean_floor), "[CLEAN] None");
+    assert!(format_tile_telemetry(GridPos(1, 1), &clean_floor).contains("Scar:    [CLEAN] None"));
+
+    for lv in 1..=3_u8 {
+        let mut floor = sample_tile(TileKind::Floor);
+        floor.apply_deep_scar_increment(lv);
+        let tags = deep_scar_penalty_tags(&floor);
+        assert_eq!(tags, vec!["Integrity Cap", "Atmo Leak", "Conduit Unstable"]);
+        let line = format_deep_scar_telemetry(&floor);
+        assert!(line.contains(&format!("SCAR Lv.{lv}")));
+        assert!(line.contains(&format!("{:.0}", floor.effective_max_integrity())));
+        assert!(line.contains("Integrity Cap"));
+        assert!(line.contains("Atmo Leak"));
+        assert!(line.contains("Conduit Unstable"));
+
+        let spec = tile_visual_spec(&floor, None);
+        assert!(spec.has_deep_scar);
+        assert_eq!(spec.deep_scar_level, lv);
+        assert_eq!(spec.deep_scar_tier.level(), lv);
+    }
+
+    let mut airlock = sample_tile(TileKind::Airlock);
+    airlock.apply_deep_scar_increment(2);
+    assert_eq!(
+        deep_scar_penalty_tags(&airlock),
+        vec!["Integrity Cap", "Atmo Leak"]
+    );
+
+    let mut hardpoint = sample_tile(TileKind::Hardpoint);
+    hardpoint.apply_deep_scar_increment(2);
+    assert_eq!(
+        deep_scar_penalty_tags(&hardpoint),
+        vec!["Integrity Cap", "Conduit Unstable"]
+    );
+
+    let mut wall = sample_tile(TileKind::HullWall);
+    wall.apply_deep_scar_increment(3);
+    assert_eq!(deep_scar_penalty_tags(&wall), vec!["Integrity Cap"]);
+
+    // 3. End-to-end UiPlugin progressive overlay visibility, bounds, Z-layering, and read-only safety.
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, UiPlugin));
+    app.init_resource::<SimClock>();
+
+    let ship_entity = spawn_test_ship(&mut app, vec![sample_tile(TileKind::Floor)], 1, 1);
+    app.update();
+
+    // Level 0: all scar overlays hidden.
+    let slot = tile_slot(&mut app, 0);
+    assert!(!slot.scar_lv1_parts.is_empty());
+    assert!(!slot.scar_lv2_parts.is_empty());
+    assert!(!slot.scar_lv3_parts.is_empty());
+    assert_eq!(vis_of(&app, slot.scar_badge), Visibility::Hidden);
+    assert!(
+        slot.scar_lv1_parts
+            .iter()
+            .chain(slot.scar_lv2_parts.iter())
+            .chain(slot.scar_lv3_parts.iter())
+            .all(|&e| vis_of(&app, e) == Visibility::Hidden)
+    );
+
+    // Level 1 -> Level 2 -> Level 3 progressive visibility.
+    for lv in 1..=3_u8 {
+        {
+            let mut grid = app
+                .world_mut()
+                .get_mut::<ShipInteriorGrid>(ship_entity)
+                .unwrap();
+            grid.tiles[0].deep_scar_level = lv;
+        }
+        app.update();
+
+        let slot = tile_slot(&mut app, 0);
+        assert_eq!(vis_of(&app, slot.scar_badge), Visibility::Inherited);
+        assert!(
+            slot.scar_lv1_parts
+                .iter()
+                .all(|&e| vis_of(&app, e) == Visibility::Inherited)
+        );
+        let expect_lv2 = if lv >= 2 {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        assert!(
+            slot.scar_lv2_parts
+                .iter()
+                .all(|&e| vis_of(&app, e) == expect_lv2)
+        );
+        let expect_lv3 = if lv >= 3 {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        assert!(
+            slot.scar_lv3_parts
+                .iter()
+                .all(|&e| vis_of(&app, e) == expect_lv3)
+        );
+
+        // UiPlugin must never mutate authoritative scar level.
+        assert_eq!(
+            app.world()
+                .get::<ShipInteriorGrid>(ship_entity)
+                .unwrap()
+                .tiles[0]
+                .deep_scar_level,
+            lv
+        );
+    }
+
+    // Verify Lv.3 hazard badge Text2d is present and all scar geometry stays inside tile bounds
+    // and strictly below hover reticle (Z = 4.6).
+    let slot = tile_slot(&mut app, 0);
+    let half_tile = TILE_SIZE * 0.5;
+    let mut found_s3_text = false;
+    for &entity in std::iter::once(&slot.scar_badge)
+        .chain(slot.scar_lv1_parts.iter())
+        .chain(slot.scar_lv2_parts.iter())
+        .chain(slot.scar_lv3_parts.iter())
+    {
+        let tf = app.world().get::<Transform>(entity).unwrap();
+        let rel_x = tf.translation.x - slot.center.x;
+        let rel_y = tf.translation.y - slot.center.y;
+        assert!(
+            tf.translation.z >= 4.0 && tf.translation.z < 4.6,
+            "scar overlay Z ({}) must sit in [4.0, 4.6)",
+            tf.translation.z
+        );
+
+        if let Some(t2d) = app.world().get::<Text2d>(entity) {
+            if t2d.0 == "!S3" {
+                found_s3_text = true;
+            }
+            assert!(
+                rel_x.abs() < half_tile && rel_y.abs() < half_tile,
+                "scar text badge ({rel_x}, {rel_y}) must stay inside tile bounds"
+            );
+        } else {
+            let (sin_a, cos_a) = tf.rotation.to_euler(EulerRot::ZYX).0.sin_cos();
+            let half_ext_x =
+                (tf.scale.x.abs() * cos_a.abs() + tf.scale.y.abs() * sin_a.abs()) * 0.5;
+            let half_ext_y =
+                (tf.scale.x.abs() * sin_a.abs() + tf.scale.y.abs() * cos_a.abs()) * 0.5;
+            assert!(
+                rel_x.abs() + half_ext_x <= half_tile && rel_y.abs() + half_ext_y <= half_tile,
+                "scar mesh at ({rel_x}, {rel_y}) with extents ({half_ext_x}, {half_ext_y}) exceeds half-tile {half_tile}"
+            );
+        }
+    }
+    assert!(found_s3_text, "expected Lv.3 '!S3' Text2d hazard badge");
+
+    // Resetting deep_scar_level to 0 hides all scar layers cleanly.
+    {
+        let mut grid = app
+            .world_mut()
+            .get_mut::<ShipInteriorGrid>(ship_entity)
+            .unwrap();
+        grid.tiles[0].deep_scar_level = 0;
+    }
+    app.update();
+    let slot = tile_slot(&mut app, 0);
+    assert_eq!(vis_of(&app, slot.scar_badge), Visibility::Hidden);
+    assert!(
+        slot.scar_lv1_parts
+            .iter()
+            .chain(slot.scar_lv2_parts.iter())
+            .chain(slot.scar_lv3_parts.iter())
+            .all(|&e| vis_of(&app, e) == Visibility::Hidden)
+    );
 }
