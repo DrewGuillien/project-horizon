@@ -40,6 +40,7 @@ const Z_CONDUIT: f32 = 2.4;
 const Z_DOOR_LEAF: f32 = 2.8;
 const Z_SUBMODULE: f32 = 3.2;
 const Z_UNPOWERED_DIM: f32 = 3.5;
+const Z_DEEP_SCAR: f32 = 3.52;
 const Z_ATMOS_SHADE: f32 = 3.65;
 const Z_VACUUM_FRAME: f32 = 3.70;
 const Z_FIRE_SHADE: f32 = 3.75;
@@ -2019,6 +2020,8 @@ fn spawn_tile_visuals(
     }
 
     // Persistent Deep Scar progression (Lv.1–3, non-color-only geometry inside tile bounds):
+    // - Layering (`docs/ART_BIBLE.md` §8): strictly above `Z_SUBMODULE`/`Z_UNPOWERED_DIM` (3.2/3.5)
+    //   and strictly below `Z_ATMOS_SHADE` (3.65) and active hazard overlays (4.0+).
     // - Lv.1: scorched plating (darkened soot patch + angled seam + dual scorch notches)
     // - Lv.2: buckled structural ribs + 3 perpendicular hash marks
     // - Lv.3: jagged breach weld seam + weld rivets + hazard badge ('!S3' + warning marker)
@@ -2027,7 +2030,7 @@ fn spawn_tile_visuals(
         .spawn((
             Mesh2d(assets.unit_square.clone()),
             MeshMaterial2d(assets.deep_scar_mat.clone()),
-            Transform::from_xyz(center.x, center.y, Z_HAZARD_OVERLAY + 0.08)
+            Transform::from_xyz(center.x, center.y, Z_DEEP_SCAR + 0.01)
                 .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4))
                 .with_scale(Vec3::new(32.0, 3.0, 1.0)),
             visibility_from_bool(scar_lv >= 1),
@@ -2041,7 +2044,7 @@ fn spawn_tile_visuals(
             .spawn((
                 Mesh2d(assets.unit_square.clone()),
                 MeshMaterial2d(assets.deep_scar_scorch_mat.clone()),
-                Transform::from_xyz(center.x, center.y, Z_HAZARD_OVERLAY + 0.07)
+                Transform::from_xyz(center.x, center.y, Z_DEEP_SCAR)
                     .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_4))
                     .with_scale(Vec3::new(34.0, 11.0, 1.0)),
                 visibility_from_bool(scar_lv >= 1),
@@ -2055,7 +2058,7 @@ fn spawn_tile_visuals(
                 .spawn((
                     Mesh2d(assets.unit_square.clone()),
                     MeshMaterial2d(assets.deep_scar_mat.clone()),
-                    Transform::from_xyz(center.x + ox, center.y + oy, Z_HAZARD_OVERLAY + 0.085)
+                    Transform::from_xyz(center.x + ox, center.y + oy, Z_DEEP_SCAR + 0.015)
                         .with_rotation(Quat::from_rotation_z(-std::f32::consts::FRAC_PI_4))
                         .with_scale(Vec3::new(9.0, 2.2, 1.0)),
                     visibility_from_bool(scar_lv >= 1),
@@ -2075,7 +2078,7 @@ fn spawn_tile_visuals(
                 .spawn((
                     Mesh2d(assets.unit_square.clone()),
                     MeshMaterial2d(assets.deep_scar_rib_mat.clone()),
-                    Transform::from_xyz(center.x + ox, center.y + oy, Z_HAZARD_OVERLAY + 0.095)
+                    Transform::from_xyz(center.x + ox, center.y + oy, Z_DEEP_SCAR + 0.025)
                         .with_rotation(Quat::from_rotation_z(angle_deg.to_radians()))
                         .with_scale(Vec3::new(26.0, 3.2, 1.0)),
                     visibility_from_bool(scar_lv >= 2),
@@ -2090,13 +2093,9 @@ fn spawn_tile_visuals(
                 .spawn((
                     Mesh2d(assets.unit_square.clone()),
                     MeshMaterial2d(assets.deep_scar_mat.clone()),
-                    Transform::from_xyz(
-                        center.x + offset,
-                        center.y + offset,
-                        Z_HAZARD_OVERLAY + 0.10,
-                    )
-                    .with_rotation(Quat::from_rotation_z(-std::f32::consts::FRAC_PI_4))
-                    .with_scale(Vec3::new(11.0, 2.4, 1.0)),
+                    Transform::from_xyz(center.x + offset, center.y + offset, Z_DEEP_SCAR + 0.03)
+                        .with_rotation(Quat::from_rotation_z(-std::f32::consts::FRAC_PI_4))
+                        .with_scale(Vec3::new(11.0, 2.4, 1.0)),
                     visibility_from_bool(scar_lv >= 2),
                 ))
                 .id(),
@@ -2116,7 +2115,7 @@ fn spawn_tile_visuals(
                 .spawn((
                     Mesh2d(assets.unit_square.clone()),
                     MeshMaterial2d(assets.deep_scar_weld_mat.clone()),
-                    Transform::from_xyz(center.x + ox, center.y + oy, Z_HAZARD_OVERLAY + 0.11)
+                    Transform::from_xyz(center.x + ox, center.y + oy, Z_DEEP_SCAR + 0.04)
                         .with_rotation(Quat::from_rotation_z(angle_deg.to_radians()))
                         .with_scale(Vec3::new(11.0, 3.4, 1.0)),
                     visibility_from_bool(scar_lv >= 3),
@@ -2131,7 +2130,7 @@ fn spawn_tile_visuals(
                 .spawn((
                     Mesh2d(assets.rhombus.clone()),
                     MeshMaterial2d(assets.hazard_fire_mat.clone()),
-                    Transform::from_xyz(center.x + ox, center.y + oy, Z_HAZARD_OVERLAY + 0.12)
+                    Transform::from_xyz(center.x + ox, center.y + oy, Z_DEEP_SCAR + 0.05)
                         .with_scale(Vec3::new(5.2, 5.2, 1.0)),
                     visibility_from_bool(scar_lv >= 3),
                 ))
@@ -2145,7 +2144,7 @@ fn spawn_tile_visuals(
             .spawn((
                 Mesh2d(assets.unit_square.clone()),
                 MeshMaterial2d(assets.hazard_fire_mat.clone()),
-                Transform::from_xyz(scar_badge_pos.x, scar_badge_pos.y, Z_HAZARD_OVERLAY + 0.13)
+                Transform::from_xyz(scar_badge_pos.x, scar_badge_pos.y, Z_DEEP_SCAR + 0.06)
                     .with_scale(Vec3::new(20.0, 9.5, 1.0)),
                 visibility_from_bool(scar_lv >= 3),
             ))
@@ -2156,7 +2155,7 @@ fn spawn_tile_visuals(
             .spawn((
                 Mesh2d(assets.unit_square.clone()),
                 MeshMaterial2d(assets.gas_badge_bg_mat.clone()),
-                Transform::from_xyz(scar_badge_pos.x, scar_badge_pos.y, Z_HAZARD_OVERLAY + 0.14)
+                Transform::from_xyz(scar_badge_pos.x, scar_badge_pos.y, Z_DEEP_SCAR + 0.07)
                     .with_scale(Vec3::new(17.5, 7.5, 1.0)),
                 visibility_from_bool(scar_lv >= 3),
             ))
@@ -2170,7 +2169,7 @@ fn spawn_tile_visuals(
                 Transform::from_xyz(
                     scar_badge_pos.x - 10.5,
                     scar_badge_pos.y,
-                    Z_HAZARD_OVERLAY + 0.15,
+                    Z_DEEP_SCAR + 0.08,
                 )
                 .with_scale(Vec3::new(6.0, 6.0, 1.0)),
                 visibility_from_bool(scar_lv >= 3),
@@ -2187,11 +2186,7 @@ fn spawn_tile_visuals(
                     ..default()
                 },
                 TextColor(palette::DEEP_SCAR_WELD),
-                Transform::from_xyz(
-                    scar_badge_pos.x + 1.0,
-                    scar_badge_pos.y,
-                    Z_HAZARD_OVERLAY + 0.16,
-                ),
+                Transform::from_xyz(scar_badge_pos.x + 1.0, scar_badge_pos.y, Z_DEEP_SCAR + 0.09),
                 visibility_from_bool(scar_lv >= 3),
             ))
             .id(),

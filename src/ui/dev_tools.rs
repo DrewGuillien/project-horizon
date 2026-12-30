@@ -1037,7 +1037,7 @@ fn is_action_applicable(action: DevPaletteAction, tile: Option<&ShipTile>) -> bo
         DevPaletteAction::ToggleConduit => tile_has_conduit(tile.kind),
         DevPaletteAction::IncrementDeepScar => tile.clamped_deep_scar_level() < MAX_DEEP_SCAR_LEVEL,
         DevPaletteAction::ClearDeepScar => {
-            tile.clamped_deep_scar_level() > 0 || tile.scar_stress > 0.0
+            tile.clamped_deep_scar_level() > 0 || tile.scar_stress != 0.0
         }
     }
 }
@@ -1117,7 +1117,7 @@ fn dev_action_label(action: DevPaletteAction, tile: Option<&ShipTile>) -> String
         (DevPaletteAction::IncrementDeepScar, None) => "Scar: +1 Level (0->3)".to_string(),
         (DevPaletteAction::ClearDeepScar, Some(t)) => {
             let lv = t.clamped_deep_scar_level();
-            if lv > 0 || t.scar_stress > 0.0 {
+            if lv > 0 || t.scar_stress != 0.0 {
                 format!("Scar: Clear [Lv.{lv} -> 0]")
             } else {
                 "Scar: Clear [CLEAN]".to_string()

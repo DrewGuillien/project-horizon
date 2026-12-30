@@ -973,7 +973,7 @@ fn deep_scar_overlays_escalate_levels_1_to_3_within_tile_bounds_and_telemetry_ta
     }
 
     // Verify Lv.3 hazard badge Text2d is present and all scar geometry stays inside tile bounds
-    // and strictly below hover reticle (Z = 4.6).
+    // and strictly between submodules (Z = 3.2) and atmospheric shade/active hazards (Z = 3.65).
     let slot = tile_slot(&mut app, 0);
     let half_tile = TILE_SIZE * 0.5;
     let mut found_s3_text = false;
@@ -986,8 +986,8 @@ fn deep_scar_overlays_escalate_levels_1_to_3_within_tile_bounds_and_telemetry_ta
         let rel_x = tf.translation.x - slot.center.x;
         let rel_y = tf.translation.y - slot.center.y;
         assert!(
-            tf.translation.z >= 4.0 && tf.translation.z < 4.6,
-            "scar overlay Z ({}) must sit in [4.0, 4.6)",
+            tf.translation.z > 3.2 && tf.translation.z < 3.65,
+            "scar overlay Z ({}) must sit in (3.2, 3.65)",
             tf.translation.z
         );
 
