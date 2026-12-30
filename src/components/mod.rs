@@ -339,6 +339,40 @@ impl TileKind {
             Self::Floor | Self::Corridor | Self::BulkheadDoor | Self::Airlock
         )
     }
+
+    /// Default maximum structural integrity for this tile kind.
+    #[inline]
+    pub const fn default_max_integrity(self) -> f32 {
+        match self {
+            Self::HullWall => 120.0,
+            Self::Hardpoint => 140.0,
+            Self::BulkheadDoor | Self::Airlock => 80.0,
+            Self::Floor | Self::Corridor => 60.0,
+        }
+    }
+
+    /// Default exterior/structural armor value for this tile kind.
+    #[inline]
+    pub const fn default_armor(self) -> f32 {
+        match self {
+            Self::HullWall => 25.0,
+            Self::Hardpoint => 30.0,
+            Self::Airlock => 10.0,
+            Self::BulkheadDoor => 5.0,
+            Self::Floor | Self::Corridor => 0.0,
+        }
+    }
+}
+
+/// Default structural integrity used when deserializing legacy `ShipTile` RON without integrity fields.
+pub const DEFAULT_TILE_MAX_INTEGRITY: f32 = 100.0;
+
+fn default_tile_max_integrity() -> f32 {
+    DEFAULT_TILE_MAX_INTEGRITY
+}
+
+fn default_tile_integrity() -> f32 {
+    DEFAULT_TILE_MAX_INTEGRITY
 }
 
 /// Per-tile physical, atmospheric, power, and persistent scar state.
@@ -355,9 +389,34 @@ pub struct ShipTile {
     pub breach_severity: f32,
     pub deep_scar_level: u8,
     pub submodule_id: Option<PersistentId>,
+    #[serde(default = "default_tile_integrity")]
+    pub integrity: f32,
+    #[serde(default = "default_tile_max_integrity")]
+    pub max_integrity: f32,
+    #[serde(default)]
+    pub armor: f32,
 }
 
 impl ShipTile {
+    /// Creates a pristine, unpressurized tile with default structural integrity and armor for `kind`.
+    pub fn new(kind: TileKind) -> Self {
+        let max_integrity = kind.default_max_integrity();
+        Self {
+            kind,
+            door_open: false,
+            gases: HashMap::new(),
+            fire_intensity: 0.0,
+            power_connected: false,
+            conduit_intact: kind.supports_conduit(),
+            breach_severity: 0.0,
+            deep_scar_level: 0,
+            submodule_id: None,
+            integrity: max_integrity,
+            max_integrity,
+            armor: kind.default_armor(),
+        }
+    }
+
     /// Returns the concentration `[0.0, 100.0]` of `gas_id` on this tile (`0.0` if absent or non-finite).
     pub fn gas_pct(&self, gas_id: &str) -> f32 {
         self.gases

@@ -70,6 +70,9 @@ fn build_sample_ship_snapshot() -> ShipSnapshot {
             breach_severity: 0.0,
             deep_scar_level: 0,
             submodule_id: None,
+            integrity: 120.0,
+            max_integrity: 120.0,
+            armor: 25.0,
         };
         usize::from(width) * usize::from(height)
     ];
@@ -77,6 +80,7 @@ fn build_sample_ship_snapshot() -> ShipSnapshot {
     // (0, 0): HullWall with a deep structural scar and active breach.
     tiles[0].breach_severity = 0.35;
     tiles[0].deep_scar_level = 2;
+    tiles[0].integrity = 72.5;
 
     // (1, 0): Pressurized Floor hosting the reactor with mixed gases and active fire.
     let mut reactor_tile = ShipTile {
@@ -89,6 +93,9 @@ fn build_sample_ship_snapshot() -> ShipSnapshot {
         breach_severity: 0.0,
         deep_scar_level: 1,
         submodule_id: Some(reactor_id),
+        integrity: 48.0,
+        max_integrity: 60.0,
+        armor: 0.0,
     };
     reactor_tile.set_gas_pct("oxygen", 19.5);
     reactor_tile.set_gas_pct("nitrogen", 76.0);
@@ -106,6 +113,9 @@ fn build_sample_ship_snapshot() -> ShipSnapshot {
         breach_severity: 0.0,
         deep_scar_level: 0,
         submodule_id: None,
+        integrity: 80.0,
+        max_integrity: 80.0,
+        armor: 5.0,
     };
     door_tile.set_gas_pct("oxygen", 20.5);
     door_tile.set_gas_pct("nitrogen", 78.0);
@@ -123,6 +133,9 @@ fn build_sample_ship_snapshot() -> ShipSnapshot {
         breach_severity: 0.75,
         deep_scar_level: 3,
         submodule_id: None,
+        integrity: 95.0,
+        max_integrity: 140.0,
+        armor: 30.0,
     };
 
     // (1, 1): Corridor tile with lingering smoke/CO2.
@@ -136,6 +149,9 @@ fn build_sample_ship_snapshot() -> ShipSnapshot {
         breach_severity: 0.1,
         deep_scar_level: 0,
         submodule_id: None,
+        integrity: 52.0,
+        max_integrity: 60.0,
+        armor: 0.0,
     };
     corridor_tile.set_gas_pct("oxygen", 18.0);
     corridor_tile.set_gas_pct("nitrogen", 74.0);
@@ -153,6 +169,9 @@ fn build_sample_ship_snapshot() -> ShipSnapshot {
         breach_severity: 0.0,
         deep_scar_level: 0,
         submodule_id: Some(life_support_id),
+        integrity: 60.0,
+        max_integrity: 60.0,
+        armor: 0.0,
     };
     life_support_tile.set_gas_pct("oxygen", 21.0);
     life_support_tile.set_gas_pct("nitrogen", 78.5);
@@ -306,6 +325,15 @@ fn assert_tile_eq(actual: &ShipTile, expected: &ShipTile, coord: GridPos) {
         actual.submodule_id, expected.submodule_id,
         "tile {coord:?} submodule_id"
     );
+    assert_eq!(
+        actual.integrity, expected.integrity,
+        "tile {coord:?} integrity"
+    );
+    assert_eq!(
+        actual.max_integrity, expected.max_integrity,
+        "tile {coord:?} max_integrity"
+    );
+    assert_eq!(actual.armor, expected.armor, "tile {coord:?} armor");
 }
 
 fn assert_snapshot_eq(actual: &ShipSnapshot, expected: &ShipSnapshot) {
@@ -528,4 +556,27 @@ fn ship_snapshot_bincode_round_trip_preserves_state_and_persistent_id_links() {
     );
     assert_snapshot_eq(&restored, &original);
     assert_persistent_id_links_and_monotonic_gen(&mut restored);
+}
+
+#[test]
+fn legacy_ship_tile_ron_omitting_integrity_and_armor_defaults_cleanly() {
+    let legacy_ron = r#"(
+        kind: HullWall,
+        door_open: false,
+        gases: {},
+        fire_intensity: 0.0,
+        power_connected: false,
+        conduit_intact: false,
+        breach_severity: 0.0,
+        deep_scar_level: 1,
+        submodule_id: None,
+    )"#;
+
+    let decoded: ShipTile =
+        ron::from_str(legacy_ron).expect("deserialize legacy ShipTile without integrity/armor");
+    assert_eq!(decoded.kind, TileKind::HullWall);
+    assert_eq!(decoded.deep_scar_level, 1);
+    assert_eq!(decoded.integrity, 100.0);
+    assert_eq!(decoded.max_integrity, 100.0);
+    assert_eq!(decoded.armor, 0.0);
 }
