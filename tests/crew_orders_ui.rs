@@ -10,14 +10,19 @@ use project_horizon::components::{
 use project_horizon::resources::{DataRegistry, SimClock, SpeciesDef};
 use project_horizon::systems::{AssignCrewOrder, SetSimClock, SimPlugin};
 use project_horizon::ui::{
-    CREW_PICK_RADIUS, CameraRig, CrewCancelOrderButton, CrewHudHeaderText, CrewHudOrderText,
-    CrewHudStatsText, CrewOrderPathSegment, CrewOrderTargetGlyph, CrewSelectionRing,
-    CrewStatusHudRoot, DepartmentBadgeShape, HudInputBlocker, MainCamera, OrderGlyphKind,
-    SelectedCrewState, SpeciesSilhouette, TILE_SIZE, UiPlugin, Z_CREW_BADGE, Z_CREW_SELECTION,
-    Z_CREW_TOKEN, Z_ORDER_PATH, Z_ORDER_TARGET, crew_palette, crew_visual_spec,
-    crew_visual_spec_for_species, crew_world_position, format_crew_status_summary,
+    CREW_PICK_RADIUS, CameraRig, CrewCancelOrderButton, CrewDeselectButton, CrewHoverNameplate,
+    CrewHoverNameplateText, CrewHoverRing, CrewHudConditionSlot, CrewHudDeptBadge,
+    CrewHudHeaderText, CrewHudOrderText, CrewHudPortraitBox, CrewHudRankBadge, CrewHudSpeciesBadge,
+    CrewHudStatsText, CrewHudTenureSlot, CrewManStationButton, CrewOrderModeButton,
+    CrewOrderModeText, CrewOrderPathSegment, CrewOrderTargetGlyph, CrewSelectionBracket,
+    CrewSelectionRing, CrewSelectionUnderglow, CrewStatusHudRoot, DepartmentBadgeShape,
+    HudInputBlocker, MainCamera, OrderGlyphKind, SelectedCrewState, SpeciesSilhouette, TILE_SIZE,
+    UiPlugin, Z_CREW_BADGE, Z_CREW_NAMEPLATE, Z_CREW_SELECTION, Z_CREW_TOKEN, Z_ORDER_PATH,
+    Z_ORDER_TARGET, compute_nameplate_width, crew_palette, crew_selection_visual_spec,
+    crew_visual_spec, crew_visual_spec_for_species, crew_world_position,
+    format_crew_hover_nameplate, format_crew_status_summary,
     format_crew_status_summary_for_species, grid_to_local_center, order_for_tile,
-    order_visual_spec, species_silhouette_for_id,
+    order_visual_spec, rank_badge_label, species_silhouette_for_id,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -1160,5 +1165,411 @@ fn three_channel_crew_legibility_and_hud_species_and_health_display() {
     assert!(
         stats_txt.contains("90 / 120"),
         "expected '90 / 120' health/max_health in CrewStatusHudRoot stats, got:\n{stats_txt}"
+    );
+}
+
+#[test]
+fn inside_tile_selection_brackets_hover_nameplate_and_order_mode_shift() {
+    let half_tile = TILE_SIZE * 0.5;
+    let normal_spec = crew_selection_visual_spec(false);
+    let order_spec = crew_selection_visual_spec(true);
+
+    // Both normal and order-mode brackets stay strictly inside TILE_SIZE bounds.
+    assert!(normal_spec.half_extent + normal_spec.thickness * 0.5 < half_tile);
+    assert!(order_spec.half_extent + order_spec.thickness * 0.5 < half_tile);
+    // Cool translucent cyan-white in normal selection (~60–75% opacity).
+    let normal_alpha = normal_spec.bracket_color.alpha();
+    assert!(
+        (0.60..=0.75).contains(&normal_alpha),
+        "expected normal selection bracket alpha in [0.60, 0.75], got {normal_alpha}"
+    );
+    // Order Mode shifts both geometry and color (never color alone).
+    assert_ne!(normal_spec.half_extent, order_spec.half_extent);
+    assert_ne!(normal_spec.thickness, order_spec.thickness);
+    assert_ne!(normal_spec.bracket_color, order_spec.bracket_color);
+    assert_ne!(normal_spec.underglow_color, order_spec.underglow_color);
+
+    // All crew Z layers including hover nameplate sit strictly beneath Z_HULL_ROOF (10.0).
+    const {
+        assert!(Z_CREW_NAMEPLATE > Z_CREW_BADGE);
+        assert!(Z_CREW_NAMEPLATE < 10.0);
+    }
+
+    // Nameplate formatting and width clamping.
+    let member = make_crew_member("Lt. Maya Reyes", Department::Helm, CrewRank::Junior, 100.0);
+    assert_eq!(format_crew_hover_nameplate(&member), "Lt. Maya Reyes");
+    assert!(compute_nameplate_width("Lt. Maya Reyes") > 44.0);
+    assert!(compute_nameplate_width(&"X".repeat(80)) <= 152.0);
+    assert_eq!(rank_badge_label(CrewRank::SeniorOfficer), "[***] SR");
+    assert_eq!(rank_badge_label(CrewRank::Specialist), "[**] SPEC");
+    assert_eq!(rank_badge_label(CrewRank::Junior), "[*] JR");
+
+    // Headless sim + UI check for hover ring, hover nameplate, bracket geometry, and no bulky rank ring.
+    let mut app = setup_sim_ui_app(true);
+    let mut window = Window {
+        resolution: (1280, 720).into(),
+        ..default()
+    };
+    window.set_cursor_position(Some(Vec2::new(640.0, 360.0)));
+    app.world_mut().spawn((window, bevy::window::PrimaryWindow));
+
+    let (grid, ship_tf, crew_entity, crew_name) = {
+        let mut ship_q = app
+            .world_mut()
+            .query::<(&PersistentId, &ShipInteriorGrid, Option<&Transform>)>();
+        let (ship_pid, grid, tf) = ship_q.single(app.world()).expect("starter ship");
+        let ship_pid = *ship_pid;
+        let grid = grid.clone();
+        let ship_tf = tf.copied().unwrap_or_default();
+
+        let mut crew_q = app
+            .world_mut()
+            .query::<(Entity, &CrewMember, &CrewLocation)>();
+        let (ce, member, _) = crew_q
+            .iter(app.world())
+            .find(|(_, _, loc)| loc.ship_id == ship_pid)
+            .expect("starter crew");
+        (grid, ship_tf, ce, member.name.clone())
+    };
+
+    app.update();
+
+    // Verify 8 thin corner brackets + 1 soft under-glow disc + 1 hover ring, all inside tile bounds.
+    let bracket_count = app
+        .world_mut()
+        .query::<&CrewSelectionBracket>()
+        .iter(app.world())
+        .filter(|b| b.crew_entity == crew_entity)
+        .count();
+    assert_eq!(bracket_count, 8, "expected 4 L-brackets (8 quads)");
+
+    let mut bracket_tf_q = app
+        .world_mut()
+        .query::<(&CrewSelectionBracket, &Transform)>();
+    for (b, tf) in bracket_tf_q.iter(app.world()) {
+        if b.crew_entity == crew_entity {
+            let max_x = tf.translation.x.abs() + tf.scale.x * 0.5;
+            let max_y = tf.translation.y.abs() + tf.scale.y * 0.5;
+            assert!(
+                max_x < half_tile && max_y < half_tile,
+                "selection bracket escaped tile bounds: max=({max_x}, {max_y}) vs {half_tile}"
+            );
+        }
+    }
+
+    let underglow_count = app
+        .world_mut()
+        .query::<&CrewSelectionUnderglow>()
+        .iter(app.world())
+        .filter(|u| u.crew_entity == crew_entity)
+        .count();
+    assert_eq!(underglow_count, 1);
+
+    // Confirm no bulky outer Rank ring: only CrewHoverRing should be a thin ring child on the token.
+    let crew_root = app
+        .world()
+        .resource::<project_horizon::ui::RenderedCrewRegistry>()
+        .crew_roots[&crew_entity];
+    let ring_children = app
+        .world()
+        .get::<Children>(crew_root)
+        .expect("crew root children")
+        .iter()
+        .filter(|child| app.world().get::<CrewHoverRing>(*child).is_some())
+        .count();
+    assert_eq!(ring_children, 1);
+    let hover_ring_mesh_entity = app
+        .world()
+        .get::<Children>(crew_root)
+        .unwrap()
+        .iter()
+        .find(|child| app.world().get::<CrewHoverRing>(*child).is_some())
+        .unwrap();
+    let other_direct_mesh_children = app
+        .world()
+        .get::<Children>(crew_root)
+        .unwrap()
+        .iter()
+        .filter(|child| {
+            *child != hover_ring_mesh_entity
+                && app.world().get::<Mesh2d>(*child).is_some()
+                && app
+                    .world()
+                    .get::<Transform>(*child)
+                    .is_some_and(|tf| tf.scale.x >= 28.0 && tf.scale.y >= 28.0)
+        })
+        .count();
+    assert_eq!(
+        other_direct_mesh_children, 0,
+        "crew token should not render a bulky outer Rank ring/frame"
+    );
+
+    // Hover crew token -> hover ring + hover nameplate appear above their head.
+    let crew_world = {
+        let loc = app.world().get::<CrewLocation>(crew_entity).unwrap();
+        crew_world_position(loc, &grid, &ship_tf)
+    };
+    move_camera_and_cursor_to_world(&mut app, crew_world);
+    app.update();
+
+    assert_eq!(
+        app.world().resource::<SelectedCrewState>().hovered,
+        Some(crew_entity)
+    );
+    {
+        let mut hr_q = app.world_mut().query::<(&CrewHoverRing, &Visibility)>();
+        let (_, vis) = hr_q
+            .iter(app.world())
+            .find(|(h, _)| h.crew_entity == crew_entity)
+            .expect("hover ring");
+        assert_ne!(*vis, Visibility::Hidden);
+
+        let mut np_q = app
+            .world_mut()
+            .query::<(&CrewHoverNameplate, &Visibility, &Transform)>();
+        let (_, np_vis, np_tf) = np_q
+            .iter(app.world())
+            .find(|(n, _, _)| n.crew_entity == crew_entity)
+            .expect("hover nameplate");
+        assert_ne!(*np_vis, Visibility::Hidden);
+        assert!(np_tf.translation.y > 0.0, "nameplate must sit above head");
+
+        let mut np_txt_q = app
+            .world_mut()
+            .query::<(&CrewHoverNameplateText, &Text2d)>();
+        let (_, np_txt) = np_txt_q
+            .iter(app.world())
+            .find(|(n, _)| n.crew_entity == crew_entity)
+            .expect("hover nameplate text");
+        assert_eq!(np_txt.0, crew_name);
+    }
+
+    // Select crew -> hover ring/nameplate hide cleanly, selection brackets appear.
+    click_mouse_button(&mut app, MouseButton::Left);
+    assert_eq!(
+        app.world().resource::<SelectedCrewState>().selected,
+        Some(crew_entity)
+    );
+    {
+        let mut hr_q = app.world_mut().query::<(&CrewHoverRing, &Visibility)>();
+        let (_, vis) = hr_q
+            .iter(app.world())
+            .find(|(h, _)| h.crew_entity == crew_entity)
+            .unwrap();
+        assert_eq!(*vis, Visibility::Hidden);
+
+        let mut np_q = app
+            .world_mut()
+            .query::<(&CrewHoverNameplate, &Visibility)>();
+        let (_, np_vis) = np_q
+            .iter(app.world())
+            .find(|(n, _)| n.crew_entity == crew_entity)
+            .unwrap();
+        assert_eq!(*np_vis, Visibility::Hidden);
+    }
+
+    // Enter Order Mode with [M] -> selection brackets expand & button text flips ON.
+    tap_key(&mut app, KeyCode::KeyM);
+    assert!(app.world().resource::<SelectedCrewState>().order_mode);
+    {
+        let mut bracket_tf_q = app
+            .world_mut()
+            .query::<(&CrewSelectionBracket, &Transform)>();
+        let expanded = bracket_tf_q
+            .iter(app.world())
+            .filter(|(b, _)| b.crew_entity == crew_entity)
+            .any(|(_, tf)| {
+                tf.translation.x.abs() + tf.scale.x * 0.5 > normal_spec.half_extent + 1.0
+            });
+        assert!(expanded, "Order Mode must expand selection brackets");
+
+        let mut mode_txt_q = app
+            .world_mut()
+            .query_filtered::<&Text, With<CrewOrderModeText>>();
+        assert!(
+            mode_txt_q
+                .single(app.world())
+                .unwrap()
+                .0
+                .contains("ORDER MODE: ON")
+        );
+    }
+
+    // Escape exits Order Mode cleanly without deselecting crew.
+    tap_key(&mut app, KeyCode::Escape);
+    assert!(!app.world().resource::<SelectedCrewState>().order_mode);
+    assert_eq!(
+        app.world().resource::<SelectedCrewState>().selected,
+        Some(crew_entity)
+    );
+}
+
+#[test]
+fn selected_crew_dossier_displays_slots_controls_and_stays_clean_on_steady_frames() {
+    let mut app = setup_sim_ui_app(true);
+
+    let crew_entity = {
+        let mut q = app.world_mut().query::<(Entity, &mut CrewMember)>();
+        let (e, mut cm) = q.iter_mut(app.world_mut()).next().expect("starter crew");
+        cm.name = "Ens. Nora Vance".to_string();
+        cm.department = Department::Helm;
+        cm.rank = CrewRank::SeniorOfficer;
+        cm.max_health = 120.0;
+        cm.health = 90.0;
+        e
+    };
+    app.world_mut().resource_mut::<SelectedCrewState>().selected = Some(crew_entity);
+    app.update();
+
+    // Verify HudInputBlocker + FocusPolicy::Block remain on CrewStatusHudRoot.
+    {
+        let mut q = app.world_mut().query_filtered::<(
+            &Node,
+            &bevy::ui::FocusPolicy,
+        ), (With<CrewStatusHudRoot>, With<HudInputBlocker>)>();
+        let (node, focus) = q.single(app.world()).expect("CrewStatusHudRoot blocker");
+        assert_eq!(node.display, Display::Flex);
+        assert_eq!(*focus, bevy::ui::FocusPolicy::Block);
+    }
+
+    // Verify all Dossier sections & controls exist.
+    assert!(
+        !app.world_mut()
+            .query_filtered::<Entity, With<CrewHudPortraitBox>>()
+            .iter(app.world())
+            .collect::<Vec<_>>()
+            .is_empty()
+    );
+    assert_eq!(
+        app.world_mut()
+            .query_filtered::<Entity, With<CrewHudSpeciesBadge>>()
+            .iter(app.world())
+            .count(),
+        1
+    );
+    assert_eq!(
+        app.world_mut()
+            .query_filtered::<Entity, With<CrewHudRankBadge>>()
+            .iter(app.world())
+            .count(),
+        1
+    );
+    assert_eq!(
+        app.world_mut()
+            .query_filtered::<Entity, With<CrewHudDeptBadge>>()
+            .iter(app.world())
+            .count(),
+        1
+    );
+    assert_eq!(
+        app.world_mut()
+            .query_filtered::<Entity, With<CrewHudTenureSlot>>()
+            .iter(app.world())
+            .count(),
+        1
+    );
+    assert_eq!(
+        app.world_mut()
+            .query_filtered::<Entity, With<CrewHudConditionSlot>>()
+            .iter(app.world())
+            .count(),
+        1
+    );
+    assert_eq!(
+        app.world_mut()
+            .query_filtered::<Entity, With<CrewOrderModeButton>>()
+            .iter(app.world())
+            .count(),
+        1
+    );
+    assert_eq!(
+        app.world_mut()
+            .query_filtered::<Entity, With<CrewCancelOrderButton>>()
+            .iter(app.world())
+            .count(),
+        1
+    );
+    assert_eq!(
+        app.world_mut()
+            .query_filtered::<Entity, With<CrewDeselectButton>>()
+            .iter(app.world())
+            .count(),
+        1
+    );
+
+    // Clicking [H] Man Helm emits CrewOrder::ManStation.
+    let man_btn = app
+        .world_mut()
+        .query_filtered::<Entity, With<CrewManStationButton>>()
+        .single(app.world())
+        .expect("Man Station button");
+    app.world_mut().trigger(Activate { entity: man_btn });
+    app.update();
+    assert!(
+        matches!(
+            app.world()
+                .get::<CrewMember>(crew_entity)
+                .unwrap()
+                .current_order,
+            CrewOrder::ManStation(_)
+        ),
+        "Man Station button must assign CrewOrder::ManStation"
+    );
+
+    // Run two warm-up frames so the order visual & HUD settle, then clear trackers and run
+    // one steady frame to verify zero redundant Changed<T> writes.
+    app.update();
+    app.update();
+    app.world_mut().clear_trackers();
+    app.update();
+
+    let changed_root_border = app
+        .world_mut()
+        .query_filtered::<Entity, (With<CrewStatusHudRoot>, Changed<BorderColor>)>()
+        .iter(app.world())
+        .count();
+    assert_eq!(
+        changed_root_border, 0,
+        "steady frame must not dirty root BorderColor"
+    );
+
+    let changed_root_bg = app
+        .world_mut()
+        .query_filtered::<Entity, (With<CrewStatusHudRoot>, Changed<BackgroundColor>)>()
+        .iter(app.world())
+        .count();
+    assert_eq!(
+        changed_root_bg, 0,
+        "steady frame must not dirty root BackgroundColor"
+    );
+
+    let changed_stats_text = app
+        .world_mut()
+        .query_filtered::<Entity, (With<CrewHudStatsText>, Changed<Text>)>()
+        .iter(app.world())
+        .count();
+    assert_eq!(
+        changed_stats_text, 0,
+        "steady frame must not dirty stats Text"
+    );
+
+    let changed_order_text = app
+        .world_mut()
+        .query_filtered::<Entity, (With<CrewHudOrderText>, Changed<Text>)>()
+        .iter(app.world())
+        .count();
+    assert_eq!(
+        changed_order_text, 0,
+        "steady frame must not dirty order Text"
+    );
+
+    let changed_nameplate_vis = app
+        .world_mut()
+        .query_filtered::<Entity, (With<CrewHoverNameplate>, Changed<Visibility>)>()
+        .iter(app.world())
+        .count();
+    assert_eq!(
+        changed_nameplate_vis, 0,
+        "steady frame must not dirty hover nameplate Visibility"
     );
 }
