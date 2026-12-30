@@ -342,6 +342,8 @@ pub struct DroneWeaponDef {
     pub scar_impulse: f32,
     pub shield_penetration_mult: f32,
     pub shield_drain_mult: f32,
+    #[serde(default)]
+    pub heat_per_shot: f32,
 }
 
 /// Simplified target/combat drone preset loaded from `drones.ron` (ADR-008).
@@ -1552,6 +1554,15 @@ fn build_and_validate_drones(
                 drone_id: drone.id.clone(),
                 reason,
             })?;
+            if !validate_non_negative_finite(weapon.heat_per_shot) {
+                return Err(DataLoadError::InvalidDroneDefinition {
+                    drone_id: drone.id.clone(),
+                    reason: format!(
+                        "weapon `{}` heat_per_shot must be finite and >= 0.0",
+                        weapon.id
+                    ),
+                });
+            }
         }
 
         if let Some(path) = &drone.sprite_path {

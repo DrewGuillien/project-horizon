@@ -358,6 +358,7 @@ pub fn spawn_drone(
                 patrol_anchor: [px, py],
                 patrol_phase_rad: 0.0,
                 thermal_heat: 0.0,
+                thermal_overheated: false,
                 weapon_states,
             },
             SpaceTransform {

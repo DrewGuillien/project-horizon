@@ -1339,6 +1339,7 @@ pub struct TargetDrone {
     pub patrol_anchor: [f64; 2],
     pub patrol_phase_rad: f32,
     pub thermal_heat: f32,
+    pub thermal_overheated: bool,
     pub weapon_states: Vec<WeaponHardpointState>,
 }
 
@@ -1356,6 +1357,7 @@ impl Default for TargetDrone {
             patrol_anchor: [0.0, 0.0],
             patrol_phase_rad: 0.0,
             thermal_heat: 0.0,
+            thermal_overheated: false,
             weapon_states: Vec::new(),
         }
     }

@@ -4,10 +4,11 @@
 
 use crate::components::{
     BezierFlightPlan, BezierSegment, CombatTargetState, CrewLocation, CrewMember, CrewOrder,
-    DamageProfile, DroneBehavior, FacingMode, GridPos, HardpointMount, HullClass, MountKind,
-    PersistentId, Projectile, ShieldArcKind, ShieldArcs, ShipHull, ShipInteriorGrid, SkillType,
-    SpaceTransform, SpaceVelocity, Submodule, SubmoduleCategory, TargetDrone, ThrusterSpec,
-    TileKind, WeaponFiringMode, WeaponHardpointState, WeaponRole, WeaponSpec, WeaponStatusFlags,
+    DEFAULT_SUBMODULE_MAX_HEAT, DamageProfile, DroneBehavior, FacingMode, GridPos, HardpointMount,
+    HullClass, MountKind, PersistentId, Projectile, ShieldArcKind, ShieldArcs, ShipHull,
+    ShipInteriorGrid, SkillType, SpaceTransform, SpaceVelocity, Submodule, SubmoduleCategory,
+    TargetDrone, ThermalState, ThrusterSpec, TileKind, WeaponFiringMode, WeaponHardpointState,
+    WeaponRole, WeaponSpec, WeaponStatusFlags,
 };
 use crate::resources::{DataRegistry, DroneWeaponDef, GasDef, PersistentIdGenerator, SimClock};
 use crate::systems::atmosphere::{
@@ -18,8 +19,9 @@ use crate::systems::commands::BezierWaypoint;
 use crate::systems::crew::is_tile_walkable;
 pub use crate::systems::power::is_submodule_powered_and_intact;
 use crate::systems::power::{
-    OVERHEAT_THROTTLE_MULT, apply_submodule_heat_impulse, step_submodule_thermal,
-    submodule_brand_synergy_multiplier, submodule_thermal_multipliers,
+    OVERHEAT_CLEAR_RATIO, OVERHEAT_THROTTLE_MULT, PASSIVE_COOLING_BASE_PER_SEC,
+    PASSIVE_COOLING_PROPORTIONAL_PER_SEC, apply_submodule_heat_impulse, sanitize_thermal_state,
+    step_submodule_thermal, submodule_brand_synergy_multiplier, submodule_thermal_multipliers,
 };
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -1673,7 +1675,7 @@ fn drone_weapon_eval_spec(def: &DroneWeaponDef) -> WeaponEvalSpec {
         scar_impulse: def.scar_impulse,
         shield_penetration_mult: def.shield_penetration_mult,
         shield_drain_mult: def.shield_drain_mult,
-        heat_per_shot: 0.0,
+        heat_per_shot: def.heat_per_shot,
     }
 }
 
@@ -2678,6 +2680,53 @@ fn step_ships_substep(
     }
 }
 
+fn apply_drone_heat_impulse(drone: &mut TargetDrone, impulse: f32) {
+    let mut thermal = ThermalState {
+        heat: drone.thermal_heat,
+        max_heat: DEFAULT_SUBMODULE_MAX_HEAT,
+        overheated: drone.thermal_overheated,
+    };
+    let max_heat = sanitize_thermal_state(&mut thermal);
+    if impulse.is_finite() && impulse > 0.0 {
+        thermal.heat += impulse;
+        if thermal.heat >= max_heat {
+            thermal.overheated = true;
+            thermal.heat = max_heat;
+        }
+    }
+    drone.thermal_heat = thermal.heat;
+    drone.thermal_overheated = thermal.overheated;
+}
+
+fn step_drone_thermal(drone: &mut TargetDrone, dt_secs: f32) {
+    if !dt_secs.is_finite() || dt_secs <= 0.0 {
+        return;
+    }
+    let mut thermal = ThermalState {
+        heat: drone.thermal_heat,
+        max_heat: DEFAULT_SUBMODULE_MAX_HEAT,
+        overheated: drone.thermal_overheated,
+    };
+    let max_heat = sanitize_thermal_state(&mut thermal);
+
+    if thermal.heat >= max_heat {
+        thermal.overheated = true;
+    }
+    if thermal.heat > 0.0 {
+        let cooling = (PASSIVE_COOLING_BASE_PER_SEC
+            + PASSIVE_COOLING_PROPORTIONAL_PER_SEC * thermal.heat)
+            * dt_secs;
+        thermal.heat = (thermal.heat - cooling).max(0.0);
+    }
+    thermal.heat = thermal.heat.min(max_heat);
+    if thermal.overheated && thermal.heat <= max_heat * OVERHEAT_CLEAR_RATIO {
+        thermal.overheated = false;
+    }
+
+    drone.thermal_heat = thermal.heat;
+    drone.thermal_overheated = thermal.overheated;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_drones_substep(
     drone_items: &mut [DroneRow<'_>],
@@ -2696,13 +2745,17 @@ fn step_drones_substep(
         step_drone_flight(drone, tf, vel, ship_candidates, step_dt);
         target_positions.insert(**drone_pid, [tf.x, tf.y]);
         step_shield_arcs(shields, step_dt);
+        step_drone_thermal(drone, step_dt);
 
         let Some(drone_def) = registry.and_then(|r| r.drone(&drone.drone_def_id)) else {
             continue;
         };
 
-        for (w_def, w_state) in drone_def.weapons.iter().zip(drone.weapon_states.iter_mut()) {
-            let eval_spec = drone_weapon_eval_spec(w_def);
+        let weapon_count = drone_def.weapons.len().min(drone.weapon_states.len());
+        for idx in 0..weapon_count {
+            let eval_spec = drone_weapon_eval_spec(&drone_def.weapons[idx]);
+            let overheated = drone.thermal_overheated;
+            let w_state = &mut drone.weapon_states[idx];
             if let Some(proj) = step_weapon_mount_and_fire(
                 **drone_pid,
                 **drone_pid,
@@ -2713,11 +2766,12 @@ fn step_drones_substep(
                 true,
                 WeaponStatusFlags::NONE,
                 1.0,
-                false,
+                overheated,
                 None,
                 ship_candidates,
                 step_dt,
             ) {
+                apply_drone_heat_impulse(drone, eval_spec.heat_per_shot);
                 pending_projectiles.push((id_gen.allocate(), proj));
             }
         }
@@ -2755,7 +2809,7 @@ fn step_projectile_against_targets(
                 proj.shield_penetration_mult,
                 proj.shield_drain_mult,
             );
-            drone.thermal_heat += sanitize_nonneg(proj.heat_impulse);
+            apply_drone_heat_impulse(drone, proj.heat_impulse);
             if drone.hull_hp <= 0.0 {
                 destroyed_drones.insert(*drone_ent);
             }
