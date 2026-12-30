@@ -139,10 +139,11 @@ pub use power_panel::{
     PowerSubmoduleRow, PowerSubmodulesContainer, PowerSubmodulesScrollBody, PowerTelemetryBadge,
     PowerTelemetryCache, PowerTelemetryHeaderSpec, PowerTelemetryText, SubmodulePowerBadgeSpec,
     compute_power_telemetry, consumer_category_order, format_submodule_mw,
-    next_power_priority_override, normalize_category_order, power_category_label, power_palette,
-    power_panel_input_system, power_preset_label, power_priority_override_label,
-    power_telemetry_header_spec, reorder_category, should_toggle_power_panel,
-    spawn_power_panel_system, submodule_power_badge_spec, sync_power_panel_system,
+    format_submodule_row_label, next_power_priority_override, normalize_category_order,
+    power_category_label, power_palette, power_panel_input_system, power_preset_label,
+    power_preset_short_tag, power_priority_override_label, power_telemetry_header_spec,
+    reorder_category, should_toggle_power_panel, spawn_power_panel_system,
+    submodule_power_badge_spec, sync_power_panel_system,
 };
 pub use ship_view::{
     ConduitState, RenderedShipRegistry, ShipRenderAssets, ShipVisualRoot, StationAlertKind,

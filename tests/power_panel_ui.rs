@@ -17,12 +17,14 @@ use project_horizon::systems::{
 };
 use project_horizon::ui::{
     CameraRig, ClearPowerOverridesButton, ClearPowerOverridesText, HudInputBlocker,
-    PauseMenuScreen, PauseMenuState, PowerCategoryMoveButton, PowerPanelDrawer, PowerPanelRoot,
-    PowerPanelState, PowerPanelToggleButton, PowerPresetBadgeText, PowerPresetButton,
-    PowerSubmoduleBadgeText, PowerSubmoduleBreakerButton, PowerSubmoduleBreakerText,
-    PowerSubmoduleOverrideButton, PowerSubmoduleOverrideText, PowerSubmodulesScrollBody,
-    PowerTelemetryText, UiPlugin, compute_power_telemetry, format_submodule_mw,
-    next_power_priority_override, power_priority_override_label, power_telemetry_header_spec,
+    PauseMenuScreen, PauseMenuState, PowerCategoriesContainer, PowerCategoryMoveButton,
+    PowerPanelDrawer, PowerPanelRoot, PowerPanelState, PowerPanelToggleButton,
+    PowerPresetBadgeText, PowerPresetButton, PowerSubmoduleBadge, PowerSubmoduleBadgeText,
+    PowerSubmoduleBreakerButton, PowerSubmoduleBreakerText, PowerSubmoduleOverrideButton,
+    PowerSubmoduleOverrideText, PowerSubmodulesContainer, PowerSubmodulesScrollBody,
+    PowerTelemetryBadge, PowerTelemetryText, UiPlugin, compute_power_telemetry,
+    format_submodule_mw, format_submodule_row_label, next_power_priority_override,
+    power_preset_short_tag, power_priority_override_label, power_telemetry_header_spec,
     reorder_category, should_toggle_power_panel, submodule_power_badge_spec,
 };
 use std::collections::{HashMap, HashSet};
@@ -257,6 +259,11 @@ fn pure_power_panel_badges_telemetry_and_helpers_are_colorblind_safe() {
     assert_eq!(format_submodule_mw(&reactor), "+14.5 MW");
     assert_eq!(format_submodule_mw(&shield), "-3.2 MW");
     assert_eq!(format_submodule_mw(&cargo), "0.0 MW");
+    assert_eq!(format_submodule_row_label(&reactor), "Reactor +14.5 MW");
+    assert_eq!(
+        power_preset_short_tag(PowerPolicyPreset::Custom),
+        "[CUSTOM]"
+    );
 
     // Hotkey guard: bare P toggles; Shift+P, Ctrl+P, and pause-menu open are ignored.
     let mut keys = ButtonInput::<KeyCode>::default();
@@ -352,6 +359,22 @@ fn power_panel_spawns_collapsed_blocks_input_and_respects_pause_menu() {
     assert_eq!(
         after_scale, initial_scale,
         "scroll wheel over PowerPanelRoot must not leak to camera zoom"
+    );
+
+    // Clearing Hovered restores normal camera wheel zoom.
+    app.world_mut().entity_mut(root_ent).insert(Hovered(false));
+    app.world_mut().write_message(MouseWheel {
+        unit: MouseScrollUnit::Line,
+        x: 0.0,
+        y: 2.0,
+        window: Entity::PLACEHOLDER,
+        phase: TouchPhase::Moved,
+    });
+    app.update();
+    let restored_scale = app.world().resource::<CameraRig>().target_scale;
+    assert_ne!(
+        restored_scale, initial_scale,
+        "camera wheel zoom must resume once pointer leaves PowerPanelRoot"
     );
 }
 
@@ -455,12 +478,22 @@ fn power_panel_displays_all_five_submodule_states_and_live_mw_telemetry() {
     ));
     app.world_mut().spawn((pid_dmg, sub_dmg));
 
-    // Verify pure compute_power_telemetry matches without mutating simulation.
-    let before_grid = app
+    // Verify pure compute_power_telemetry matches without mutating any tile or submodule.
+    let before_conn: Vec<bool> = app
         .world()
         .get::<ShipInteriorGrid>(ship_ent)
         .unwrap()
-        .clone();
+        .tiles
+        .iter()
+        .map(|t| t.power_connected)
+        .collect();
+    let before_shed: HashMap<PersistentId, bool> = {
+        let mut q = app.world_mut().query::<(&PersistentId, &Submodule)>();
+        q.iter(app.world())
+            .filter(|(_, s)| s.ship_id == ship_pid)
+            .map(|(p, s)| (*p, s.power_shed))
+            .collect()
+    };
     {
         let mut q = app.world_mut().query::<(&PersistentId, &Submodule)>();
         let world = app.world();
@@ -476,11 +509,23 @@ fn power_panel_displays_all_five_submodule_states_and_live_mw_telemetry() {
         assert_eq!(summary.total_demand_mw, 8.0);
         assert_eq!(summary.shed_submodules, vec![pid_shed]);
     }
-    let after_grid = app.world().get::<ShipInteriorGrid>(ship_ent).unwrap();
-    assert_eq!(
-        before_grid.tiles[0].power_connected,
-        after_grid.tiles[0].power_connected
-    );
+    let after_conn: Vec<bool> = app
+        .world()
+        .get::<ShipInteriorGrid>(ship_ent)
+        .unwrap()
+        .tiles
+        .iter()
+        .map(|t| t.power_connected)
+        .collect();
+    let after_shed: HashMap<PersistentId, bool> = {
+        let mut q = app.world_mut().query::<(&PersistentId, &Submodule)>();
+        q.iter(app.world())
+            .filter(|(_, s)| s.ship_id == ship_pid)
+            .map(|(p, s)| (*p, s.power_shed))
+            .collect()
+    };
+    assert_eq!(before_conn, after_conn);
+    assert_eq!(before_shed, after_shed);
 
     // Pause, open power panel, and advance enough updates for FixedUpdate power_flood_fill_system.
     app.world_mut().resource_mut::<PowerPanelState>().expanded = true;
@@ -528,6 +573,58 @@ fn power_panel_displays_all_five_submodule_states_and_live_mw_telemetry() {
     assert_eq!(
         badge_texts.get(&pid_dmg).map(String::as_str),
         Some("[#] DMG")
+    );
+
+    // Steady frame must NOT spuriously mark telemetry/submodule UI colors as Changed.
+    app.update();
+    app.update();
+    let changed_header_bg = app
+        .world_mut()
+        .query_filtered::<(), (With<PowerTelemetryBadge>, Changed<BackgroundColor>)>()
+        .iter(app.world())
+        .count();
+    let changed_sub_bg = app
+        .world_mut()
+        .query_filtered::<(), (With<PowerSubmoduleBadge>, Changed<BackgroundColor>)>()
+        .iter(app.world())
+        .count();
+    assert_eq!(
+        changed_header_bg, 0,
+        "steady frame must not dirty header bg"
+    );
+    assert_eq!(
+        changed_sub_bg, 0,
+        "steady frame must not dirty submodule badge bg"
+    );
+
+    // Despawning the active ship resets telemetry to OFFLINE and clears dynamic rows.
+    app.world_mut().despawn(ship_ent);
+    app.update();
+    let offline_text = app
+        .world_mut()
+        .query_filtered::<&Text, With<PowerTelemetryText>>()
+        .single(app.world())
+        .unwrap()
+        .0
+        .clone();
+    assert!(offline_text.contains("OFFLINE"), "got: {offline_text}");
+    let cat_empty = app
+        .world_mut()
+        .query::<&PowerCategoriesContainer>()
+        .single(app.world())
+        .unwrap()
+        .populated_order
+        .is_empty();
+    let sub_empty = app
+        .world_mut()
+        .query::<&PowerSubmodulesContainer>()
+        .single(app.world())
+        .unwrap()
+        .populated_pids
+        .is_empty();
+    assert!(
+        cat_empty && sub_empty,
+        "dynamic containers must clear on ship despawn"
     );
 }
 
@@ -676,6 +773,21 @@ fn power_panel_buttons_emit_decoupled_policy_and_breaker_commands() {
             .clone()
     };
     assert_eq!(ov_text, "CRIT");
+
+    app.world_mut().trigger(Activate { entity: ov_btn });
+    app.update();
+    let ov_text = {
+        let mut q = app
+            .world_mut()
+            .query::<(&PowerSubmoduleOverrideText, &Text)>();
+        q.iter(app.world())
+            .find(|(m, _)| m.submodule_id == target_sub_pid)
+            .expect("override text")
+            .1
+            .0
+            .clone()
+    };
+    assert_eq!(ov_text, "HIGH");
 
     // Clear Overrides button displays count and emits ClearOverrides.
     let clear_text = app
