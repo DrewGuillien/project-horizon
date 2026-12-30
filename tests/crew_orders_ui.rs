@@ -1114,6 +1114,8 @@ fn three_channel_crew_legibility_and_hud_species_and_health_display() {
         respiratory_byproduct: None,
         modifiers: Default::default(),
         default_traits: Vec::new(),
+        sprite_path: None,
+        portrait_path: None,
     };
     let custom_spec = crew_visual_spec_for_species(&member, Some(&custom_species));
     assert_eq!(

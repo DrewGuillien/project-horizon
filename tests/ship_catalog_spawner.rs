@@ -6,7 +6,7 @@ use project_horizon::components::{
 };
 use project_horizon::resources::{
     BreathableGasSpec, DataLoadError, DataRegistry, FlightControlConfig, GasByproductSpec,
-    HullClass, PersistentIdGenerator, SpeciesDef, SubmoduleCategory, ToxicGasSpec,
+    HullClass, PersistentIdGenerator, SpeciesDef, SubmoduleCategory, TileSetPaths, ToxicGasSpec,
     validate_asset_path, validate_flight_control_config,
 };
 use project_horizon::systems::{STARTER_HULL_ID, SimPlugin, SpawnShipError, spawn_ship};
@@ -843,6 +843,8 @@ fn catalog_validates_species_gas_references_duplicates_and_modifier_bounds() {
         }),
         modifiers: CrewStatModifiers::default(),
         default_traits: Vec::new(),
+        sprite_path: None,
+        portrait_path: None,
     };
     assert_eq!(valid_byproduct.id, "florakin");
 }
@@ -2091,4 +2093,499 @@ fn headless_sim_plugin_loads_valid_flight_control_config() {
     assert!(validate_flight_control_config(registry.flight_controls()).is_ok());
     assert!(registry.flight_controls().max_speed >= registry.flight_controls().min_speed);
     assert!(registry.flight_controls().handle_length_scale > 0.0);
+}
+
+struct TempDirGuard(std::path::PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_temp_root(label: &str) -> TempDirGuard {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("horizon_{label}_{unique}"));
+    std::fs::create_dir_all(&dir).expect("create temp root");
+    TempDirGuard(dir)
+}
+
+fn write_temp_file(root: &std::path::Path, rel_path: &str, contents: &str) {
+    let full = root.join(rel_path);
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    std::fs::write(&full, contents).expect("write temp file");
+}
+
+#[test]
+fn tile_set_paths_and_species_sprite_fields_default_and_round_trip() {
+    let empty: TileSetPaths = ron::from_str("()").expect("empty TileSetPaths should deserialize");
+    assert_eq!(empty, TileSetPaths::default());
+    assert_eq!(empty.populated_paths().count(), 0);
+
+    let partial: TileSetPaths = ron::from_str(
+        r#"(
+            floor: Some("assets/sprites/tiles/aegis_floor.png"),
+            bulkhead_door_closed: Some("assets/sprites/tiles/aegis_door_closed.png"),
+        )"#,
+    )
+    .expect("partial TileSetPaths should deserialize");
+    assert_eq!(
+        partial.floor.as_deref(),
+        Some("assets/sprites/tiles/aegis_floor.png")
+    );
+    assert!(partial.corridor.is_none());
+    assert!(partial.hull_wall.is_none());
+    assert!(partial.bulkhead_door_open.is_none());
+    assert_eq!(
+        partial.bulkhead_door_closed.as_deref(),
+        Some("assets/sprites/tiles/aegis_door_closed.png")
+    );
+    assert!(partial.airlock.is_none());
+    assert!(partial.hardpoint.is_none());
+    let pairs: Vec<_> = partial.populated_paths().collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("floor", "assets/sprites/tiles/aegis_floor.png"),
+            (
+                "bulkhead_door_closed",
+                "assets/sprites/tiles/aegis_door_closed.png"
+            ),
+        ]
+    );
+
+    let legacy_registry = DataRegistry::from_ron_strs(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+    )
+    .expect("legacy RON omitting Phase 5 sprite fields should deserialize");
+    assert!(
+        legacy_registry
+            .manufacturer("aegis_vanguard")
+            .expect("aegis_vanguard")
+            .tile_set
+            .is_none()
+    );
+    assert!(
+        legacy_registry
+            .hull("test_courier")
+            .expect("test_courier")
+            .tile_set
+            .is_none()
+    );
+    assert!(
+        legacy_registry
+            .submodule("aegis_reactor_s1")
+            .expect("aegis_reactor_s1")
+            .sprite_path
+            .is_none()
+    );
+    let human = legacy_registry.species("human").expect("human");
+    assert!(human.sprite_path.is_none());
+    assert!(human.portrait_path.is_none());
+
+    let full_tiles = TileSetPaths {
+        floor: Some("assets/sprites/tiles/aegis_floor.png".to_string()),
+        corridor: Some("assets/sprites/tiles/aegis_corridor.png".to_string()),
+        hull_wall: Some("assets/sprites/tiles/aegis_hull_wall.png".to_string()),
+        bulkhead_door_open: Some("assets/sprites/tiles/aegis_door_open.png".to_string()),
+        bulkhead_door_closed: Some("assets/sprites/tiles/aegis_door_closed.png".to_string()),
+        airlock: Some("assets/sprites/tiles/aegis_airlock.png".to_string()),
+        hardpoint: Some("assets/sprites/tiles/aegis_hardpoint.png".to_string()),
+    };
+    let mut mfg = legacy_registry
+        .manufacturer("aegis_vanguard")
+        .expect("aegis_vanguard")
+        .clone();
+    mfg.tile_set = Some(full_tiles.clone());
+    let mut hull = legacy_registry
+        .hull("test_courier")
+        .expect("test_courier")
+        .clone();
+    hull.tile_set = Some(partial.clone());
+    let mut sub = legacy_registry
+        .submodule("aegis_reactor_s1")
+        .expect("aegis_reactor_s1")
+        .clone();
+    sub.sprite_path = Some("assets/sprites/submodules/aegis_reactor_s1.png".to_string());
+    let mut species = human.clone();
+    species.sprite_path = Some("assets/sprites/crew/human_token.png".to_string());
+    species.portrait_path = Some("assets/sprites/crew/human_portrait.png".to_string());
+
+    fn assert_bincode_round_trip<T>(label: &str, value: &T)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let cfg = bincode::config::standard();
+        let encoded = bincode::serde::encode_to_vec(value, cfg)
+            .unwrap_or_else(|e| panic!("encode {label}: {e}"));
+        assert!(
+            !encoded.is_empty(),
+            "{label} encoded buffer should not be empty"
+        );
+        let (decoded, consumed): (T, usize) = bincode::serde::decode_from_slice(&encoded, cfg)
+            .unwrap_or_else(|e| panic!("decode {label}: {e}"));
+        assert_eq!(decoded, *value, "{label} round-trip mismatch");
+        assert_eq!(
+            consumed,
+            encoded.len(),
+            "{label} decode should consume full buffer"
+        );
+    }
+
+    assert_bincode_round_trip("TileSetPaths", &full_tiles);
+    assert_bincode_round_trip("ManufacturerDef", &mfg);
+    assert_bincode_round_trip("HullDef", &hull);
+    assert_bincode_round_trip("SubmoduleDef", &sub);
+    assert_bincode_round_trip("SpeciesDef", &species);
+}
+
+#[test]
+fn catalog_validates_syntax_for_tile_set_submodule_and_species_sprite_paths() {
+    let mfg_with_tiles = VALID_MANUFACTURERS_RON.replacen(
+        "cross_brand_penalty_exempt: true,",
+        r#"cross_brand_penalty_exempt: true,
+        tile_set: Some((
+            floor: Some("assets/sprites/tiles/aegis_floor.png"),
+            corridor: Some("assets/sprites/tiles/aegis_corridor.png"),
+            hull_wall: Some("assets/sprites/tiles/aegis_hull_wall.png"),
+            bulkhead_door_open: Some("assets/sprites/tiles/aegis_door_open.png"),
+            bulkhead_door_closed: Some("assets/sprites/tiles/aegis_door_closed.png"),
+            airlock: Some("assets/sprites/tiles/aegis_airlock.png"),
+            hardpoint: Some("assets/sprites/tiles/aegis_hardpoint.png"),
+        )),"#,
+        1,
+    );
+    let hull_with_tiles = VALID_HULLS_RON.replacen(
+        "sprite_path: Some(\"assets/sprites/test_courier.png\"),",
+        r#"sprite_path: Some("assets/sprites/test_courier.png"),
+        tile_set: Some((
+            floor: Some("assets/sprites/tiles/courier_floor.png"),
+            hardpoint: Some("assets/sprites/tiles/courier_hardpoint.png"),
+        )),"#,
+        1,
+    );
+    let sub_with_sprite = VALID_SUBMODULES_RON.replacen(
+        "power_output_mw: 15.0,",
+        r#"power_output_mw: 15.0,
+        sprite_path: Some("assets/sprites/submodules/aegis_reactor_s1.png"),"#,
+        1,
+    );
+    let species_with_sprites = VALID_SPECIES_RON.replacen(
+        "default_traits: [],",
+        r#"default_traits: [],
+        sprite_path: Some("assets/sprites/crew/human_token.png"),
+        portrait_path: Some("assets/sprites/crew/human_portrait.png"),"#,
+        1,
+    );
+
+    let registry = DataRegistry::from_ron_strs(
+        &mfg_with_tiles,
+        &hull_with_tiles,
+        &sub_with_sprite,
+        VALID_GASES_RON,
+        &species_with_sprites,
+    )
+    .expect("valid lowercase snake_case Phase 5 sprite paths should pass");
+    assert_eq!(
+        registry
+            .manufacturer("aegis_vanguard")
+            .unwrap()
+            .tile_set
+            .as_ref()
+            .unwrap()
+            .populated_paths()
+            .count(),
+        7
+    );
+    assert_eq!(
+        registry
+            .hull("test_courier")
+            .unwrap()
+            .tile_set
+            .as_ref()
+            .unwrap()
+            .populated_paths()
+            .count(),
+        2
+    );
+    assert_eq!(
+        registry
+            .submodule("aegis_reactor_s1")
+            .unwrap()
+            .sprite_path
+            .as_deref(),
+        Some("assets/sprites/submodules/aegis_reactor_s1.png")
+    );
+    let human = registry.species("human").unwrap();
+    assert_eq!(
+        human.sprite_path.as_deref(),
+        Some("assets/sprites/crew/human_token.png")
+    );
+    assert_eq!(
+        human.portrait_path.as_deref(),
+        Some("assets/sprites/crew/human_portrait.png")
+    );
+
+    let invalid_paths = [
+        "",
+        "assets/sprites/tiles/Aegis_Floor.png",
+        "assets\\\\sprites\\\\tiles\\\\aegis_floor.png",
+        "assets/data/aegis_floor.png",
+        "assets/sprites/tiles/../aegis_floor.png",
+        "assets/sprites/tiles//aegis_floor.png",
+        "assets/sprites/tiles/aegis-floor.png",
+    ];
+    for bad in invalid_paths {
+        let bad_mfg = mfg_with_tiles.replace("assets/sprites/tiles/aegis_floor.png", bad);
+        let err = DataRegistry::from_ron_strs(
+            &bad_mfg,
+            VALID_HULLS_RON,
+            VALID_SUBMODULES_RON,
+            VALID_GASES_RON,
+            VALID_SPECIES_RON,
+        )
+        .expect_err(&format!("manufacturer tile_set path `{bad}` must fail"));
+        assert!(
+            matches!(err, DataLoadError::InvalidAssetPath { .. }),
+            "expected InvalidAssetPath for manufacturer tile_set `{bad}`, got {err:?}"
+        );
+
+        let bad_hull = hull_with_tiles.replace("assets/sprites/tiles/courier_floor.png", bad);
+        let err = DataRegistry::from_ron_strs(
+            VALID_MANUFACTURERS_RON,
+            &bad_hull,
+            VALID_SUBMODULES_RON,
+            VALID_GASES_RON,
+            VALID_SPECIES_RON,
+        )
+        .expect_err(&format!("hull tile_set path `{bad}` must fail"));
+        assert!(
+            matches!(err, DataLoadError::InvalidAssetPath { .. }),
+            "expected InvalidAssetPath for hull tile_set `{bad}`, got {err:?}"
+        );
+
+        let bad_sub =
+            sub_with_sprite.replace("assets/sprites/submodules/aegis_reactor_s1.png", bad);
+        let err = DataRegistry::from_ron_strs(
+            VALID_MANUFACTURERS_RON,
+            VALID_HULLS_RON,
+            &bad_sub,
+            VALID_GASES_RON,
+            VALID_SPECIES_RON,
+        )
+        .expect_err(&format!("submodule sprite_path `{bad}` must fail"));
+        assert!(
+            matches!(err, DataLoadError::InvalidAssetPath { .. }),
+            "expected InvalidAssetPath for submodule sprite_path `{bad}`, got {err:?}"
+        );
+
+        let bad_species = species_with_sprites.replace("assets/sprites/crew/human_token.png", bad);
+        let err = DataRegistry::from_ron_strs(
+            VALID_MANUFACTURERS_RON,
+            VALID_HULLS_RON,
+            VALID_SUBMODULES_RON,
+            VALID_GASES_RON,
+            &bad_species,
+        )
+        .expect_err(&format!("species sprite_path `{bad}` must fail"));
+        assert!(
+            matches!(err, DataLoadError::InvalidAssetPath { .. }),
+            "expected InvalidAssetPath for species sprite_path `{bad}`, got {err:?}"
+        );
+
+        let bad_portrait =
+            species_with_sprites.replace("assets/sprites/crew/human_portrait.png", bad);
+        let err = DataRegistry::from_ron_strs(
+            VALID_MANUFACTURERS_RON,
+            VALID_HULLS_RON,
+            VALID_SUBMODULES_RON,
+            VALID_GASES_RON,
+            &bad_portrait,
+        )
+        .expect_err(&format!("species portrait_path `{bad}` must fail"));
+        assert!(
+            matches!(err, DataLoadError::InvalidAssetPath { .. }),
+            "expected InvalidAssetPath for species portrait_path `{bad}`, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn verify_sprite_paths_under_enforces_exact_on_disk_casing_and_file_existence() {
+    let mfg_ron = VALID_MANUFACTURERS_RON.replacen(
+        "cross_brand_penalty_exempt: true,",
+        r#"cross_brand_penalty_exempt: true,
+        tile_set: Some((
+            floor: Some("assets/sprites/tiles/aegis_floor.png"),
+            corridor: Some("assets/sprites/tiles/aegis_corridor.png"),
+            hull_wall: Some("assets/sprites/tiles/aegis_hull_wall.png"),
+            bulkhead_door_open: Some("assets/sprites/tiles/aegis_door_open.png"),
+            bulkhead_door_closed: Some("assets/sprites/tiles/aegis_door_closed.png"),
+            airlock: Some("assets/sprites/tiles/aegis_airlock.png"),
+            hardpoint: Some("assets/sprites/tiles/aegis_hardpoint.png"),
+        )),"#,
+        1,
+    );
+    let hull_ron = VALID_HULLS_RON.replacen(
+        "sprite_path: Some(\"assets/sprites/test_courier.png\"),",
+        r#"sprite_path: Some("assets/sprites/ships/test_courier.png"),
+        tile_set: Some((
+            floor: Some("assets/sprites/tiles/courier_floor.png"),
+        )),"#,
+        1,
+    );
+    let sub_ron = VALID_SUBMODULES_RON.replacen(
+        "power_output_mw: 15.0,",
+        r#"power_output_mw: 15.0,
+        sprite_path: Some("assets/sprites/submodules/aegis_reactor_s1.png"),"#,
+        1,
+    );
+    let species_ron = VALID_SPECIES_RON.replacen(
+        "default_traits: [],",
+        r#"default_traits: [],
+        sprite_path: Some("assets/sprites/crew/human_token.png"),
+        portrait_path: Some("assets/sprites/crew/human_portrait.png"),"#,
+        1,
+    );
+
+    let registry =
+        DataRegistry::from_ron_strs(&mfg_ron, &hull_ron, &sub_ron, VALID_GASES_RON, &species_ron)
+            .expect("registry with sprite paths parses");
+
+    // 1. All files present with exact lowercase casing passes.
+    let valid_root = create_temp_root("sprite_valid");
+    let expected_files = [
+        "assets/sprites/tiles/aegis_floor.png",
+        "assets/sprites/tiles/aegis_corridor.png",
+        "assets/sprites/tiles/aegis_hull_wall.png",
+        "assets/sprites/tiles/aegis_door_open.png",
+        "assets/sprites/tiles/aegis_door_closed.png",
+        "assets/sprites/tiles/aegis_airlock.png",
+        "assets/sprites/tiles/aegis_hardpoint.png",
+        "assets/sprites/tiles/courier_floor.png",
+        "assets/sprites/ships/test_courier.png",
+        "assets/sprites/submodules/aegis_reactor_s1.png",
+        "assets/sprites/crew/human_token.png",
+        "assets/sprites/crew/human_portrait.png",
+    ];
+    for rel in expected_files {
+        write_temp_file(&valid_root.0, rel, "stub");
+    }
+    registry
+        .verify_sprite_paths_under(&valid_root.0)
+        .expect("exact lowercase files on disk must pass");
+
+    // 2. Wrong filename casing fails.
+    let bad_file_case_root = create_temp_root("sprite_file_case");
+    for rel in expected_files {
+        if rel == "assets/sprites/tiles/aegis_floor.png" {
+            write_temp_file(
+                &bad_file_case_root.0,
+                "assets/sprites/tiles/Aegis_Floor.png",
+                "stub",
+            );
+        } else {
+            write_temp_file(&bad_file_case_root.0, rel, "stub");
+        }
+    }
+    let err = registry
+        .verify_sprite_paths_under(&bad_file_case_root.0)
+        .expect_err("wrong filename casing must fail");
+    assert!(matches!(err, DataLoadError::IoError { .. }), "got {err:?}");
+
+    // 3. Wrong directory casing fails.
+    let bad_dir_case_root = create_temp_root("sprite_dir_case");
+    for rel in expected_files {
+        let adjusted = rel.replace("assets/sprites/crew/", "assets/sprites/Crew/");
+        write_temp_file(&bad_dir_case_root.0, &adjusted, "stub");
+    }
+    let err = registry
+        .verify_sprite_paths_under(&bad_dir_case_root.0)
+        .expect_err("wrong directory casing must fail");
+    assert!(matches!(err, DataLoadError::IoError { .. }), "got {err:?}");
+
+    // 4. Missing file fails.
+    let missing_root = create_temp_root("sprite_missing");
+    for rel in expected_files {
+        if rel != "assets/sprites/crew/human_portrait.png" {
+            write_temp_file(&missing_root.0, rel, "stub");
+        }
+    }
+    let err = registry
+        .verify_sprite_paths_under(&missing_root.0)
+        .expect_err("missing sprite file must fail");
+    assert!(matches!(err, DataLoadError::IoError { .. }), "got {err:?}");
+
+    // 5. Directory where a sprite file is expected fails.
+    let dir_instead_of_file_root = create_temp_root("sprite_is_dir");
+    for rel in expected_files {
+        if rel == "assets/sprites/submodules/aegis_reactor_s1.png" {
+            std::fs::create_dir_all(dir_instead_of_file_root.0.join(rel)).expect("mkdir");
+        } else {
+            write_temp_file(&dir_instead_of_file_root.0, rel, "stub");
+        }
+    }
+    let err = registry
+        .verify_sprite_paths_under(&dir_instead_of_file_root.0)
+        .expect_err("directory at sprite path must fail");
+    assert!(matches!(err, DataLoadError::IoError { .. }), "got {err:?}");
+
+    // 6. Syntax error on a directly mutated registry fails before disk access.
+    let mut mutated = registry.clone();
+    mutated.species.get_mut("human").unwrap().portrait_path =
+        Some("assets/sprites/crew/BadCase.png".to_string());
+    let err = mutated
+        .verify_sprite_paths_under(&valid_root.0)
+        .expect_err("mutated uppercase portrait_path must fail syntax check");
+    assert!(
+        matches!(err, DataLoadError::InvalidAssetPath { .. }),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn starter_ron_catalog_keeps_phase5_sprite_fields_none() {
+    let registry = DataRegistry::load_default().expect("starter assets/data/*.ron should load");
+    for mfg in registry.manufacturers.values() {
+        assert!(
+            mfg.tile_set.is_none(),
+            "manufacturer `{}` tile_set must remain None until Phase 5 art lands",
+            mfg.id
+        );
+    }
+    for hull in registry.hulls.values() {
+        assert!(
+            hull.tile_set.is_none(),
+            "hull `{}` tile_set must remain None until Phase 5 art lands",
+            hull.id
+        );
+    }
+    for sub in registry.submodules.values() {
+        assert!(
+            sub.sprite_path.is_none(),
+            "submodule `{}` sprite_path must remain None until Phase 5 art lands",
+            sub.id
+        );
+    }
+    for species in registry.species.values() {
+        assert!(
+            species.sprite_path.is_none(),
+            "species `{}` sprite_path must remain None until Phase 5 art lands",
+            species.id
+        );
+        assert!(
+            species.portrait_path.is_none(),
+            "species `{}` portrait_path must remain None until Phase 5 art lands",
+            species.id
+        );
+    }
 }

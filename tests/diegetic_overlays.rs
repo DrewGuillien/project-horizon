@@ -749,6 +749,8 @@ fn multi_gas_tile_overlays_render_hatched_stippled_patterns_and_gas_code_badges(
         respiratory_byproduct: None,
         modifiers: Default::default(),
         default_traits: Vec::new(),
+        sprite_path: None,
+        portrait_path: None,
     };
     let mut argon_tile = sample_tile(TileKind::Floor);
     argon_tile.set_gas_pct("argon", 15.0);
