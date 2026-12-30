@@ -19,8 +19,8 @@ use project_horizon::ui::{
 };
 #[cfg(feature = "dev-tools")]
 use project_horizon::ui::{
-    DevActionButton, DevGasAdjustButton, DevPaletteAction, DevToolsDrawerBody, DevToolsState,
-    DevToolsToggleButton,
+    DevActionButton, DevActionButtonText, DevGasAdjustButton, DevPaletteAction, DevToolsDrawerBody,
+    DevToolsState, DevToolsToggleButton,
 };
 use std::time::Duration;
 
@@ -84,6 +84,17 @@ fn tap_key(app: &mut App, key: KeyCode) {
     app.update();
     let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
     input.release(key);
+    input.clear();
+}
+
+fn tap_shift_key(app: &mut App, shift_key: KeyCode, key: KeyCode) {
+    let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+    input.press(shift_key);
+    input.press(key);
+    app.update();
+    let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+    input.release(key);
+    input.release(shift_key);
     input.clear();
 }
 
@@ -475,19 +486,87 @@ fn dev_tools_palette_buttons_and_hotkeys_emit_commands_and_apply_tile_hazards() 
         .resource_mut::<SelectedTileState>()
         .selected = Some(target);
 
-    for (key, expected) in [
-        (KeyCode::KeyB, DevHazardAction::ToggleBreach),
-        (KeyCode::KeyF, DevHazardAction::ToggleFire),
-        (KeyCode::KeyP, DevHazardAction::ToggleConduit),
-        (KeyCode::KeyX, DevHazardAction::ClearTileHazards),
+    // Bare hazard keys must NOT emit any dev-tools tile commands.
+    for key in [
+        KeyCode::KeyO,
+        KeyCode::KeyB,
+        KeyCode::KeyF,
+        KeyCode::KeyP,
+        KeyCode::KeyG,
+        KeyCode::KeyV,
+        KeyCode::KeyX,
     ] {
         tap_key(&mut ui_only, key);
+    }
+    assert!(read_all_messages::<ToggleDoor>(ui_only.world()).is_empty());
+    assert!(read_all_messages::<DevHazardCommand>(ui_only.world()).is_empty());
+
+    // Shift+<key> (both ShiftLeft and ShiftRight) emits the expected dev-tools commands.
+    for (shift, key, expected) in [
+        (
+            KeyCode::ShiftLeft,
+            KeyCode::KeyB,
+            DevHazardAction::ToggleBreach,
+        ),
+        (
+            KeyCode::ShiftRight,
+            KeyCode::KeyF,
+            DevHazardAction::ToggleFire,
+        ),
+        (
+            KeyCode::ShiftLeft,
+            KeyCode::KeyP,
+            DevHazardAction::ToggleConduit,
+        ),
+        (
+            KeyCode::ShiftRight,
+            KeyCode::KeyX,
+            DevHazardAction::ClearTileHazards,
+        ),
+    ] {
+        tap_shift_key(&mut ui_only, shift, key);
         let cmds = read_all_messages::<DevHazardCommand>(ui_only.world());
         assert!(cmds.contains(&DevHazardCommand {
             ship_entity: dummy_ship,
             tile: GridPos(1, 1),
             action: expected,
         }));
+    }
+
+    // Palette labels advertise Shift+<key> hotkeys.
+    let expected_prefixes = [
+        (DevPaletteAction::ToggleDoor, "[Shift+O]"),
+        (DevPaletteAction::ToggleBreach, "[Shift+B]"),
+        (DevPaletteAction::ToggleFire, "[Shift+F]"),
+        (DevPaletteAction::ToggleConduit, "[Shift+P]"),
+        (DevPaletteAction::VentGases, "[Shift+V]"),
+        (DevPaletteAction::ClearHazards, "[Shift+X]"),
+    ];
+    {
+        let mut label_q = ui_only.world_mut().query::<(&DevActionButtonText, &Text)>();
+        let labels: Vec<(DevPaletteAction, String)> = label_q
+            .iter(ui_only.world())
+            .map(|(marker, txt)| (marker.action, txt.0.clone()))
+            .collect();
+        for (action, prefix) in expected_prefixes {
+            let txt = labels
+                .iter()
+                .find_map(|(a, t)| (*a == action).then_some(t.as_str()))
+                .expect("dev action button text present");
+            assert!(
+                txt.starts_with(prefix),
+                "expected label for {action:?} to start with `{prefix}`, got `{txt}`"
+            );
+        }
+    }
+    {
+        let mut text_q = ui_only.world_mut().query::<&Text>();
+        assert!(
+            text_q
+                .iter(ui_only.world())
+                .any(|t| t.0.contains("[Shift+G]")),
+            "expected multi-gas help text to advertise `[Shift+G]`"
+        );
     }
 
     // ShipInteriorGrid remains completely unmutated in UiPlugin-only app.
@@ -622,7 +701,7 @@ fn dev_tools_palette_buttons_and_hotkeys_emit_commands_and_apply_tile_hazards() 
         assert!(cleared.conduit_intact);
     }
 
-    // Select door tile and toggle via KeyO hotkey & ToggleDoor button.
+    // Select door tile and toggle via Shift+O hotkey (bare KeyO must NOT toggle it).
     let initial_door_open = app
         .world()
         .get::<ShipInteriorGrid>(ship_entity)
@@ -635,6 +714,16 @@ fn dev_tools_palette_buttons_and_hotkeys_emit_commands_and_apply_tile_hazards() 
         pos: door_pos,
     });
     tap_key(&mut app, KeyCode::KeyO);
+    assert_eq!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship_entity)
+            .unwrap()
+            .get(door_pos.x(), door_pos.y())
+            .unwrap()
+            .door_open,
+        initial_door_open
+    );
+    tap_shift_key(&mut app, KeyCode::ShiftLeft, KeyCode::KeyO);
     assert_eq!(
         app.world()
             .get::<ShipInteriorGrid>(ship_entity)
@@ -872,8 +961,19 @@ fn dev_tools_multi_gas_controls_inject_and_vent_registered_gases_from_catalog() 
         0.0
     );
 
-    // KeyG injects +25% CO2 and KeyV vents all gases on the tile.
+    // Bare KeyG and KeyV must NOT mutate gases; Shift+G injects +25% CO2 and Shift+V vents all.
     tap_key(&mut app, KeyCode::KeyG);
+    assert_eq!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship_entity)
+            .unwrap()
+            .get(floor_pos.x(), floor_pos.y())
+            .unwrap()
+            .gas_pct("carbon_dioxide"),
+        0.0
+    );
+
+    tap_shift_key(&mut app, KeyCode::ShiftLeft, KeyCode::KeyG);
     assert!(
         app.world()
             .get::<ShipInteriorGrid>(ship_entity)
@@ -885,6 +985,17 @@ fn dev_tools_multi_gas_controls_inject_and_vent_registered_gases_from_catalog() 
     );
 
     tap_key(&mut app, KeyCode::KeyV);
+    assert!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship_entity)
+            .unwrap()
+            .get(floor_pos.x(), floor_pos.y())
+            .unwrap()
+            .gas_pct("carbon_dioxide")
+            > 0.0
+    );
+
+    tap_shift_key(&mut app, KeyCode::ShiftRight, KeyCode::KeyV);
     {
         let grid = app.world().get::<ShipInteriorGrid>(ship_entity).unwrap();
         let tile = grid.get(floor_pos.x(), floor_pos.y()).unwrap();
@@ -910,4 +1021,143 @@ fn dev_tools_multi_gas_controls_inject_and_vent_registered_gases_from_catalog() 
         wall_pos,
         &DevHazardAction::VentTileGases,
     ));
+}
+
+#[test]
+fn bare_f_toggles_camera_follow_with_tile_hovered_or_selected_and_shift_f_does_not() {
+    let mut app = setup_sim_ui_app(true);
+
+    let (ship_entity, floor_pos) = {
+        let mut q = app.world_mut().query::<(Entity, &ShipInteriorGrid)>();
+        let (e, g) = q.single(app.world()).expect("starter ship");
+        let idx = g
+            .tiles
+            .iter()
+            .position(|t| t.kind == TileKind::Floor)
+            .expect("floor tile");
+        (
+            e,
+            GridPos(
+                (idx % usize::from(g.width)) as u16,
+                (idx / usize::from(g.width)) as u16,
+            ),
+        )
+    };
+    let target = TileTarget {
+        ship_entity,
+        pos: floor_pos,
+    };
+
+    // With tile only hovered: bare F toggles Camera Follow.
+    let initial_follow = app.world().resource::<CameraRig>().follow_ship;
+    {
+        let mut sel = app.world_mut().resource_mut::<SelectedTileState>();
+        sel.hovered = Some(target);
+        sel.selected = None;
+    }
+    tap_key(&mut app, KeyCode::KeyF);
+    assert_eq!(
+        app.world().resource::<CameraRig>().follow_ship,
+        !initial_follow
+    );
+
+    // With tile selected: bare F toggles Camera Follow back.
+    {
+        let mut sel = app.world_mut().resource_mut::<SelectedTileState>();
+        sel.hovered = None;
+        sel.selected = Some(target);
+    }
+    tap_key(&mut app, KeyCode::KeyF);
+    assert_eq!(
+        app.world().resource::<CameraRig>().follow_ship,
+        initial_follow
+    );
+
+    // Shift+F must NOT toggle Camera Follow (left or right Shift).
+    tap_shift_key(&mut app, KeyCode::ShiftLeft, KeyCode::KeyF);
+    assert_eq!(
+        app.world().resource::<CameraRig>().follow_ship,
+        initial_follow
+    );
+    tap_shift_key(&mut app, KeyCode::ShiftRight, KeyCode::KeyF);
+    assert_eq!(
+        app.world().resource::<CameraRig>().follow_ship,
+        initial_follow
+    );
+}
+
+#[cfg(feature = "dev-tools")]
+#[test]
+fn shift_f_toggles_fire_without_toggling_camera_follow() {
+    let mut app = setup_sim_ui_app(true);
+
+    let (ship_entity, corridor_pos) = {
+        let mut q = app.world_mut().query::<(Entity, &ShipInteriorGrid)>();
+        let (e, g) = q.single(app.world()).expect("starter ship");
+        let idx = g
+            .tiles
+            .iter()
+            .position(|t| t.kind == TileKind::Corridor)
+            .expect("corridor tile");
+        (
+            e,
+            GridPos(
+                (idx % usize::from(g.width)) as u16,
+                (idx / usize::from(g.width)) as u16,
+            ),
+        )
+    };
+    app.world_mut().resource_mut::<SelectedTileState>().selected = Some(TileTarget {
+        ship_entity,
+        pos: corridor_pos,
+    });
+    let initial_follow = app.world().resource::<CameraRig>().follow_ship;
+
+    // ShiftLeft+F ignites fire without toggling Camera Follow.
+    tap_shift_key(&mut app, KeyCode::ShiftLeft, KeyCode::KeyF);
+    assert!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship_entity)
+            .unwrap()
+            .get(corridor_pos.x(), corridor_pos.y())
+            .unwrap()
+            .fire_intensity
+            > 0.0
+    );
+    assert_eq!(
+        app.world().resource::<CameraRig>().follow_ship,
+        initial_follow
+    );
+
+    // Bare F toggles Camera Follow without extinguishing fire.
+    tap_key(&mut app, KeyCode::KeyF);
+    assert_eq!(
+        app.world().resource::<CameraRig>().follow_ship,
+        !initial_follow
+    );
+    assert!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship_entity)
+            .unwrap()
+            .get(corridor_pos.x(), corridor_pos.y())
+            .unwrap()
+            .fire_intensity
+            > 0.0
+    );
+
+    // ShiftRight+F extinguishes fire without toggling Camera Follow.
+    tap_shift_key(&mut app, KeyCode::ShiftRight, KeyCode::KeyF);
+    assert_eq!(
+        app.world()
+            .get::<ShipInteriorGrid>(ship_entity)
+            .unwrap()
+            .get(corridor_pos.x(), corridor_pos.y())
+            .unwrap()
+            .fire_intensity,
+        0.0
+    );
+    assert_eq!(
+        app.world().resource::<CameraRig>().follow_ship,
+        !initial_follow
+    );
 }

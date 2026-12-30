@@ -6,7 +6,7 @@
 
 use crate::components::{ShipInteriorGrid, SpaceTransform};
 use crate::ui::ship_view::resolve_ship_world_transform;
-use crate::ui::tile_picker::{HudPointerBlockers, SelectedTileState};
+use crate::ui::tile_picker::HudPointerBlockers;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -305,7 +305,6 @@ pub fn camera_input_system(
         (With<ShipInteriorGrid>, Without<MainCamera>),
     >,
     hud_blockers: HudPointerBlockers,
-    selected_tile: Option<Res<SelectedTileState>>,
     config: Res<CameraConfig>,
     mut rig: ResMut<CameraRig>,
 ) {
@@ -358,15 +357,8 @@ pub fn camera_input_system(
         };
     }
 
-    let _ = &selected_tile;
-    #[cfg(feature = "dev-tools")]
-    let dev_tile_active = selected_tile
-        .as_deref()
-        .is_some_and(|s| s.selected.or(s.hovered).is_some());
-    #[cfg(not(feature = "dev-tools"))]
-    let dev_tile_active = false;
-
-    if keys.just_pressed(KeyCode::KeyF) && !dev_tile_active {
+    let shift_held = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    if keys.just_pressed(KeyCode::KeyF) && !shift_held {
         rig.toggle_follow_ship(active_ship_pos);
     }
 

@@ -48,18 +48,23 @@ pub enum DevPaletteAction {
     ClearHazards,
 }
 
-/// Result of pressing a playtester tile-action hotkey (`O`, `B`, `F`, `P`, `G`, `V`, `X`).
+/// Result of pressing a playtester tile-action hotkey (`Shift+O`, `Shift+B`, `Shift+F`, `Shift+P`, `Shift+G`, `Shift+V`, `Shift+X`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DevHotkeyAction {
     Door(ToggleDoor),
     Hazard(DevHazardCommand),
 }
 
-/// Maps playtester hotkeys (`O`, `B`, `F`, `P`, `G`, `V`, `X`) to decoupled tile command messages.
+/// Maps playtester hotkeys (`Shift+O`, `Shift+B`, `Shift+F`, `Shift+P`, `Shift+G`, `Shift+V`, `Shift+X`) to decoupled tile command messages.
 pub fn dev_hotkey_command(
     keys: &ButtonInput<KeyCode>,
     target: TileTarget,
 ) -> Option<DevHotkeyAction> {
+    let shift_held = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    if !shift_held {
+        return None;
+    }
+
     if keys.just_pressed(KeyCode::KeyO) {
         Some(DevHotkeyAction::Door(ToggleDoor {
             ship_entity: target.ship_entity,
@@ -350,15 +355,30 @@ pub fn spawn_dev_tools_palette_system(
                 });
 
                 for (action, label) in [
-                    (DevPaletteAction::ToggleDoor, "[O] Toggle Door (Open/Seal)"),
-                    (DevPaletteAction::ToggleBreach, "[B] Breach: Inject / Seal"),
-                    (DevPaletteAction::ToggleFire, "[F] Fire: Ignite / Exting."),
+                    (
+                        DevPaletteAction::ToggleDoor,
+                        "[Shift+O] Toggle Door (Open/Seal)",
+                    ),
+                    (
+                        DevPaletteAction::ToggleBreach,
+                        "[Shift+B] Breach: Inject / Seal",
+                    ),
+                    (
+                        DevPaletteAction::ToggleFire,
+                        "[Shift+F] Fire: Ignite / Exting.",
+                    ),
                     (
                         DevPaletteAction::ToggleConduit,
-                        "[P] Conduit: Sever / Restore",
+                        "[Shift+P] Conduit: Sever / Restore",
                     ),
-                    (DevPaletteAction::VentGases, "[V] Gases: Vent All (0%)"),
-                    (DevPaletteAction::ClearHazards, "[X] Clear Tile Hazards"),
+                    (
+                        DevPaletteAction::VentGases,
+                        "[Shift+V] Gases: Vent All (0%)",
+                    ),
+                    (
+                        DevPaletteAction::ClearHazards,
+                        "[Shift+X] Clear Tile Hazards",
+                    ),
                 ] {
                     body.spawn((
                         Button,
@@ -405,7 +425,7 @@ pub fn spawn_dev_tools_palette_system(
                 }
 
                 body.spawn((
-                    Text::new("Multi-Gas Inject / Vent ([G] +25% CO2):"),
+                    Text::new("Multi-Gas Inject / Vent ([Shift+G] +25% CO2):"),
                     TextFont {
                         font_size: FontSize::Px(11.0),
                         weight: FontWeight::BOLD,
@@ -643,7 +663,7 @@ fn emit_palette_action(
     }
 }
 
-/// Handles `F9` palette toggle and `O`/`B`/`F`/`P`/`G`/`V`/`X` tile hazard hotkeys.
+/// Handles `F9` palette toggle and `Shift+O`/`B`/`F`/`P`/`G`/`V`/`X` tile hazard hotkeys.
 pub fn dev_tools_hotkey_system(
     keys: Res<ButtonInput<KeyCode>>,
     mut dev_state: ResMut<DevToolsState>,
@@ -1020,49 +1040,49 @@ fn dev_action_label(action: DevPaletteAction, tile: Option<&ShipTile>) -> String
     match (action, tile) {
         (DevPaletteAction::ToggleDoor, Some(t)) if tile_has_door(t.kind) => {
             if t.door_open {
-                "[O] Door: Seal [OPEN]".to_string()
+                "[Shift+O] Door: Seal [OPEN]".to_string()
             } else {
-                "[O] Door: Open [SEALED]".to_string()
+                "[Shift+O] Door: Open [SEALED]".to_string()
             }
         }
-        (DevPaletteAction::ToggleDoor, _) => "[O] Toggle Door (Door only)".to_string(),
+        (DevPaletteAction::ToggleDoor, _) => "[Shift+O] Toggle Door (Door only)".to_string(),
         (DevPaletteAction::ToggleBreach, Some(t)) => {
             if t.breach_severity > 0.0 {
-                "[B] Breach: Seal [VENTING]".to_string()
+                "[Shift+B] Breach: Seal [VENTING]".to_string()
             } else {
-                "[B] Breach: Inject [INTACT]".to_string()
+                "[Shift+B] Breach: Inject [INTACT]".to_string()
             }
         }
-        (DevPaletteAction::ToggleBreach, None) => "[B] Breach: Inject / Seal".to_string(),
+        (DevPaletteAction::ToggleBreach, None) => "[Shift+B] Breach: Inject / Seal".to_string(),
         (DevPaletteAction::ToggleFire, Some(t)) => {
             if !t.kind.is_pressurized() {
-                "[F] Fire (Floor/Door only)".to_string()
+                "[Shift+F] Fire (Floor/Door only)".to_string()
             } else if t.fire_intensity > 0.0 {
-                "[F] Fire: Exting. [BURNING]".to_string()
+                "[Shift+F] Fire: Exting. [BURNING]".to_string()
             } else {
-                "[F] Fire: Ignite [SAFE]".to_string()
+                "[Shift+F] Fire: Ignite [SAFE]".to_string()
             }
         }
-        (DevPaletteAction::ToggleFire, None) => "[F] Fire: Ignite / Exting.".to_string(),
+        (DevPaletteAction::ToggleFire, None) => "[Shift+F] Fire: Ignite / Exting.".to_string(),
         (DevPaletteAction::ToggleConduit, Some(t)) => {
             if !tile_has_conduit(t.kind) {
-                "[P] Conduit (No conduit)".to_string()
+                "[Shift+P] Conduit (No conduit)".to_string()
             } else if t.conduit_intact {
-                "[P] Conduit: Sever [INTACT]".to_string()
+                "[Shift+P] Conduit: Sever [INTACT]".to_string()
             } else {
-                "[P] Conduit: Restore [SEVERED]".to_string()
+                "[Shift+P] Conduit: Restore [SEVERED]".to_string()
             }
         }
-        (DevPaletteAction::ToggleConduit, None) => "[P] Conduit: Sever / Restore".to_string(),
+        (DevPaletteAction::ToggleConduit, None) => "[Shift+P] Conduit: Sever / Restore".to_string(),
         (DevPaletteAction::VentGases, Some(t)) => {
             if !t.kind.is_pressurized() {
-                "[V] Gases (Sealed tile)".to_string()
+                "[Shift+V] Gases (Sealed tile)".to_string()
             } else {
-                "[V] Gases: Vent All (0%)".to_string()
+                "[Shift+V] Gases: Vent All (0%)".to_string()
             }
         }
-        (DevPaletteAction::VentGases, None) => "[V] Gases: Vent All (0%)".to_string(),
-        (DevPaletteAction::ClearHazards, _) => "[X] Clear Tile Hazards".to_string(),
+        (DevPaletteAction::VentGases, None) => "[Shift+V] Gases: Vent All (0%)".to_string(),
+        (DevPaletteAction::ClearHazards, _) => "[Shift+X] Clear Tile Hazards".to_string(),
     }
 }
 
