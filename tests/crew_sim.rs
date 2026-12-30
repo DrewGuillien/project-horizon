@@ -959,6 +959,8 @@ fn species_modifiers_scale_movement_work_firefighting_hazard_damage_and_max_heal
                     max_health_mult: 1.5,
                 },
                 default_traits: vec!["nimble".to_string()],
+                sprite_path: None,
+                portrait_path: None,
             },
         );
     }
@@ -1235,6 +1237,8 @@ fn toxic_gas_damages_susceptible_species_and_scales_with_hazard_damage_mult() {
                     ..CrewStatModifiers::default()
                 },
                 default_traits: Vec::new(),
+                sprite_path: None,
+                portrait_path: None,
             },
         );
     }
@@ -1340,6 +1344,8 @@ fn non_breathing_species_is_immune_to_vacuum_and_consumes_zero_breathable_gas() 
                 respiratory_byproduct: None,
                 modifiers: CrewStatModifiers::default(),
                 default_traits: Vec::new(),
+                sprite_path: None,
+                portrait_path: None,
             },
         );
     }
@@ -1463,6 +1469,8 @@ fn respiratory_byproduct_emits_gas_onto_occupied_tile_while_alive() {
                 }),
                 modifiers: CrewStatModifiers::default(),
                 default_traits: Vec::new(),
+                sprite_path: None,
+                portrait_path: None,
             },
         );
         reg.species.insert(
@@ -1482,6 +1490,8 @@ fn respiratory_byproduct_emits_gas_onto_occupied_tile_while_alive() {
                 }),
                 modifiers: CrewStatModifiers::default(),
                 default_traits: Vec::new(),
+                sprite_path: None,
+                portrait_path: None,
             },
         );
     }
@@ -1715,6 +1725,8 @@ fn find_crew_path_for_species_and_assign_order_detour_around_toxic_gas() {
                 respiratory_byproduct: None,
                 modifiers: CrewStatModifiers::default(),
                 default_traits: Vec::new(),
+                sprite_path: None,
+                portrait_path: None,
             },
         );
     }

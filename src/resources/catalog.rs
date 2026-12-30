@@ -148,6 +148,42 @@ impl fmt::Display for DataLoadError {
 
 impl std::error::Error for DataLoadError {}
 
+/// Explicit interior structural tile sprite paths per manufacturer or hull override (ADR-011).
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct TileSetPaths {
+    #[serde(default)]
+    pub floor: Option<String>,
+    #[serde(default)]
+    pub corridor: Option<String>,
+    #[serde(default)]
+    pub hull_wall: Option<String>,
+    #[serde(default)]
+    pub bulkhead_door_open: Option<String>,
+    #[serde(default)]
+    pub bulkhead_door_closed: Option<String>,
+    #[serde(default)]
+    pub airlock: Option<String>,
+    #[serde(default)]
+    pub hardpoint: Option<String>,
+}
+
+impl TileSetPaths {
+    /// Returns all populated `(field_name, path)` pairs in deterministic order.
+    pub fn populated_paths(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("floor", self.floor.as_deref()),
+            ("corridor", self.corridor.as_deref()),
+            ("hull_wall", self.hull_wall.as_deref()),
+            ("bulkhead_door_open", self.bulkhead_door_open.as_deref()),
+            ("bulkhead_door_closed", self.bulkhead_door_closed.as_deref()),
+            ("airlock", self.airlock.as_deref()),
+            ("hardpoint", self.hardpoint.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(field, path)| path.map(|p| (field, p)))
+    }
+}
+
 /// Corporate or independent manufacturer specification loaded from `manufacturers.ron`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ManufacturerDef {
@@ -159,6 +195,8 @@ pub struct ManufacturerDef {
     pub supported_categories: Vec<SubmoduleCategory>,
     #[serde(default)]
     pub cross_brand_penalty_exempt: bool,
+    #[serde(default)]
+    pub tile_set: Option<TileSetPaths>,
 }
 
 /// Recommended crew capacity metadata for a hull frame.
@@ -208,6 +246,8 @@ pub struct HullDef {
     pub factory_loadout: Vec<FactoryLoadoutEntry>,
     #[serde(default)]
     pub sprite_path: Option<String>,
+    #[serde(default)]
+    pub tile_set: Option<TileSetPaths>,
 }
 
 /// Same-brand synergy bonus parameters for a submodule.
@@ -286,6 +326,10 @@ pub struct SpeciesDef {
     pub modifiers: CrewStatModifiers,
     #[serde(default)]
     pub default_traits: Vec<String>,
+    #[serde(default)]
+    pub sprite_path: Option<String>,
+    #[serde(default)]
+    pub portrait_path: Option<String>,
 }
 
 /// Submodule specification loaded from `submodules.ron`.
@@ -685,6 +729,51 @@ impl DataRegistry {
     pub fn flight_controls(&self) -> &FlightControlConfig {
         &self.flight_controls
     }
+
+    /// Verifies syntax, lowercase `snake_case`, and exact on-disk filename casing/existence
+    /// for every populated sprite, tile-set, and portrait path relative to `root` (ADR-011).
+    pub fn verify_sprite_paths_under(&self, root: &Path) -> Result<(), DataLoadError> {
+        let check_path = |path: &str| -> Result<(), DataLoadError> {
+            validate_sprite_path(path)?;
+            verify_relative_path_casing_under(root, path, true)
+        };
+        for mfg in self.manufacturers.values() {
+            if let Some(tile_set) = &mfg.tile_set {
+                for (_, path) in tile_set.populated_paths() {
+                    check_path(path)?;
+                }
+            }
+        }
+        for hull in self.hulls.values() {
+            if let Some(path) = &hull.sprite_path {
+                check_path(path)?;
+            }
+            if let Some(tile_set) = &hull.tile_set {
+                for (_, path) in tile_set.populated_paths() {
+                    check_path(path)?;
+                }
+            }
+        }
+        for sub in self.submodules.values() {
+            if let Some(path) = &sub.sprite_path {
+                check_path(path)?;
+            }
+        }
+        for species in self.species.values() {
+            if let Some(path) = &species.sprite_path {
+                check_path(path)?;
+            }
+            if let Some(path) = &species.portrait_path {
+                check_path(path)?;
+            }
+        }
+        for drone in self.drones.values() {
+            if let Some(path) = &drone.sprite_path {
+                check_path(path)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn build_manufacturer_map(
@@ -703,6 +792,9 @@ fn build_manufacturer_map(
                 kind: "manufacturer",
                 id: mfg.id,
             });
+        }
+        if let Some(tile_set) = &mfg.tile_set {
+            validate_tile_set_paths(tile_set)?;
         }
         map.insert(mfg.id.clone(), mfg);
     }
@@ -855,6 +947,12 @@ fn build_and_validate_species(
         }
 
         validate_species_modifiers(&species.id, &species.modifiers)?;
+        if let Some(path) = &species.sprite_path {
+            validate_sprite_path(path)?;
+        }
+        if let Some(path) = &species.portrait_path {
+            validate_sprite_path(path)?;
+        }
         map.insert(species.id.clone(), species);
     }
     Ok(map)
@@ -915,8 +1013,15 @@ fn validate_sprite_path(path: &str) -> Result<(), DataLoadError> {
     if !path.starts_with("assets/sprites/") {
         return Err(DataLoadError::InvalidAssetPath {
             path: path.to_string(),
-            reason: "sprite_path must reside under `assets/sprites/`".to_string(),
+            reason: "sprite path must reside under `assets/sprites/`".to_string(),
         });
+    }
+    Ok(())
+}
+
+fn validate_tile_set_paths(tile_set: &TileSetPaths) -> Result<(), DataLoadError> {
+    for (_, path) in tile_set.populated_paths() {
+        validate_sprite_path(path)?;
     }
     Ok(())
 }
@@ -1202,6 +1307,9 @@ fn build_and_validate_hulls(
         }
         if let Some(path) = &hull.sprite_path {
             validate_sprite_path(path)?;
+        }
+        if let Some(tile_set) = &hull.tile_set {
+            validate_tile_set_paths(tile_set)?;
         }
         validate_hull_grid(&hull, submodules)?;
         map.insert(hull.id.clone(), hull);
@@ -1636,7 +1744,15 @@ fn verify_relative_dir_casing(dir: &str) -> Result<(), DataLoadError> {
 }
 
 fn verify_relative_path_casing(path: &str, expect_file: bool) -> Result<(), DataLoadError> {
-    let mut current = std::path::PathBuf::from(".");
+    verify_relative_path_casing_under(Path::new("."), path, expect_file)
+}
+
+fn verify_relative_path_casing_under(
+    root: &Path,
+    path: &str,
+    expect_file: bool,
+) -> Result<(), DataLoadError> {
+    let mut current = root.to_path_buf();
     let segments: Vec<&str> = path.split('/').collect();
     for (idx, segment) in segments.iter().enumerate() {
         let is_last = idx + 1 == segments.len();
@@ -1667,22 +1783,7 @@ fn verify_relative_path_casing(path: &str, expect_file: bool) -> Result<(), Data
 }
 
 fn verify_registry_sprite_paths(registry: &DataRegistry) -> Result<(), DataLoadError> {
-    for hull in registry.hulls.values() {
-        if let Some(path) = &hull.sprite_path {
-            verify_relative_path_casing(path, true)?;
-        }
-    }
-    for sub in registry.submodules.values() {
-        if let Some(path) = &sub.sprite_path {
-            verify_relative_path_casing(path, true)?;
-        }
-    }
-    for drone in registry.drones.values() {
-        if let Some(path) = &drone.sprite_path {
-            verify_relative_path_casing(path, true)?;
-        }
-    }
-    Ok(())
+    registry.verify_sprite_paths_under(Path::new("."))
 }
 
 fn read_exact_filename(dir: &Path, expected_name: &str) -> Result<String, DataLoadError> {

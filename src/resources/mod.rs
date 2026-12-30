@@ -11,7 +11,7 @@ pub use catalog::{
     BrandSynergy, BreathableGasSpec, CrewRecommendation, DataLoadError, DataRegistry, DroneDef,
     DroneWeaponDef, FactoryLoadoutEntry, FlightControlConfig, GasByproductSpec, GasDef,
     HardpointDef, HullDef, ManufacturerDef, NonMatchingPenalty, SpeciesDef, SubmoduleDef,
-    ToxicGasSpec, validate_asset_path, validate_flight_control_config,
+    TileSetPaths, ToxicGasSpec, validate_asset_path, validate_flight_control_config,
 };
 pub use settings::{
     CursorMode, DisplayMode, PlayerSettings, SETTINGS_APP_DIR, SETTINGS_FILE_NAME,
