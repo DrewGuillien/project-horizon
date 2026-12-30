@@ -4,10 +4,11 @@ use crate::components::{
     DEFAULT_SUBMODULE_MAX_HEAT, PersistentId, ShipHull, ShipInteriorGrid, Submodule,
     SubmoduleCategory, ThermalState,
 };
-use crate::resources::{DataRegistry, SimClock, SubmoduleDef};
+use crate::resources::{DataRegistry, GasDef, SimClock, SubmoduleDef};
 use crate::systems::atmosphere::{
     AtmosphereFireConfig, compute_sim_substeps, for_each_cardinal_neighbor, is_tile_permeable,
-    sanitize_nonneg, sanitize_pct, step_atmosphere_and_fire, valid_grid_dimensions,
+    sanitize_nonneg, sanitize_pct, step_atmosphere_and_fire, tile_oxidizer_pct,
+    valid_grid_dimensions,
 };
 use bevy::prelude::*;
 use std::collections::{HashMap, VecDeque};
@@ -374,6 +375,11 @@ pub fn apply_submodule_heat_impulse(sub: &mut Submodule, impulse: f32) {
 }
 
 /// Advances one deterministic thermal load & passive dissipation substep for `sub` (`ADR-007`).
+///
+/// Overheat ignition checks total concentration of gases flagged `supports_combustion` in `gas_defs`
+/// (falling back to `"oxygen"` when `gas_defs` is `None`) against
+/// `config.fire_combustion_min_o2_pct` (`ADR-004`).
+#[allow(clippy::too_many_arguments)]
 pub fn step_submodule_thermal(
     sub: &mut Submodule,
     grid: &mut ShipInteriorGrid,
@@ -381,6 +387,8 @@ pub fn step_submodule_thermal(
     heat_mult: f32,
     is_generating: bool,
     dt_secs: f32,
+    config: &AtmosphereFireConfig,
+    gas_defs: Option<&HashMap<String, GasDef>>,
 ) {
     if !dt_secs.is_finite() || dt_secs <= 0.0 {
         return;
@@ -422,6 +430,7 @@ pub fn step_submodule_thermal(
     }
 
     if sub.thermal.overheated && valid_grid_dimensions(grid).is_some() {
+        let min_oxidizer = sanitize_pct(config.fire_combustion_min_o2_pct);
         let start_x = sub.grid_pos.x();
         let start_y = sub.grid_pos.y();
         let end_x = start_x.saturating_add(sub.footprint.width).min(grid.width);
@@ -432,7 +441,7 @@ pub fn step_submodule_thermal(
             for tx in start_x..end_x {
                 if let Some(tile) = grid.get_mut(tx, ty)
                     && is_tile_permeable(tile)
-                    && tile.gas_pct("oxygen") >= 15.0
+                    && tile_oxidizer_pct(tile, gas_defs) >= min_oxidizer
                 {
                     let next_fire =
                         tile.fire_intensity + OVERHEAT_FIRE_IGNITION_RATE_PER_SEC * dt_secs;

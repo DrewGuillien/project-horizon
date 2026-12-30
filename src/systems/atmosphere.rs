@@ -323,11 +323,33 @@ fn vent_breaches(
 }
 
 #[inline]
-fn gas_supports_combustion(gas_id: &str, gas_defs: Option<&HashMap<String, GasDef>>) -> bool {
+pub(crate) fn gas_supports_combustion(
+    gas_id: &str,
+    gas_defs: Option<&HashMap<String, GasDef>>,
+) -> bool {
     match gas_defs {
         Some(defs) => defs.get(gas_id).is_some_and(|def| def.supports_combustion),
         None => gas_id == "oxygen",
     }
+}
+
+/// Returns the total concentration (`%`) of all gases on `tile` that support combustion,
+/// summing in deterministic sorted key order (falling back to `"oxygen"` when `gas_defs` is `None`).
+pub(crate) fn tile_oxidizer_pct(
+    tile: &ShipTile,
+    gas_defs: Option<&HashMap<String, GasDef>>,
+) -> f32 {
+    let mut entries: Vec<(&str, f32)> = tile
+        .gases
+        .keys()
+        .filter(|gas_id| gas_supports_combustion(gas_id, gas_defs))
+        .filter_map(|gas_id| {
+            let pct = tile.gas_pct(gas_id);
+            (pct > 0.0).then_some((gas_id.as_str(), pct))
+        })
+        .collect();
+    entries.sort_by_key(|(gas_id, _)| *gas_id);
+    entries.into_iter().map(|(_, pct)| pct).sum()
 }
 
 fn consume_combustible_gases(
