@@ -56,6 +56,15 @@ pub const SELECT_ORDER_BRACKET_THICKNESS: f32 = 2.2;
 pub const HOVER_RING_DIAMETER: f32 = 31.0;
 pub const HOVER_NAMEPLATE_OFFSET_Y: f32 = 24.0;
 pub const HOVER_NAMEPLATE_HEIGHT: f32 = 14.5;
+pub const MAX_NAMEPLATE_CHARS: usize = 25;
+
+/// `1280×720` layout budget constants for the bottom-left Selected Crew Dossier (`CrewStatusHudRoot`).
+/// Keeps `right = 368px` (`8px` gap to `TacticalCombatHudRoot` wrapper at `376px`) and worst-case
+/// height `<= 200px` (`>= 8px` clearance below expanded `PowerPanelRoot` bottom at `~500px`).
+pub const DOSSIER_LEFT_PX: f32 = 12.0;
+pub const DOSSIER_BOTTOM_PX: f32 = 12.0;
+pub const DOSSIER_WIDTH_PX: f32 = 356.0;
+pub const DOSSIER_MAX_HEIGHT_BUDGET_PX: f32 = 200.0;
 
 /// Okabe-Ito colorblind-safe colors for crew departments and order markers.
 pub mod crew_palette {
@@ -344,12 +353,17 @@ pub fn crew_selection_visual_spec(order_mode: bool) -> CrewSelectionVisualSpec {
     }
 }
 
-/// Formats the concise world-space hover nameplate label shown above a hovered crew token.
+/// Formats the concise world-space hover nameplate label shown above a hovered crew token,
+/// ellipsizing names longer than `MAX_NAMEPLATE_CHARS` characters.
 pub fn format_crew_hover_nameplate(member: &CrewMember) -> String {
     let trimmed = member.name.trim();
     if trimmed.is_empty() {
         let (dept_tag, _, _) = department_badge(member.department);
-        format!("[{dept_tag}] Crew")
+        return format!("[{dept_tag}] Crew");
+    }
+    if trimmed.chars().count() > MAX_NAMEPLATE_CHARS {
+        let prefix: String = trimmed.chars().take(MAX_NAMEPLATE_CHARS - 3).collect();
+        format!("{prefix}...")
     } else {
         trimmed.to_string()
     }
@@ -2134,7 +2148,17 @@ pub struct CrewDossierQueries<'w, 's> {
     action_buttons: Query<'w, 's, CrewDossierActionButtonItem, Without<CrewDossierStyle>>,
 }
 
-/// Spawns the bottom-left Selected Crew Dossier HUD card on `Startup`.
+/// Spawns the compact bottom-left Selected Crew Dossier HUD card on `Startup`.
+///
+/// `1280×720` pixel budget (`left: 12`, `bottom: 12`, `width: 356`, `right: 368 < 376`):
+/// - Outer border `4px` + vertical padding `12px` + `5` gaps × `3px` = `31px`
+/// - Row 1 (Header + `[X]`): `~17px`
+/// - Row 2 (Portrait `48×54` + Badge chips + 2-line Stats): `~54px`
+/// - Row 3 (Health bar): `6px`
+/// - Row 4 (Tenure + Status side-by-side 1-line slots): `~19px`
+/// - Row 5 (Order 1-line readout): `~14px`
+/// - Row 6 (Action row `[M] / [H] / Clear`): `~22px`
+/// - Total computed height: `~163px` (`<= 200px`, leaving `>= 45px` below expanded `PowerPanelRoot`).
 pub fn spawn_crew_status_hud_system(
     mut commands: Commands,
     existing: Query<(), With<CrewStatusHudRoot>>,
@@ -2153,14 +2177,14 @@ pub fn spawn_crew_status_hud_system(
             FocusPolicy::Block,
             Node {
                 position_type: PositionType::Absolute,
-                bottom: Val::Px(12.0),
-                left: Val::Px(12.0),
-                width: Val::Px(378.0),
+                bottom: Val::Px(DOSSIER_BOTTOM_PX),
+                left: Val::Px(DOSSIER_LEFT_PX),
+                width: Val::Px(DOSSIER_WIDTH_PX),
                 max_width: Val::Vw(92.0),
                 display: Display::None,
                 flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(6.0),
-                padding: UiRect::all(Val::Px(10.0)),
+                row_gap: Val::Px(3.0),
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(6.0)),
                 border: UiRect::all(Val::Px(2.0)),
                 border_radius: BorderRadius::all(Val::Px(6.0)),
                 ..default()
@@ -2169,12 +2193,12 @@ pub fn spawn_crew_status_hud_system(
             BorderColor::all(hud_palette::PANEL_BORDER),
         ))
         .with_children(|root| {
-            // Top bar: Dossier header + [X] Deselect button.
+            // Row 1: Dossier header + [X] Deselect button.
             root.spawn(Node {
                 flex_direction: FlexDirection::Row,
                 justify_content: JustifyContent::SpaceBetween,
                 align_items: AlignItems::Center,
-                column_gap: Val::Px(8.0),
+                column_gap: Val::Px(6.0),
                 ..default()
             })
             .with_children(|header| {
@@ -2183,7 +2207,7 @@ pub fn spawn_crew_status_hud_system(
                     CrewDossierText::Header,
                     Text::new("[CREW] None Selected"),
                     TextFont {
-                        font_size: FontSize::Px(14.0),
+                        font_size: FontSize::Px(12.5),
                         weight: FontWeight::BOLD,
                         ..default()
                     },
@@ -2197,9 +2221,9 @@ pub fn spawn_crew_status_hud_system(
                         CrewDeselectButton,
                         CrewDossierActionButton::Deselect,
                         Node {
-                            padding: UiRect::axes(Val::Px(7.0), Val::Px(2.0)),
+                            padding: UiRect::axes(Val::Px(5.0), Val::Px(1.0)),
                             border: UiRect::all(Val::Px(1.0)),
-                            border_radius: BorderRadius::all(Val::Px(4.0)),
+                            border_radius: BorderRadius::all(Val::Px(3.0)),
                             ..default()
                         },
                         BackgroundColor(hud_palette::BTN_IDLE_BG),
@@ -2216,7 +2240,7 @@ pub fn spawn_crew_status_hud_system(
                         btn.spawn((
                             Text::new("[X]"),
                             TextFont {
-                                font_size: FontSize::Px(12.0),
+                                font_size: FontSize::Px(10.0),
                                 weight: FontWeight::BOLD,
                                 ..default()
                             },
@@ -2225,11 +2249,11 @@ pub fn spawn_crew_status_hud_system(
                     });
             });
 
-            // Portrait + Identity / Badges / Stats row.
+            // Row 2: Compact Portrait + Identity / Badges / 2-line Stats row.
             root.spawn(Node {
                 flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Stretch,
-                column_gap: Val::Px(10.0),
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(8.0),
                 ..default()
             })
             .with_children(|body| {
@@ -2238,15 +2262,15 @@ pub fn spawn_crew_status_hud_system(
                     CrewHudPortraitBox,
                     CrewDossierStyle::PortraitBox,
                     Node {
-                        width: Val::Px(68.0),
-                        min_width: Val::Px(68.0),
-                        height: Val::Px(76.0),
+                        width: Val::Px(48.0),
+                        min_width: Val::Px(48.0),
+                        height: Val::Px(54.0),
                         flex_direction: FlexDirection::Column,
                         justify_content: JustifyContent::FlexEnd,
                         align_items: AlignItems::Center,
-                        padding: UiRect::all(Val::Px(4.0)),
+                        padding: UiRect::all(Val::Px(2.0)),
                         border: UiRect::all(Val::Px(1.5)),
-                        border_radius: BorderRadius::all(Val::Px(5.0)),
+                        border_radius: BorderRadius::all(Val::Px(4.0)),
                         overflow: Overflow::clip(),
                         ..default()
                     },
@@ -2259,11 +2283,11 @@ pub fn spawn_crew_status_hud_system(
                         .spawn((
                             CrewDossierStyle::PortraitHead,
                             Node {
-                                width: Val::Px(22.0),
-                                height: Val::Px(22.0),
-                                margin: UiRect::bottom(Val::Px(2.0)),
+                                width: Val::Px(16.0),
+                                height: Val::Px(16.0),
+                                margin: UiRect::bottom(Val::Px(1.0)),
                                 border: UiRect::all(Val::Px(1.0)),
-                                border_radius: BorderRadius::all(Val::Px(11.0)),
+                                border_radius: BorderRadius::all(Val::Px(8.0)),
                                 justify_content: JustifyContent::Center,
                                 align_items: AlignItems::Center,
                                 ..default()
@@ -2275,9 +2299,9 @@ pub fn spawn_crew_status_hud_system(
                             // Visor strip.
                             head.spawn((
                                 Node {
-                                    width: Val::Px(12.0),
-                                    height: Val::Px(4.0),
-                                    border_radius: BorderRadius::all(Val::Px(2.0)),
+                                    width: Val::Px(9.0),
+                                    height: Val::Px(3.0),
+                                    border_radius: BorderRadius::all(Val::Px(1.5)),
                                     ..default()
                                 },
                                 BackgroundColor(crew_palette::VISOR_LIGHT),
@@ -2289,14 +2313,14 @@ pub fn spawn_crew_status_hud_system(
                         .spawn((
                             CrewDossierStyle::PortraitTorso,
                             Node {
-                                width: Val::Px(42.0),
-                                height: Val::Px(22.0),
+                                width: Val::Px(32.0),
+                                height: Val::Px(16.0),
                                 border: UiRect::all(Val::Px(1.0)),
                                 border_radius: BorderRadius::new(
-                                    Val::Px(10.0),
-                                    Val::Px(10.0),
-                                    Val::Px(3.0),
-                                    Val::Px(3.0),
+                                    Val::Px(8.0),
+                                    Val::Px(8.0),
+                                    Val::Px(2.0),
+                                    Val::Px(2.0),
                                 ),
                                 justify_content: JustifyContent::Center,
                                 align_items: AlignItems::Center,
@@ -2309,8 +2333,8 @@ pub fn spawn_crew_status_hud_system(
                             torso.spawn((
                                 CrewDossierStyle::PortraitAccent,
                                 Node {
-                                    width: Val::Px(28.0),
-                                    height: Val::Px(8.0),
+                                    width: Val::Px(20.0),
+                                    height: Val::Px(6.0),
                                     border: UiRect::all(Val::Px(1.0)),
                                     border_radius: BorderRadius::all(Val::Px(2.0)),
                                     ..default()
@@ -2325,13 +2349,13 @@ pub fn spawn_crew_status_hud_system(
                         CrewDossierText::PortraitSpeciesTag,
                         Text::new("HUM"),
                         TextFont {
-                            font_size: FontSize::Px(9.0),
+                            font_size: FontSize::Px(8.0),
                             weight: FontWeight::BOLD,
                             ..default()
                         },
                         TextColor(hud_palette::TEXT_MUTED),
                         Node {
-                            margin: UiRect::top(Val::Px(3.0)),
+                            margin: UiRect::top(Val::Px(1.0)),
                             ..default()
                         },
                     ));
@@ -2342,9 +2366,9 @@ pub fn spawn_crew_status_hud_system(
                             CrewDossierNode::PortraitDownedOverlay,
                             Node {
                                 position_type: PositionType::Absolute,
-                                top: Val::Px(4.0),
-                                left: Val::Px(4.0),
-                                right: Val::Px(4.0),
+                                top: Val::Px(2.0),
+                                left: Val::Px(2.0),
+                                right: Val::Px(2.0),
                                 display: Display::None,
                                 justify_content: JustifyContent::Center,
                                 padding: UiRect::vertical(Val::Px(1.0)),
@@ -2358,7 +2382,7 @@ pub fn spawn_crew_status_hud_system(
                                 CrewDossierText::PortraitDownedTag,
                                 Text::new("DOWN"),
                                 TextFont {
-                                    font_size: FontSize::Px(8.5),
+                                    font_size: FontSize::Px(7.5),
                                     weight: FontWeight::BOLD,
                                     ..default()
                                 },
@@ -2367,11 +2391,11 @@ pub fn spawn_crew_status_hud_system(
                         });
                 });
 
-                // Right column: non-color-only badge chips + identity/health/exertion telemetry.
+                // Right column: non-color-only badge chips + compact 2-line telemetry.
                 body.spawn(Node {
                     flex_grow: 1.0,
                     flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(4.0),
+                    row_gap: Val::Px(2.0),
                     min_width: Val::Px(0.0),
                     ..default()
                 })
@@ -2381,7 +2405,7 @@ pub fn spawn_crew_status_hud_system(
                         flex_direction: FlexDirection::Row,
                         flex_wrap: FlexWrap::Wrap,
                         column_gap: Val::Px(4.0),
-                        row_gap: Val::Px(4.0),
+                        row_gap: Val::Px(2.0),
                         ..default()
                     })
                     .with_children(|badges| {
@@ -2390,7 +2414,7 @@ pub fn spawn_crew_status_hud_system(
                                 CrewHudSpeciesBadge,
                                 CrewDossierStyle::SpeciesBadge,
                                 Node {
-                                    padding: UiRect::axes(Val::Px(5.0), Val::Px(2.0)),
+                                    padding: UiRect::axes(Val::Px(4.0), Val::Px(1.0)),
                                     border: UiRect::all(Val::Px(1.0)),
                                     border_radius: BorderRadius::all(Val::Px(3.0)),
                                     ..default()
@@ -2403,7 +2427,7 @@ pub fn spawn_crew_status_hud_system(
                                     CrewDossierText::SpeciesBadge,
                                     Text::new("[HUM] Human"),
                                     TextFont {
-                                        font_size: FontSize::Px(10.0),
+                                        font_size: FontSize::Px(9.5),
                                         weight: FontWeight::SEMIBOLD,
                                         ..default()
                                     },
@@ -2416,7 +2440,7 @@ pub fn spawn_crew_status_hud_system(
                                 CrewHudRankBadge,
                                 CrewDossierStyle::RankBadge,
                                 Node {
-                                    padding: UiRect::axes(Val::Px(5.0), Val::Px(2.0)),
+                                    padding: UiRect::axes(Val::Px(4.0), Val::Px(1.0)),
                                     border: UiRect::all(Val::Px(1.0)),
                                     border_radius: BorderRadius::all(Val::Px(3.0)),
                                     ..default()
@@ -2429,7 +2453,7 @@ pub fn spawn_crew_status_hud_system(
                                     CrewDossierText::RankBadge,
                                     Text::new("[*] JR"),
                                     TextFont {
-                                        font_size: FontSize::Px(10.0),
+                                        font_size: FontSize::Px(9.5),
                                         weight: FontWeight::BOLD,
                                         ..default()
                                     },
@@ -2442,7 +2466,7 @@ pub fn spawn_crew_status_hud_system(
                                 CrewHudDeptBadge,
                                 CrewDossierStyle::DeptBadge,
                                 Node {
-                                    padding: UiRect::axes(Val::Px(5.0), Val::Px(2.0)),
+                                    padding: UiRect::axes(Val::Px(4.0), Val::Px(1.0)),
                                     border: UiRect::all(Val::Px(1.0)),
                                     border_radius: BorderRadius::all(Val::Px(3.0)),
                                     ..default()
@@ -2455,7 +2479,7 @@ pub fn spawn_crew_status_hud_system(
                                     CrewDossierText::DeptBadge,
                                     Text::new("[>] HLM"),
                                     TextFont {
-                                        font_size: FontSize::Px(10.0),
+                                        font_size: FontSize::Px(9.5),
                                         weight: FontWeight::BOLD,
                                         ..default()
                                     },
@@ -2464,13 +2488,13 @@ pub fn spawn_crew_status_hud_system(
                             });
                     });
 
-                    // Species, Department, Health (`hp / max_hp`), and Exertion summary.
+                    // Compact 2-line Species, Department, Exertion, and Health (`hp / max_hp`) summary.
                     info.spawn((
                         CrewHudStatsText,
                         CrewDossierText::Stats,
-                        Text::new("Dept: - | Health: -\nExertion: -"),
+                        Text::new("Human | Dept: - | Idle\nHP: - / -"),
                         TextFont {
-                            font_size: FontSize::Px(11.5),
+                            font_size: FontSize::Px(10.5),
                             ..default()
                         },
                         TextColor(hud_palette::TEXT_PRIMARY),
@@ -2478,11 +2502,11 @@ pub fn spawn_crew_status_hud_system(
                 });
             });
 
-            // Health progress bar.
+            // Row 3: Health progress bar.
             root.spawn((
                 Node {
                     width: Val::Percent(100.0),
-                    height: Val::Px(8.0),
+                    height: Val::Px(6.0),
                     border: UiRect::all(Val::Px(1.0)),
                     border_radius: BorderRadius::all(Val::Px(3.0)),
                     ..default()
@@ -2505,10 +2529,10 @@ pub fn spawn_crew_status_hud_system(
                 ));
             });
 
-            // Extensible Dossier slots (layout placeholders reserved for future tenure/condition tracking).
+            // Row 4: Compact side-by-side extensible slots (1-line placeholders ready for #66).
             root.spawn(Node {
                 flex_direction: FlexDirection::Row,
-                column_gap: Val::Px(6.0),
+                column_gap: Val::Px(5.0),
                 ..default()
             })
             .with_children(|slots| {
@@ -2518,11 +2542,10 @@ pub fn spawn_crew_status_hud_system(
                         Node {
                             flex_grow: 1.0,
                             flex_basis: Val::Px(0.0),
-                            flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(1.0),
-                            padding: UiRect::axes(Val::Px(7.0), Val::Px(4.0)),
+                            padding: UiRect::axes(Val::Px(5.0), Val::Px(2.0)),
                             border: UiRect::all(Val::Px(1.0)),
-                            border_radius: BorderRadius::all(Val::Px(4.0)),
+                            border_radius: BorderRadius::all(Val::Px(3.0)),
+                            overflow: Overflow::clip(),
                             ..default()
                         },
                         BackgroundColor(crew_palette::DOSSIER_SLOT_BG),
@@ -2530,19 +2553,10 @@ pub fn spawn_crew_status_hud_system(
                     ))
                     .with_children(|slot| {
                         slot.spawn((
-                            Text::new("SERVICE TENURE"),
-                            TextFont {
-                                font_size: FontSize::Px(9.0),
-                                weight: FontWeight::BOLD,
-                                ..default()
-                            },
-                            TextColor(hud_palette::TEXT_MUTED),
-                        ));
-                        slot.spawn((
                             CrewDossierText::TenureValue,
-                            Text::new("[--] Pending"),
+                            Text::new("TENURE: [--] Pending"),
                             TextFont {
-                                font_size: FontSize::Px(10.5),
+                                font_size: FontSize::Px(9.5),
                                 ..default()
                             },
                             TextColor(hud_palette::TEXT_MUTED),
@@ -2555,11 +2569,10 @@ pub fn spawn_crew_status_hud_system(
                         Node {
                             flex_grow: 1.0,
                             flex_basis: Val::Px(0.0),
-                            flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(1.0),
-                            padding: UiRect::axes(Val::Px(7.0), Val::Px(4.0)),
+                            padding: UiRect::axes(Val::Px(5.0), Val::Px(2.0)),
                             border: UiRect::all(Val::Px(1.0)),
-                            border_radius: BorderRadius::all(Val::Px(4.0)),
+                            border_radius: BorderRadius::all(Val::Px(3.0)),
+                            overflow: Overflow::clip(),
                             ..default()
                         },
                         BackgroundColor(crew_palette::DOSSIER_SLOT_BG),
@@ -2567,19 +2580,10 @@ pub fn spawn_crew_status_hud_system(
                     ))
                     .with_children(|slot| {
                         slot.spawn((
-                            Text::new("CONDITION & STATUS"),
-                            TextFont {
-                                font_size: FontSize::Px(9.0),
-                                weight: FontWeight::BOLD,
-                                ..default()
-                            },
-                            TextColor(hud_palette::TEXT_MUTED),
-                        ));
-                        slot.spawn((
                             CrewDossierText::ConditionValue,
-                            Text::new("[--] Pending"),
+                            Text::new("STATUS: [OK] Pending"),
                             TextFont {
-                                font_size: FontSize::Px(10.5),
+                                font_size: FontSize::Px(9.5),
                                 ..default()
                             },
                             TextColor(hud_palette::TEXT_MUTED),
@@ -2587,23 +2591,23 @@ pub fn spawn_crew_status_hud_system(
                     });
             });
 
-            // Current order readout.
+            // Row 5: Current order readout (1 line).
             root.spawn((
                 CrewHudOrderText,
                 CrewDossierText::Order,
                 Text::new("Order: [~] Dept Stance (Idle)"),
                 TextFont {
-                    font_size: FontSize::Px(12.5),
+                    font_size: FontSize::Px(10.5),
                     weight: FontWeight::MEDIUM,
                     ..default()
                 },
                 TextColor(Color::srgb(0.94, 0.89, 0.26)),
             ));
 
-            // Action row: Order Mode toggle, Man Station, and Clear Order.
+            // Row 6: Action row (Order Mode toggle, Man Helm, Clear).
             root.spawn(Node {
                 flex_direction: FlexDirection::Row,
-                column_gap: Val::Px(6.0),
+                column_gap: Val::Px(5.0),
                 ..default()
             })
             .with_children(|actions| {
@@ -2615,9 +2619,9 @@ pub fn spawn_crew_status_hud_system(
                         CrewDossierActionButton::OrderMode,
                         Node {
                             flex_grow: 1.0,
-                            padding: UiRect::axes(Val::Px(8.0), Val::Px(5.0)),
+                            padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)),
                             border: UiRect::all(Val::Px(1.0)),
-                            border_radius: BorderRadius::all(Val::Px(4.0)),
+                            border_radius: BorderRadius::all(Val::Px(3.0)),
                             justify_content: JustifyContent::Center,
                             ..default()
                         },
@@ -2638,7 +2642,7 @@ pub fn spawn_crew_status_hud_system(
                             CrewDossierText::OrderMode,
                             Text::new("[M] Order Mode: OFF"),
                             TextFont {
-                                font_size: FontSize::Px(11.5),
+                                font_size: FontSize::Px(10.0),
                                 weight: FontWeight::MEDIUM,
                                 ..default()
                             },
@@ -2653,9 +2657,9 @@ pub fn spawn_crew_status_hud_system(
                         CrewManStationButton,
                         CrewDossierActionButton::ManStation,
                         Node {
-                            padding: UiRect::axes(Val::Px(8.0), Val::Px(5.0)),
+                            padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)),
                             border: UiRect::all(Val::Px(1.0)),
-                            border_radius: BorderRadius::all(Val::Px(4.0)),
+                            border_radius: BorderRadius::all(Val::Px(3.0)),
                             justify_content: JustifyContent::Center,
                             ..default()
                         },
@@ -2692,7 +2696,7 @@ pub fn spawn_crew_status_hud_system(
                         btn.spawn((
                             Text::new("[H] Man Helm"),
                             TextFont {
-                                font_size: FontSize::Px(11.5),
+                                font_size: FontSize::Px(10.0),
                                 weight: FontWeight::MEDIUM,
                                 ..default()
                             },
@@ -2707,9 +2711,9 @@ pub fn spawn_crew_status_hud_system(
                         CrewCancelOrderButton,
                         CrewDossierActionButton::CancelOrder,
                         Node {
-                            padding: UiRect::axes(Val::Px(8.0), Val::Px(5.0)),
+                            padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)),
                             border: UiRect::all(Val::Px(1.0)),
-                            border_radius: BorderRadius::all(Val::Px(4.0)),
+                            border_radius: BorderRadius::all(Val::Px(3.0)),
                             justify_content: JustifyContent::Center,
                             ..default()
                         },
@@ -2732,7 +2736,7 @@ pub fn spawn_crew_status_hud_system(
                         btn.spawn((
                             Text::new("Clear"),
                             TextFont {
-                                font_size: FontSize::Px(11.5),
+                                font_size: FontSize::Px(10.0),
                                 weight: FontWeight::MEDIUM,
                                 ..default()
                             },
@@ -2740,17 +2744,6 @@ pub fn spawn_crew_status_hud_system(
                         ));
                     });
             });
-
-            root.spawn((
-                Text::new(
-                    "R-Click tile/station: Order | M: Order Mode | H: Helm | Esc: Pause/Cancel",
-                ),
-                TextFont {
-                    font_size: FontSize::Px(10.5),
-                    ..default()
-                },
-                TextColor(hud_palette::TEXT_MUTED),
-            ));
         });
 }
 
@@ -2795,9 +2788,8 @@ pub fn sync_crew_status_hud_system(
     let species_chip = format!("[{species_tag}] {species_name}");
     let dept_chip = format!("{dept_glyph} {dept_tag}");
     let stats_str = format!(
-        "Species: {species_chip} | Dept: {dept_glyph} {dept_name}\n\
-         Health: {:.0} / {:.0} | {:.0}% {}\n\
-         Exertion: {exertion_str}",
+        "{species_name} | {dept_name} | {exertion_str}\n\
+         HP: {:.0} / {:.0} | {:.0}% {}",
         health.hp, health.max_hp, health.pct, health.badge
     );
     let order_label = match member.current_order {
@@ -2814,7 +2806,7 @@ pub fn sync_crew_status_hud_system(
     } else {
         "[M] Order Mode: OFF"
     };
-    let condition_str = format!("{} (Details pending)", health.badge);
+    let condition_str = format!("STATUS: {} Pending", health.badge);
     let condition_color = if spec.downed || health.pct < 25.0 {
         crew_palette::HEALTH_CRIT
     } else if health.pct < 60.0 {
@@ -2921,7 +2913,7 @@ pub fn sync_crew_status_hud_system(
                 set_text_if_changed(&mut text, "DOWN");
             }
             CrewDossierText::TenureValue => {
-                set_text_if_changed(&mut text, "[--] Pending");
+                set_text_if_changed(&mut text, "TENURE: [--] Pending");
             }
             CrewDossierText::ConditionValue => {
                 set_text_if_changed(&mut text, &condition_str);

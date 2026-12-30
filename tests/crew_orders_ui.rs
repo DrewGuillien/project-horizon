@@ -15,12 +15,13 @@ use project_horizon::ui::{
     CrewHudHeaderText, CrewHudOrderText, CrewHudPortraitBox, CrewHudRankBadge, CrewHudSpeciesBadge,
     CrewHudStatsText, CrewHudTenureSlot, CrewManStationButton, CrewOrderModeButton,
     CrewOrderModeText, CrewOrderPathSegment, CrewOrderTargetGlyph, CrewSelectionBracket,
-    CrewSelectionRing, CrewSelectionUnderglow, CrewStatusHudRoot, DepartmentBadgeShape,
-    HudInputBlocker, MainCamera, OrderGlyphKind, SelectedCrewState, SpeciesSilhouette, TILE_SIZE,
-    UiPlugin, Z_CREW_BADGE, Z_CREW_NAMEPLATE, Z_CREW_SELECTION, Z_CREW_TOKEN, Z_ORDER_PATH,
-    Z_ORDER_TARGET, compute_nameplate_width, crew_palette, crew_selection_visual_spec,
-    crew_visual_spec, crew_visual_spec_for_species, crew_world_position,
-    format_crew_hover_nameplate, format_crew_status_summary,
+    CrewSelectionRing, CrewSelectionUnderglow, CrewStatusHudRoot, DOSSIER_BOTTOM_PX,
+    DOSSIER_LEFT_PX, DOSSIER_MAX_HEIGHT_BUDGET_PX, DOSSIER_WIDTH_PX, DepartmentBadgeShape,
+    HudInputBlocker, MAX_NAMEPLATE_CHARS, MainCamera, OrderGlyphKind, SelectedCrewState,
+    SpeciesSilhouette, TILE_SIZE, UiPlugin, Z_CREW_BADGE, Z_CREW_NAMEPLATE, Z_CREW_SELECTION,
+    Z_CREW_TOKEN, Z_ORDER_PATH, Z_ORDER_TARGET, compute_nameplate_width, crew_palette,
+    crew_selection_visual_spec, crew_visual_spec, crew_visual_spec_for_species,
+    crew_world_position, format_crew_hover_nameplate, format_crew_status_summary,
     format_crew_status_summary_for_species, grid_to_local_center, order_for_tile,
     order_visual_spec, rank_badge_label, species_silhouette_for_id,
 };
@@ -1195,9 +1196,18 @@ fn inside_tile_selection_brackets_hover_nameplate_and_order_mode_shift() {
         assert!(Z_CREW_NAMEPLATE < 10.0);
     }
 
-    // Nameplate formatting and width clamping.
+    // Nameplate formatting, ellipsizing, and width clamping.
     let member = make_crew_member("Lt. Maya Reyes", Department::Helm, CrewRank::Junior, 100.0);
     assert_eq!(format_crew_hover_nameplate(&member), "Lt. Maya Reyes");
+    let long_member = make_crew_member(
+        "Commander Alexandrina Bartholomew",
+        Department::Helm,
+        CrewRank::SeniorOfficer,
+        100.0,
+    );
+    let truncated = format_crew_hover_nameplate(&long_member);
+    assert_eq!(truncated.chars().count(), MAX_NAMEPLATE_CHARS);
+    assert!(truncated.ends_with("..."));
     assert!(compute_nameplate_width("Lt. Maya Reyes") > 44.0);
     assert!(compute_nameplate_width(&"X".repeat(80)) <= 152.0);
     assert_eq!(rank_badge_label(CrewRank::SeniorOfficer), "[***] SR");
@@ -1401,6 +1411,169 @@ fn inside_tile_selection_brackets_hover_nameplate_and_order_mode_shift() {
     assert_eq!(
         app.world().resource::<SelectedCrewState>().selected,
         Some(crew_entity)
+    );
+
+    // Hover transitions: hover A -> hover B -> unhover -> deselect-while-hovering.
+    let other_crew = {
+        let mut q = app.world_mut().query::<(Entity, &CrewLocation)>();
+        q.iter(app.world())
+            .find_map(|(e, _)| (e != crew_entity).then_some(e))
+            .expect("second starter crew")
+    };
+    let other_world = {
+        let loc = app.world().get::<CrewLocation>(other_crew).unwrap();
+        crew_world_position(loc, &grid, &ship_tf)
+    };
+    // Hover B while A is selected -> B's nameplate visible, A's hidden.
+    move_camera_and_cursor_to_world(&mut app, other_world);
+    app.update();
+    assert_eq!(
+        app.world().resource::<SelectedCrewState>().hovered,
+        Some(other_crew)
+    );
+    {
+        let mut np_q = app
+            .world_mut()
+            .query::<(&CrewHoverNameplate, &Visibility)>();
+        let mut saw_a_hidden = false;
+        let mut saw_b_visible = false;
+        for (n, v) in np_q.iter(app.world()) {
+            if n.crew_entity == crew_entity {
+                assert_eq!(*v, Visibility::Hidden);
+                saw_a_hidden = true;
+            } else if n.crew_entity == other_crew {
+                assert_ne!(*v, Visibility::Hidden);
+                saw_b_visible = true;
+            }
+        }
+        assert!(saw_a_hidden && saw_b_visible);
+    }
+
+    // Move cursor off all crew -> unhovered, B's nameplate hides.
+    move_camera_and_cursor_to_world(&mut app, Vec2::new(1000.0, 1000.0));
+    app.update();
+    assert_eq!(app.world().resource::<SelectedCrewState>().hovered, None);
+    {
+        let mut np_q = app
+            .world_mut()
+            .query::<(&CrewHoverNameplate, &Visibility)>();
+        for (_, v) in np_q.iter(app.world()) {
+            assert_eq!(*v, Visibility::Hidden);
+        }
+    }
+
+    // Deselect A while hovering A -> A's hover nameplate immediately reappears.
+    move_camera_and_cursor_to_world(&mut app, crew_world);
+    app.update();
+    let deselect_btn = app
+        .world_mut()
+        .query_filtered::<Entity, With<CrewDeselectButton>>()
+        .single(app.world())
+        .expect("deselect button");
+    app.world_mut().trigger(Activate {
+        entity: deselect_btn,
+    });
+    app.update();
+    assert_eq!(app.world().resource::<SelectedCrewState>().selected, None);
+    assert_eq!(
+        app.world().resource::<SelectedCrewState>().hovered,
+        Some(crew_entity)
+    );
+    {
+        let mut np_q = app
+            .world_mut()
+            .query::<(&CrewHoverNameplate, &Visibility)>();
+        let (_, v) = np_q
+            .iter(app.world())
+            .find(|(n, _)| n.crew_entity == crew_entity)
+            .unwrap();
+        assert_ne!(*v, Visibility::Hidden);
+    }
+}
+
+#[test]
+fn crew_dossier_fits_1280x720_hud_budget_without_overlapping_combat_or_power_panel() {
+    let mut app = setup_sim_ui_app(true);
+    app.update();
+
+    let (root_node, portrait_node) = {
+        let mut root_q = app
+            .world_mut()
+            .query_filtered::<&Node, With<CrewStatusHudRoot>>();
+        let root_node = root_q.single(app.world()).unwrap().clone();
+        let mut portrait_q = app
+            .world_mut()
+            .query_filtered::<&Node, With<CrewHudPortraitBox>>();
+        let portrait_node = portrait_q.single(app.world()).unwrap().clone();
+        (root_node, portrait_node)
+    };
+
+    // 1. Horizontal clearance against TacticalCombatHudRoot wrapper (left: 376.0).
+    let left = match root_node.left {
+        Val::Px(v) => v,
+        other => panic!("expected Px left on CrewStatusHudRoot, got {other:?}"),
+    };
+    let width = match root_node.width {
+        Val::Px(v) => v,
+        other => panic!("expected Px width on CrewStatusHudRoot, got {other:?}"),
+    };
+    let bottom = match root_node.bottom {
+        Val::Px(v) => v,
+        other => panic!("expected Px bottom on CrewStatusHudRoot, got {other:?}"),
+    };
+    assert_eq!(left, DOSSIER_LEFT_PX);
+    assert_eq!(bottom, DOSSIER_BOTTOM_PX);
+    assert!(
+        width <= DOSSIER_WIDTH_PX,
+        "CrewStatusHudRoot width ({width}) must stay <= {DOSSIER_WIDTH_PX}"
+    );
+    assert!(
+        left + width <= 368.0,
+        "CrewStatusHudRoot right edge ({}) must leave >= 8px gap before TacticalCombatHudRoot wrapper (376px)",
+        left + width
+    );
+
+    // 2. Vertical clearance against expanded PowerPanelRoot (top: 142, ~48px chrome + 310px drawer = ~500px).
+    let portrait_h = match portrait_node.height {
+        Val::Px(v) => v,
+        other => panic!("expected Px height on CrewHudPortraitBox, got {other:?}"),
+    };
+    let border_y = match (root_node.border.top, root_node.border.bottom) {
+        (Val::Px(t), Val::Px(b)) => t + b,
+        _ => panic!("expected Px border on CrewStatusHudRoot"),
+    };
+    let pad_y = match (root_node.padding.top, root_node.padding.bottom) {
+        (Val::Px(t), Val::Px(b)) => t + b,
+        _ => panic!("expected Px padding on CrewStatusHudRoot"),
+    };
+    let row_gap = match root_node.row_gap {
+        Val::Px(g) => g,
+        _ => panic!("expected Px row_gap on CrewStatusHudRoot"),
+    };
+    // Direct children: Header (18) + Portrait row (portrait_h) + Health bar (6)
+    // + 1-line Slots row (19) + Order 1-line (15) + Action row (22) = 6 rows, 5 gaps.
+    let child_count = {
+        let root_entity = app
+            .world_mut()
+            .query_filtered::<Entity, With<CrewStatusHudRoot>>()
+            .single(app.world())
+            .unwrap();
+        app.world().get::<Children>(root_entity).unwrap().len()
+    };
+    assert_eq!(
+        child_count, 6,
+        "Dossier must stay at 6 compact vertical rows"
+    );
+    let estimated_height =
+        border_y + pad_y + row_gap * 5.0 + 18.0 + portrait_h + 6.0 + 19.0 + 15.0 + 22.0;
+    assert!(
+        estimated_height <= DOSSIER_MAX_HEIGHT_BUDGET_PX,
+        "CrewStatusHudRoot estimated height ({estimated_height}px) must stay <= {DOSSIER_MAX_HEIGHT_BUDGET_PX}px"
+    );
+    let dossier_top_at_720 = 720.0 - bottom - estimated_height;
+    assert!(
+        dossier_top_at_720 >= 508.0,
+        "CrewStatusHudRoot top ({dossier_top_at_720}px) must leave >= 8px clearance below expanded PowerPanelRoot (~500px)"
     );
 }
 
