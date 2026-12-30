@@ -367,6 +367,21 @@ impl TileKind {
 /// Default structural integrity used when deserializing legacy `ShipTile` RON without integrity fields.
 pub const DEFAULT_TILE_MAX_INTEGRITY: f32 = 100.0;
 
+/// Maximum persistent Deep Scar severity level (`0` = clean, `1..=3` = drydock required) (`ADR-007`).
+pub const MAX_DEEP_SCAR_LEVEL: u8 = 3;
+
+/// Effective maximum structural integrity multipliers for `deep_scar_level` `0..=3`.
+pub const DEEP_SCAR_INTEGRITY_CAP_MULTS: [f32; 4] = [1.0, 0.85, 0.70, 0.50];
+
+/// Persistent conduit reliability multipliers for `deep_scar_level` `0..=3`.
+pub const DEEP_SCAR_CONDUIT_RELIABILITY_MULTS: [f32; 4] = [1.0, 0.75, 0.50, 0.25];
+
+/// Cumulative `scar_stress` threshold required to advance one `deep_scar_level` (`0->1->2->3`).
+pub const DEEP_SCAR_STRESS_THRESHOLD: f32 = 1.0;
+
+/// Persistent slow atmospheric leak rate (% total gas / s) per unit `deep_scar_level` (`1..=3`).
+pub const DEEP_SCAR_GAS_LEAK_RATE_PER_LEVEL: f32 = 1.0;
+
 fn default_tile_max_integrity() -> f32 {
     DEFAULT_TILE_MAX_INTEGRITY
 }
@@ -395,6 +410,9 @@ pub struct ShipTile {
     pub max_integrity: f32,
     #[serde(default)]
     pub armor: f32,
+    /// Persistent fatigue accumulator toward the next `deep_scar_level` threshold (`ADR-007`).
+    #[serde(default)]
+    pub scar_stress: f32,
 }
 
 impl ShipTile {
@@ -414,7 +432,97 @@ impl ShipTile {
             integrity: max_integrity,
             max_integrity,
             armor: kind.default_armor(),
+            scar_stress: 0.0,
         }
+    }
+
+    /// Returns `deep_scar_level` clamped to `0..=MAX_DEEP_SCAR_LEVEL`.
+    #[inline]
+    pub const fn clamped_deep_scar_level(&self) -> u8 {
+        if self.deep_scar_level > MAX_DEEP_SCAR_LEVEL {
+            MAX_DEEP_SCAR_LEVEL
+        } else {
+            self.deep_scar_level
+        }
+    }
+
+    /// Returns the effective maximum structural integrity after applying persistent Deep Scar caps.
+    #[inline]
+    pub fn effective_max_integrity(&self) -> f32 {
+        let base = if self.max_integrity.is_finite() && self.max_integrity > 0.0 {
+            self.max_integrity
+        } else {
+            0.0
+        };
+        let mult = DEEP_SCAR_INTEGRITY_CAP_MULTS[usize::from(self.clamped_deep_scar_level())];
+        base * mult
+    }
+
+    /// Returns the persistent conduit reliability multiplier (`1.0` clean, degraded by Deep Scars `1..=3`).
+    #[inline]
+    pub fn conduit_reliability(&self) -> f32 {
+        DEEP_SCAR_CONDUIT_RELIABILITY_MULTS[usize::from(self.clamped_deep_scar_level())]
+    }
+
+    /// Increments `deep_scar_level` by `levels` (clamped to `MAX_DEEP_SCAR_LEVEL`),
+    /// never regressing, and clamps `integrity` to the new `effective_max_integrity()`.
+    ///
+    /// Returns `true` if `deep_scar_level` increased.
+    pub fn apply_deep_scar_increment(&mut self, levels: u8) -> bool {
+        let prev = self.clamped_deep_scar_level();
+        let next = prev.saturating_add(levels).min(MAX_DEEP_SCAR_LEVEL);
+        self.deep_scar_level = next;
+        let cap = self.effective_max_integrity();
+        if !self.integrity.is_finite() || self.integrity < 0.0 {
+            self.integrity = 0.0;
+        } else if self.integrity > cap {
+            self.integrity = cap;
+        }
+        next > prev
+    }
+
+    /// Accumulates `delta` structural stress toward the next Deep Scar threshold, advancing
+    /// `deep_scar_level` deterministically (clamped to `MAX_DEEP_SCAR_LEVEL`).
+    ///
+    /// Returns the number of Deep Scar levels gained (`0..=3`).
+    pub fn add_scar_stress(&mut self, delta: f32) -> u8 {
+        let current = self.clamped_deep_scar_level();
+        self.deep_scar_level = current;
+        if current >= MAX_DEEP_SCAR_LEVEL {
+            self.scar_stress = 0.0;
+            let cap = self.effective_max_integrity();
+            if !self.integrity.is_finite() || self.integrity < 0.0 {
+                self.integrity = 0.0;
+            } else if self.integrity > cap {
+                self.integrity = cap;
+            }
+            return 0;
+        }
+        if !delta.is_finite() || delta <= 0.0 {
+            return 0;
+        }
+        let prev_stress = if self.scar_stress.is_finite() && self.scar_stress > 0.0 {
+            self.scar_stress
+        } else {
+            0.0
+        };
+        let mut stress = prev_stress + delta;
+        let mut gained: u8 = 0;
+        while stress >= DEEP_SCAR_STRESS_THRESHOLD
+            && current.saturating_add(gained) < MAX_DEEP_SCAR_LEVEL
+        {
+            stress -= DEEP_SCAR_STRESS_THRESHOLD;
+            gained = gained.saturating_add(1);
+        }
+        if gained > 0 {
+            self.apply_deep_scar_increment(gained);
+        }
+        self.scar_stress = if self.deep_scar_level >= MAX_DEEP_SCAR_LEVEL {
+            0.0
+        } else {
+            stress.clamp(0.0, DEEP_SCAR_STRESS_THRESHOLD)
+        };
+        gained
     }
 
     /// Returns the concentration `[0.0, 100.0]` of `gas_id` on this tile (`0.0` if absent or non-finite).

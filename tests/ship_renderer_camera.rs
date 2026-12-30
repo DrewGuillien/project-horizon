@@ -35,6 +35,7 @@ fn sample_tile(kind: TileKind, door_open: bool) -> ShipTile {
         integrity: kind.default_max_integrity(),
         max_integrity: kind.default_max_integrity(),
         armor: kind.default_armor(),
+        scar_stress: 0.0,
     }
 }
 

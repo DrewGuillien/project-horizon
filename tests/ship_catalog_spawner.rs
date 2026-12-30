@@ -28,6 +28,7 @@ fn bulkhead_door_tile_ron_and_bincode_round_trip() {
         integrity: 72.5,
         max_integrity: 80.0,
         armor: 5.0,
+        scar_stress: 0.0,
     };
     tile.set_gas_pct("oxygen", 98.5);
     tile.set_gas_pct("nitrogen", 1.5);

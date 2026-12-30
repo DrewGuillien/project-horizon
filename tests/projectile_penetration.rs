@@ -331,7 +331,7 @@ fn kinetic_severs_conduits_while_thermal_ignites_fire_respecting_oxidizer() {
     assert_eq!(thm_n2_floor.fire_intensity, 0.0);
     assert_eq!(thm_n2_report.fires_ignited, 0);
 
-    // Deep scars are explicitly out of scope (Issue #57).
+    // A single moderate 28.0-energy hit does not yet cross the Deep Scar threshold.
     for tile in &kin_grid.tiles {
         assert_eq!(tile.deep_scar_level, 0);
     }
@@ -368,11 +368,13 @@ fn penetrating_shot_damages_tile_and_submodule_and_clamps_bounds() {
 
     assert!(report.submodules_damaged.contains(&sub_pid));
     assert!(sub.health >= 0.0 && sub.health < 15.0);
+    assert!(report.scars_inflicted >= 1);
     for tile in &grid.tiles {
         assert!(tile.integrity >= 0.0);
+        assert!(tile.integrity <= tile.effective_max_integrity());
         assert!((0.0..=1.0).contains(&tile.breach_severity));
         assert!((0.0..=100.0).contains(&tile.fire_intensity));
-        assert_eq!(tile.deep_scar_level, 0);
+        assert!(tile.deep_scar_level <= 3);
     }
 }
 

@@ -43,6 +43,9 @@ const THERMAL_FIRE_ENERGY_SCALE: f32 = 1.5;
 const KINETIC_FIRE_ENERGY_SCALE: f32 = 0.25;
 const KINETIC_CONDUIT_SEVER_THRESHOLD: f32 = 4.0;
 const THERMAL_CONDUIT_SEVER_THRESHOLD: f32 = 35.0;
+const DEFAULT_RAYCAST_SCAR_IMPULSE: f32 = 0.35;
+const IMPACT_SCAR_MIN_ENERGY: f32 = 12.0;
+const IMPACT_SCAR_STRESS_SCALE: f32 = 0.04;
 
 const FALLBACK_THRUSTER_SPEC: ThrusterSpec = ThrusterSpec {
     thrust_kn: 400.0,
@@ -1817,6 +1820,7 @@ pub struct PenetrationReport {
     pub breaches_caused: u32,
     pub fires_ignited: u32,
     pub conduits_severed: u32,
+    pub scars_inflicted: u32,
 }
 
 fn slab_intersect_aabb(
@@ -2012,9 +2016,8 @@ pub fn raycast_grid_cells(
     visited
 }
 
-/// Applies exterior-to-interior projectile penetration across `ShipInteriorGrid` tiles and submodules.
-///
-/// Leaves `deep_scar_level` untouched (deferred to Issue #57).
+/// Applies exterior-to-interior projectile penetration across `ShipInteriorGrid` tiles and submodules
+/// using a default `scar_impulse` (`0.35`).
 #[allow(clippy::too_many_arguments)]
 pub fn apply_projectile_interior_raycast(
     ship_pid: PersistentId,
@@ -2024,6 +2027,39 @@ pub fn apply_projectile_interior_raycast(
     world_dir: [f32; 2],
     penetrating_energy: f32,
     armor_penetration: f32,
+    damage_profile: DamageProfile,
+    submodules: &mut [(&PersistentId, &mut Submodule)],
+    gas_defs: Option<&HashMap<String, GasDef>>,
+    min_fire_oxidizer_pct: f32,
+) -> PenetrationReport {
+    apply_projectile_interior_raycast_with_scar(
+        ship_pid,
+        grid,
+        ship_tf,
+        world_impact_point,
+        world_dir,
+        penetrating_energy,
+        armor_penetration,
+        DEFAULT_RAYCAST_SCAR_IMPULSE,
+        damage_profile,
+        submodules,
+        gas_defs,
+        min_fire_oxidizer_pct,
+    )
+}
+
+/// Applies exterior-to-interior projectile penetration across `ShipInteriorGrid` tiles and submodules,
+/// accumulating persistent Deep Scar stress modulated by `post_armor_energy * scar_impulse`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_projectile_interior_raycast_with_scar(
+    ship_pid: PersistentId,
+    grid: &mut ShipInteriorGrid,
+    ship_tf: &SpaceTransform,
+    world_impact_point: [f64; 2],
+    world_dir: [f32; 2],
+    penetrating_energy: f32,
+    armor_penetration: f32,
+    scar_impulse: f32,
     damage_profile: DamageProfile,
     submodules: &mut [(&PersistentId, &mut Submodule)],
     gas_defs: Option<&HashMap<String, GasDef>>,
@@ -2050,6 +2086,7 @@ pub fn apply_projectile_interior_raycast(
     } else {
         0.0
     };
+    let impulse = sanitize_nonneg(scar_impulse);
     let min_ox = sanitize_pct(min_fire_oxidizer_pct);
 
     for pos in cells {
@@ -2118,16 +2155,24 @@ pub fn apply_projectile_interior_raycast(
                 }
             }
 
-            // Conduit severing (amplified for Kinetic).
+            // Conduit severing (amplified for Kinetic and weakened by persistent Deep Scars).
             if tile.kind.supports_conduit() && tile.conduit_intact {
-                let sever_threshold = match damage_profile {
+                let base_threshold = match damage_profile {
                     DamageProfile::Kinetic => KINETIC_CONDUIT_SEVER_THRESHOLD,
                     DamageProfile::Thermal => THERMAL_CONDUIT_SEVER_THRESHOLD,
                 };
+                let sever_threshold = base_threshold * tile.conduit_reliability();
                 if post_armor_energy >= sever_threshold {
                     tile.conduit_intact = false;
                     report.conduits_severed += 1;
                 }
+            }
+
+            // Deep Scar structural stress on heavy penetrating hits modulated by `scar_impulse`.
+            if impulse > 0.0 && post_armor_energy >= IMPACT_SCAR_MIN_ENERGY {
+                let scar_delta = post_armor_energy * impulse * IMPACT_SCAR_STRESS_SCALE;
+                let gained = tile.add_scar_stress(scar_delta);
+                report.scars_inflicted = report.scars_inflicted.saturating_add(u32::from(gained));
             }
 
             // Damage installed submodule on traversed tile.
@@ -2647,7 +2692,7 @@ fn step_projectile_against_targets(
                     .filter(|(_, s, _)| s.ship_id == **ship_pid)
                     .map(|(p, s, _)| (*p, &mut **s))
                     .collect();
-                apply_projectile_interior_raycast(
+                apply_projectile_interior_raycast_with_scar(
                     **ship_pid,
                     grid,
                     s_tf,
@@ -2655,6 +2700,7 @@ fn step_projectile_against_targets(
                     [proj.vx, proj.vy],
                     hull_dmg,
                     proj.armor_penetration,
+                    proj.scar_impulse,
                     proj.damage_profile,
                     &mut ship_subs,
                     gas_defs,
