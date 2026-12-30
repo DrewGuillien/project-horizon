@@ -1088,17 +1088,43 @@ pub fn sanitize_thermal_state(thermal: &mut ThermalState) -> f32 {
     max_heat
 }
 
-/// Adds an instantaneous thermal impulse to `sub.thermal` and triggers overheat if at capacity.
-pub fn apply_submodule_heat_impulse(sub: &mut Submodule, impulse: f32) {
+/// Sanitizes `thermal` and adds an instantaneous heat impulse, latching overheat at `max_heat`.
+pub fn apply_thermal_heat_impulse(thermal: &mut ThermalState, max_heat: f32, impulse: f32) {
+    thermal.max_heat = max_heat;
+    let max_heat = sanitize_thermal_state(thermal);
     if !impulse.is_finite() || impulse <= 0.0 {
         return;
     }
-    let max_heat = sanitize_thermal_state(&mut sub.thermal);
-    sub.thermal.heat += impulse;
-    if sub.thermal.heat >= max_heat {
-        sub.thermal.overheated = true;
-        sub.thermal.heat = max_heat;
+    thermal.heat += impulse;
+    if thermal.heat >= max_heat {
+        thermal.overheated = true;
+        thermal.heat = max_heat;
     }
+}
+
+/// Applies passive thermal dissipation, clamps to `max_heat`, and clears overheat hysteresis.
+pub fn cool_and_clear_thermal_overheat(thermal: &mut ThermalState, max_heat: f32, dt_secs: f32) {
+    if !dt_secs.is_finite() || dt_secs <= 0.0 {
+        return;
+    }
+    thermal.max_heat = max_heat;
+    let max_heat = sanitize_thermal_state(thermal);
+    if thermal.heat > 0.0 {
+        let cooling = (PASSIVE_COOLING_BASE_PER_SEC
+            + PASSIVE_COOLING_PROPORTIONAL_PER_SEC * thermal.heat)
+            * dt_secs;
+        thermal.heat = (thermal.heat - cooling).max(0.0);
+    }
+    thermal.heat = thermal.heat.min(max_heat);
+    if thermal.overheated && thermal.heat <= max_heat * OVERHEAT_CLEAR_RATIO {
+        thermal.overheated = false;
+    }
+}
+
+/// Adds an instantaneous thermal impulse to `sub.thermal` and triggers overheat if at capacity.
+pub fn apply_submodule_heat_impulse(sub: &mut Submodule, impulse: f32) {
+    let max_heat = sub.thermal.max_heat;
+    apply_thermal_heat_impulse(&mut sub.thermal, max_heat, impulse);
 }
 
 /// Advances one deterministic thermal load & passive dissipation substep for `sub` (`ADR-007`).
@@ -1144,17 +1170,7 @@ pub fn step_submodule_thermal(
         }
     }
 
-    if sub.thermal.heat > 0.0 {
-        let cooling = (PASSIVE_COOLING_BASE_PER_SEC
-            + PASSIVE_COOLING_PROPORTIONAL_PER_SEC * sub.thermal.heat)
-            * dt_secs;
-        sub.thermal.heat = (sub.thermal.heat - cooling).max(0.0);
-    }
-    sub.thermal.heat = sub.thermal.heat.min(max_heat);
-
-    if sub.thermal.overheated && sub.thermal.heat <= max_heat * OVERHEAT_CLEAR_RATIO {
-        sub.thermal.overheated = false;
-    }
+    cool_and_clear_thermal_overheat(&mut sub.thermal, max_heat, dt_secs);
 
     if sub.thermal.overheated && valid_grid_dimensions(grid).is_some() {
         let min_oxidizer = sanitize_pct(config.fire_combustion_min_o2_pct);

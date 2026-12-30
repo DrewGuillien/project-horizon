@@ -171,6 +171,7 @@ fn combat_components_ron_bincode_round_trip_and_legacy_defaults() {
         patrol_anchor: [100.0, -50.0],
         patrol_phase_rad: 1.2,
         thermal_heat: 18.5,
+        thermal_overheated: true,
         weapon_states: vec![weapon_state.clone()],
     };
     let thermal = ThermalState {
@@ -250,6 +251,26 @@ fn combat_components_ron_bincode_round_trip_and_legacy_defaults() {
     assert_eq!(decoded_sub.thermal, ThermalState::default());
     assert_eq!(decoded_sub.thermal.max_heat, 100.0);
     assert!(!decoded_sub.thermal.overheated);
+
+    // Legacy TargetDrone RON without `thermal_overheated` uses #[serde(default)] cleanly.
+    let legacy_drone_ron = r#"(
+        drone_def_id: "drone_patrol_turret",
+        display_name: "Legacy Drone",
+        behavior: PatrolTurret,
+        hull_hp: 200.0,
+        max_hull_hp: 320.0,
+        radius: 28.0,
+        max_speed: 95.0,
+        turn_rate_deg_per_sec: 65.0,
+        patrol_anchor: (10.0, 20.0),
+        patrol_phase_rad: 0.5,
+        thermal_heat: 42.0,
+        weapon_states: [],
+    )"#;
+    let decoded_drone: TargetDrone =
+        ron::from_str(legacy_drone_ron).expect("legacy TargetDrone RON");
+    assert_eq!(decoded_drone.thermal_heat, 42.0);
+    assert!(!decoded_drone.thermal_overheated);
 }
 
 #[test]
@@ -1667,4 +1688,269 @@ fn spawn_ship_shield_synergy_matches_non_hull_reactor() {
         "expected synced recharge {expected_recharge}, got {}",
         synced_shields.recharge_per_sec
     );
+}
+
+#[test]
+fn drone_passive_cooling_hysteresis_sanitization_and_pause_safety() {
+    let mut app = setup_sim_app(false, 1);
+    let (drone_ent, _) = spawn_test_drone(&mut app, "drone_stationary_target", [400.0, 0.0], 0.0);
+    let (cool_ent, _) = spawn_test_drone(&mut app, "drone_stationary_target", [700.0, 0.0], 0.0);
+
+    // 1. Over-capacity heat triggers overheat and clamps to max_heat (100.0) while cooling passively.
+    {
+        let mut drone = app.world_mut().get_mut::<TargetDrone>(drone_ent).unwrap();
+        drone.thermal_heat = 100.0;
+        drone.thermal_overheated = false;
+    }
+    app.update();
+    let d_after_1 = app.world().get::<TargetDrone>(drone_ent).unwrap();
+    // One 1/64s substep at heat=100.0 cools by (3.5 + 0.11 * 100.0) / 64 = 14.5 / 64 = 0.2265625.
+    assert!(
+        (d_after_1.thermal_heat - 99.773_44).abs() < 1e-3,
+        "expected heat ~99.77344 after 1 substep, got {}",
+        d_after_1.thermal_heat
+    );
+    assert!(
+        d_after_1.thermal_overheated,
+        "drone at max_heat must enter overheat state"
+    );
+
+    // 2. Excess heat (> 100.0) clamps to <= 100.0 and triggers overheat.
+    {
+        let mut drone = app.world_mut().get_mut::<TargetDrone>(drone_ent).unwrap();
+        drone.thermal_heat = 180.0;
+        drone.thermal_overheated = false;
+    }
+    app.update();
+    let d_clamped = app.world().get::<TargetDrone>(drone_ent).unwrap();
+    assert!(d_clamped.thermal_heat <= 100.0);
+    assert!(d_clamped.thermal_overheated);
+
+    // 3. Hysteresis: stays overheated above 65.0, clears once <= 65.0.
+    {
+        let mut drone = app.world_mut().get_mut::<TargetDrone>(drone_ent).unwrap();
+        drone.thermal_heat = 66.0;
+        drone.thermal_overheated = true;
+    }
+    app.update();
+    let d_still_hot = app.world().get::<TargetDrone>(drone_ent).unwrap();
+    assert!(
+        d_still_hot.thermal_heat > 65.0,
+        "expected heat still > 65.0 after 1 substep from 66.0, got {}",
+        d_still_hot.thermal_heat
+    );
+    assert!(
+        d_still_hot.thermal_overheated,
+        "overheat must remain latched above 65% hysteresis threshold"
+    );
+    for _ in 0..16 {
+        app.update();
+    }
+    let d_cooled = app.world().get::<TargetDrone>(drone_ent).unwrap();
+    assert!(
+        d_cooled.thermal_heat <= 65.0,
+        "expected drone to cool <= 65.0, got {}",
+        d_cooled.thermal_heat
+    );
+    assert!(
+        !d_cooled.thermal_overheated,
+        "overheat must clear at or below 65% hysteresis threshold"
+    );
+
+    // 4. Non-finite and negative heat values sanitize cleanly to 0.0 and clear overheat.
+    for bad_heat in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -15.0] {
+        {
+            let mut drone = app.world_mut().get_mut::<TargetDrone>(cool_ent).unwrap();
+            drone.thermal_heat = bad_heat;
+            drone.thermal_overheated = true;
+        }
+        app.update();
+        let d = app.world().get::<TargetDrone>(cool_ent).unwrap();
+        assert_eq!(
+            d.thermal_heat, 0.0,
+            "bad_heat={bad_heat} must sanitize to 0.0"
+        );
+        assert!(
+            !d.thermal_overheated,
+            "overheat must clear after sanitizing bad_heat={bad_heat}"
+        );
+    }
+
+    // 5. Pause (0x) freezes drone thermal_heat and thermal_overheated completely.
+    app.world_mut().write_message(SetSimClock::SetPaused(true));
+    app.update();
+    {
+        let mut drone = app.world_mut().get_mut::<TargetDrone>(drone_ent).unwrap();
+        drone.thermal_heat = 88.0;
+        drone.thermal_overheated = true;
+    }
+    for _ in 0..32 {
+        app.update();
+    }
+    let d_paused = app.world().get::<TargetDrone>(drone_ent).unwrap();
+    assert_eq!(d_paused.thermal_heat, 88.0);
+    assert!(d_paused.thermal_overheated);
+}
+
+#[test]
+fn drone_overheat_throttles_weapon_cooldown_and_flags_status_and_thermal_hits_clamp() {
+    let mut app = setup_sim_app(false, 1);
+    let (normal_ent, _) = spawn_test_drone(&mut app, "drone_patrol_turret", [1000.0, 0.0], 0.0);
+    let (hot_ent, _) = spawn_test_drone(&mut app, "drone_patrol_turret", [1000.0, 400.0], 0.0);
+
+    // Seed identical cooldown on both drones; only `hot_ent` starts overheated.
+    {
+        let mut normal = app.world_mut().get_mut::<TargetDrone>(normal_ent).unwrap();
+        normal.weapon_states[0].cooldown_remaining = 0.80;
+        normal.thermal_heat = 0.0;
+        normal.thermal_overheated = false;
+    }
+    {
+        let mut hot = app.world_mut().get_mut::<TargetDrone>(hot_ent).unwrap();
+        hot.weapon_states[0].cooldown_remaining = 0.80;
+        hot.thermal_heat = 95.0;
+        hot.thermal_overheated = true;
+    }
+
+    // Run 16 substeps (0.25s) at gunnery_skill=1.0 (reload mult = 1.08):
+    // normal decays by 0.25 * 1.08 = 0.27 -> 0.53; overheated decays at 0.5x -> 0.665.
+    for _ in 0..16 {
+        app.update();
+    }
+    let normal = app.world().get::<TargetDrone>(normal_ent).unwrap();
+    let hot = app.world().get::<TargetDrone>(hot_ent).unwrap();
+    assert!(
+        (normal.weapon_states[0].cooldown_remaining - 0.53).abs() < 1e-3,
+        "expected normal cooldown ~0.53, got {}",
+        normal.weapon_states[0].cooldown_remaining
+    );
+    assert!(
+        (hot.weapon_states[0].cooldown_remaining - 0.665).abs() < 1e-3,
+        "expected throttled cooldown ~0.665, got {}",
+        hot.weapon_states[0].cooldown_remaining
+    );
+    assert!(
+        !normal.weapon_states[0]
+            .status_flags
+            .contains(WeaponStatusFlags::OVERHEATED)
+    );
+    assert!(
+        hot.weapon_states[0]
+            .status_flags
+            .contains(WeaponStatusFlags::OVERHEATED)
+    );
+
+    // Thermal projectile impact clamps heat to 100.0 and triggers overheat (with non-finite ignored).
+    let target_tf = *app.world().get::<SpaceTransform>(normal_ent).unwrap();
+    {
+        let mut id_gen = app.world_mut().resource_mut::<PersistentIdGenerator>();
+        let bad_pid = id_gen.allocate();
+        let hot_pid = id_gen.allocate();
+        app.world_mut().spawn((
+            bad_pid,
+            Projectile {
+                owner_id: PersistentId(999_999),
+                x: target_tf.x - 10.0,
+                y: target_tf.y,
+                vx: 600.0,
+                vy: 0.0,
+                damage: 1.0,
+                heat_impulse: f32::NAN,
+                remaining_range: 100.0,
+                ..Default::default()
+            },
+        ));
+        app.world_mut().spawn((
+            hot_pid,
+            Projectile {
+                owner_id: PersistentId(999_998),
+                x: target_tf.x - 12.0,
+                y: target_tf.y,
+                vx: 600.0,
+                vy: 0.0,
+                damage: 1.0,
+                heat_impulse: 140.0,
+                remaining_range: 100.0,
+                ..Default::default()
+            },
+        ));
+    }
+    app.update();
+    let hit_drone = app.world().get::<TargetDrone>(normal_ent).unwrap();
+    assert!(hit_drone.thermal_heat.is_finite());
+    assert!(hit_drone.thermal_heat <= 100.0);
+    assert!(hit_drone.thermal_heat > 95.0);
+    assert!(hit_drone.thermal_overheated);
+
+    // Verify 0x pause also freezes weapon cooldown decay while overheated.
+    app.world_mut().write_message(SetSimClock::SetPaused(true));
+    app.update();
+    let after_flush = app.world().get::<TargetDrone>(normal_ent).unwrap();
+    let frozen_cd = after_flush.weapon_states[0].cooldown_remaining;
+    let frozen_heat = after_flush.thermal_heat;
+    for _ in 0..16 {
+        app.update();
+    }
+    let after_pause = app.world().get::<TargetDrone>(normal_ent).unwrap();
+    assert_eq!(after_pause.weapon_states[0].cooldown_remaining, frozen_cd);
+    assert_eq!(after_pause.thermal_heat, frozen_heat);
+}
+
+#[test]
+fn drone_weapon_heat_per_shot_accumulates_triggers_overheat_and_is_deterministic_1x_4x_16x() {
+    fn run_scenario(speed_multiplier: u8, ticks: usize) -> (f32, bool, u64, f32, bool) {
+        let mut app = setup_sim_app(false, speed_multiplier);
+        // Customize patrol drone weapon with high heat_per_shot so firing heats and overheats it.
+        {
+            let mut reg = app.world_mut().resource_mut::<DataRegistry>();
+            let patrol = reg.drones.get_mut("drone_patrol_turret").unwrap();
+            patrol.weapons[0].heat_per_shot = 60.0;
+            patrol.weapons[0].cooldown_secs = 0.25;
+            patrol.weapons[0].slew_rate_deg_per_sec = 720.0;
+        }
+        let (_ship_ent, _) = starter_ship(&mut app);
+        let (drone_ent, _) = spawn_test_drone(&mut app, "drone_patrol_turret", [320.0, 0.0], PI);
+
+        for _ in 0..ticks {
+            app.update();
+        }
+        let d = app.world().get::<TargetDrone>(drone_ent).unwrap();
+        (
+            d.thermal_heat,
+            d.thermal_overheated,
+            d.weapon_states[0].shots_fired,
+            d.weapon_states[0].cooldown_remaining,
+            d.weapon_states[0]
+                .status_flags
+                .contains(WeaponStatusFlags::OVERHEATED),
+        )
+    }
+
+    let r1 = run_scenario(1, 64);
+    let r4 = run_scenario(4, 16);
+    let r16 = run_scenario(16, 4);
+
+    assert!(
+        r1.2 >= 2,
+        "expected drone to fire at least 2 shots in 1s, got {r1:?}"
+    );
+    assert!(
+        r1.0 > 50.0,
+        "expected heat_per_shot to accumulate and remain elevated, got {r1:?}"
+    );
+    assert!(
+        r1.1 && r1.4,
+        "expected 2x heat_per_shot (60.0) to trigger overheat and OVERHEATED flag, got {r1:?}"
+    );
+    // Exact deterministic equivalence across 1x, 4x, and 16x.
+    assert!((r1.0 - r4.0).abs() < 1e-4, "r1={r1:?}, r4={r4:?}");
+    assert!((r1.0 - r16.0).abs() < 1e-4, "r1={r1:?}, r16={r16:?}");
+    assert_eq!(r1.1, r4.1);
+    assert_eq!(r1.1, r16.1);
+    assert_eq!(r1.2, r4.2);
+    assert_eq!(r1.2, r16.2);
+    assert!((r1.3 - r4.3).abs() < 1e-4, "r1={r1:?}, r4={r4:?}");
+    assert!((r1.3 - r16.3).abs() < 1e-4, "r1={r1:?}, r16={r16:?}");
+    assert_eq!(r1.4, r4.4);
+    assert_eq!(r1.4, r16.4);
 }

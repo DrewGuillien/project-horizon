@@ -1267,6 +1267,102 @@ fn catalog_loads_and_validates_drones_with_three_distinct_behaviors() {
 }
 
 #[test]
+fn catalog_validates_drone_weapon_heat_per_shot_and_defaults_legacy_ron() {
+    let drone_ron = |heat_field: &str| {
+        format!(
+            r#"[
+        (
+            id: "thermal_test_drone",
+            display_name: "Thermal Test Drone",
+            behavior: PatrolTurret,
+            hull_hp: 200.0,
+            radius: 24.0,
+            max_speed: 60.0,
+            weapons: [
+                (
+                    id: "w_test",
+                    mount_kind: Turret,
+                    weapon_role: AllPurpose,
+                    mount_facing_deg: 0.0,
+                    swivel_arc_deg: 360.0,
+                    slew_rate_deg_per_sec: 90.0,
+                    alignment_tolerance_deg: 8.0,
+                    damage_profile: Thermal,
+                    range: 500.0,
+                    projectile_speed: 500.0,
+                    cooldown_secs: 1.0,
+                    damage: 10.0,
+                    armor_penetration: 0.2,
+                    scar_impulse: 0.1,
+                    shield_penetration_mult: 0.2,
+                    shield_drain_mult: 1.0,
+                    {heat_field}
+                ),
+            ],
+        ),
+    ]"#
+        )
+    };
+
+    // Omitted legacy RON defaults heat_per_shot to 0.0.
+    let legacy = DataRegistry::from_ron_strs_with_drones(
+        VALID_MANUFACTURERS_RON,
+        VALID_HULLS_RON,
+        VALID_SUBMODULES_RON,
+        VALID_GASES_RON,
+        VALID_SPECIES_RON,
+        &drone_ron(""),
+    )
+    .expect("legacy drone weapon omitting heat_per_shot should load");
+    assert_eq!(
+        legacy.drone("thermal_test_drone").unwrap().weapons[0].heat_per_shot,
+        0.0
+    );
+
+    // Explicit 0.0 and positive finite values accepted.
+    for (field, expected) in [
+        ("heat_per_shot: 0.0,", 0.0_f32),
+        ("heat_per_shot: 12.5,", 12.5_f32),
+    ] {
+        let reg = DataRegistry::from_ron_strs_with_drones(
+            VALID_MANUFACTURERS_RON,
+            VALID_HULLS_RON,
+            VALID_SUBMODULES_RON,
+            VALID_GASES_RON,
+            VALID_SPECIES_RON,
+            &drone_ron(field),
+        )
+        .unwrap_or_else(|e| panic!("expected valid `{field}`, got {e}"));
+        assert_eq!(
+            reg.drone("thermal_test_drone").unwrap().weapons[0].heat_per_shot,
+            expected
+        );
+    }
+
+    // Reject negative, NaN, and +/-Inf.
+    for bad_field in [
+        "heat_per_shot: -0.1,",
+        "heat_per_shot: NaN,",
+        "heat_per_shot: inf,",
+        "heat_per_shot: -inf,",
+    ] {
+        let err = DataRegistry::from_ron_strs_with_drones(
+            VALID_MANUFACTURERS_RON,
+            VALID_HULLS_RON,
+            VALID_SUBMODULES_RON,
+            VALID_GASES_RON,
+            VALID_SPECIES_RON,
+            &drone_ron(bad_field),
+        )
+        .expect_err(&format!("expected `{bad_field}` to fail validation"));
+        assert!(
+            matches!(err, DataLoadError::InvalidDroneDefinition { .. }),
+            "expected InvalidDroneDefinition for `{bad_field}`, got {err:?}"
+        );
+    }
+}
+
+#[test]
 fn catalog_rejects_hardpoint_mount_and_slot_mismatches_and_phase2_automation() {
     let mfgs = r#"[
         (

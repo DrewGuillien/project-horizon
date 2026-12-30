@@ -46,11 +46,11 @@ pub use power::{
     OVERHEAT_CLEAR_RATIO, OVERHEAT_FIRE_IGNITION_RATE_PER_SEC, OVERHEAT_THROTTLE_MULT,
     PASSIVE_COOLING_BASE_PER_SEC, PASSIVE_COOLING_PROPORTIONAL_PER_SEC, PowerBudgetSummary,
     PowerFloodFillCache, PowerFloodFillStats, SubmodulePowerState, apply_submodule_heat_impulse,
-    compute_ship_power_reliability, has_powered_bus_adapter,
-    interior_atmosphere_and_life_support_system, power_flood_fill_system, recompute_ship_power,
-    recompute_ship_power_budget, sanitize_thermal_state, step_life_support, step_submodule_thermal,
-    submodule_brand_synergy_multiplier, submodule_power_reliability, submodule_power_state,
-    submodule_thermal_multipliers,
+    apply_thermal_heat_impulse, compute_ship_power_reliability, cool_and_clear_thermal_overheat,
+    has_powered_bus_adapter, interior_atmosphere_and_life_support_system, power_flood_fill_system,
+    recompute_ship_power, recompute_ship_power_budget, sanitize_thermal_state, step_life_support,
+    step_submodule_thermal, submodule_brand_synergy_multiplier, submodule_power_reliability,
+    submodule_power_state, submodule_thermal_multipliers,
 };
 pub use space_physics::{
     PenetrationReport, ShipStationManning, ShipThrustAuthority, SpaceFlightConfig, TILE_WORLD_SIZE,
