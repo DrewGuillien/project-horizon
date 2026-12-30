@@ -45,13 +45,15 @@ pub use power::{
 };
 pub use space_physics::{
     ShipStationManning, ShipThrustAuthority, SpaceFlightConfig, TILE_WORLD_SIZE,
-    apply_shield_and_hull_damage, build_c1_bezier_segments_from_waypoints,
+    apply_shield_and_hull_damage, bezier_curvature_at, bezier_max_curvature,
+    bezier_max_curvature_in_range, build_c1_bezier_segments_from_waypoints,
     compute_intercept_lead_angle_rad, compute_ship_thrust_authority,
-    effective_weapon_swivel_arc_deg, enforce_c1_continuity_on_segments, gunnery_reload_multiplier,
+    effective_weapon_swivel_arc_deg, enforce_c1_continuity_on_segments,
+    enforce_c1_continuity_on_segments_with_options, gunnery_reload_multiplier,
     gunnery_slew_multiplier, hardpoint_world_position, is_crew_stationed_at, is_mannable_station,
-    is_submodule_powered_and_intact, is_tile_on_submodule, piloting_skill_multiplier,
-    resolve_station_manning, slew_turret_angle_deg, space_flight_system, step_shield_arcs,
-    step_ship_space_flight, sync_ship_shield_arcs, wrap_deg_180, wrap_deg_360,
+    is_submodule_powered_and_intact, is_tile_on_submodule, max_turn_speed_for_curvature,
+    piloting_skill_multiplier, resolve_station_manning, slew_turret_angle_deg, space_flight_system,
+    step_shield_arcs, step_ship_space_flight, sync_ship_shield_arcs, wrap_deg_180, wrap_deg_360,
 };
 pub use spawner::{
     STARTER_CREW_COUNT, STARTER_HULL_ID, SpawnDroneError, SpawnShipError,

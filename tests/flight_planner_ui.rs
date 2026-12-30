@@ -10,6 +10,7 @@ use project_horizon::components::{
     ShipInteriorGrid, ShipTile, SpaceTransform, SpaceVelocity, Submodule, SubmoduleCategory,
     TileKind,
 };
+use project_horizon::resources::FlightControlConfig;
 #[cfg(feature = "dev-tools")]
 use project_horizon::systems::DevSwitchShipHullCommand;
 use project_horizon::systems::{
@@ -17,17 +18,23 @@ use project_horizon::systems::{
 };
 use project_horizon::ui::{
     BACKDROP_GRID_SPACING, BACKDROP_STAR_COUNT, BACKDROP_STAR_SPAN, BackdropGridLine, BackdropRoot,
-    BackdropStar, BezierDragTarget, CameraConfig, CameraFollowToggleButton, CameraFollowToggleText,
-    CameraRig, ClearFlightPlanButton, CrewHudOrderText, CrewOrderPathSegment, CrewOrderTargetGlyph,
-    FacingModeToggleButton, FacingModeToggleText, FlightPlannerState, FlightSplineContainer,
-    HelmStationStatusText, HullExteriorSprite, MainCamera, RenderedShipRegistry, SelectedCrewState,
-    SelectedTileState, StationAlertKind, SubmoduleVisualRoot, TILE_SIZE, UiPlugin,
-    VelocityGhostRoot, WaypointSpeedButton, active_trimmed_segments, adjust_waypoint_speed_command,
-    append_waypoint_command, bevy_asset_path, classify_station_alert, crew_world_position,
-    deterministic_star_spec, drag_bezier_handle_command, grid_to_local_center, hull_sprite_size,
-    next_facing_mode, order_for_tile_with_stations, order_visual_spec_with_target,
-    pick_bezier_handle, remove_waypoint_command, snap_grid_origin, speed_pip_count,
-    velocity_ghost_spec, world_to_ship_grid_pos, wrap_backdrop_coord,
+    BackdropStar, BezierDragTarget, BezierHandleVisual, CameraConfig, CameraFollowToggleButton,
+    CameraFollowToggleText, CameraRig, ClearFlightPlanButton, CrewHudOrderText,
+    CrewOrderPathSegment, CrewOrderTargetGlyph, FacingModeToggleButton, FacingModeToggleText,
+    FlightPlannerState, FlightSplineContainer, HelmStationStatusText, HullExteriorSprite,
+    INCOMING_HANDLE_LOCK_RADIUS, INCOMING_HANDLE_LOCK_T, MainCamera, PenPreviewContainer,
+    RenderedShipRegistry, SelectedCrewState, SelectedTileState, StationAlertKind,
+    SubmoduleVisualRoot, TILE_SIZE, UiPlugin, VelocityGhostRoot, WaypointSpeedButton,
+    active_trimmed_segments, adjust_waypoint_speed_command, append_waypoint_command,
+    bevy_asset_path, build_pen_waypoint_command, build_pen_waypoint_command_with_accel,
+    classify_station_alert, compute_pen_preview_spec, compute_pen_preview_spec_with_accel,
+    crew_world_position, deterministic_star_spec, drag_bezier_handle_command,
+    drag_bezier_handle_command_with_lock, grid_to_local_center, hull_sprite_size,
+    incoming_handle_ratio_for_accel, is_incoming_c2_locked, next_facing_mode,
+    order_for_tile_with_stations, order_visual_spec_with_target, pick_bezier_handle,
+    pick_bezier_handle_with_lifecycle, remove_waypoint_command, smooth_incoming_handle_len,
+    snap_grid_origin, speed_pip_count, tail_forward_handle_pos, velocity_ghost_spec,
+    world_to_ship_grid_pos, wrap_backdrop_coord,
 };
 #[cfg(feature = "dev-tools")]
 use project_horizon::ui::{DevHullSwitchButton, DevHullSwitchButtonText, TileTarget};
@@ -98,6 +105,37 @@ fn click_mouse_button(app: &mut App, button: MouseButton) {
         .clear();
 }
 
+fn right_drag_world(app: &mut App, pivot: Vec2, drag_end: Vec2, shift_chain: bool) {
+    if shift_chain {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::ShiftLeft);
+    }
+    move_camera_and_cursor_to_world(app, pivot);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Right);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear_just_pressed(MouseButton::Right);
+    move_camera_and_cursor_to_world(app, drag_end);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .release(MouseButton::Right);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear();
+    if shift_chain {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(KeyCode::ShiftLeft);
+        keys.clear();
+    }
+}
+
 fn setup_paused_sim_ui_app() -> App {
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
@@ -160,17 +198,19 @@ fn pure_bezier_editing_speed_pips_facing_and_velocity_ghost_helpers() {
     project_horizon::systems::apply_set_bezier_flight_plan(&tf, &vel, &mut plan, &cmd2);
     assert_eq!(plan.segments.len(), 2);
 
-    // 3. Pick endpoint and control handles deterministically.
+    // 3. Pick endpoint and forward handle deterministically; hidden backward c2 is non-pickable.
     let wp1 = Vec2::from_array(plan.segments[0].p1);
     assert_eq!(
         pick_bezier_handle(wp1, &plan, 20.0),
         Some(BezierDragTarget::Endpoint(0))
     );
-    let c2_1 = Vec2::from_array(plan.segments[1].c2);
+    let c1_1 = Vec2::from_array(plan.segments[1].c1);
     assert_eq!(
-        pick_bezier_handle(c2_1, &plan, 20.0),
-        Some(BezierDragTarget::Control2(1))
+        pick_bezier_handle(c1_1, &plan, 20.0),
+        Some(BezierDragTarget::Control1(1))
     );
+    let c2_1 = Vec2::from_array(plan.segments[1].c2);
+    assert_eq!(pick_bezier_handle(c2_1, &plan, 20.0), None);
 
     // 4. Drag Control1(0) keeps velocity-tangent C1 entry direction (+Y) while adjusting handle length.
     let drag_cmd = drag_bezier_handle_command(
@@ -881,11 +921,21 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
         .unwrap()
         .tile = helm_sub.grid_pos;
 
-    // Flight planning is always-on with no toggle gate: plot two waypoints outside ship bounds via Right-click while PAUSED.
-    move_camera_and_cursor_to_world(&mut app, Vec2::new(480.0, 160.0));
-    click_mouse_button(&mut app, MouseButton::Right);
-    move_camera_and_cursor_to_world(&mut app, Vec2::new(840.0, -80.0));
-    click_mouse_button(&mut app, MouseButton::Right);
+    // Flight planning is always-on with no toggle gate:
+    // - Right-drag plots a fly-through waypoint (|D - P| = 140 u/s) replacing by default.
+    // - Shift + Right-drag chains a second fly-through waypoint while PAUSED.
+    right_drag_world(
+        &mut app,
+        Vec2::new(480.0, 160.0),
+        Vec2::new(620.0, 160.0),
+        false,
+    );
+    right_drag_world(
+        &mut app,
+        Vec2::new(840.0, -80.0),
+        Vec2::new(980.0, -80.0),
+        true,
+    );
 
     let plan = app
         .world()
@@ -895,10 +945,10 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
     assert_eq!(plan.segments.len(), 2);
     assert!(plan.is_active());
 
-    // Drag control handle c2 of segment 0 while PAUSED and verify live handle update.
-    let orig_c2 = Vec2::from_array(plan.segments[0].c2);
-    let dragged_c2 = orig_c2 + Vec2::new(0.0, 90.0);
-    move_camera_and_cursor_to_world(&mut app, orig_c2);
+    // Drag forward handle c1 of segment 1 while PAUSED and verify live handle update.
+    let orig_c1_1 = Vec2::from_array(plan.segments[1].c1);
+    let dragged_c1_1 = orig_c1_1 + Vec2::new(0.0, 90.0);
+    move_camera_and_cursor_to_world(&mut app, orig_c1_1);
     app.update();
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
@@ -907,7 +957,7 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
         .clear_just_pressed(MouseButton::Left);
-    move_camera_and_cursor_to_world(&mut app, dragged_c2);
+    move_camera_and_cursor_to_world(&mut app, dragged_c1_1);
     app.update();
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
@@ -916,14 +966,14 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
         .clear();
-    let updated_c2 = Vec2::from_array(
+    let updated_c1_1 = Vec2::from_array(
         app.world()
             .get::<BezierFlightPlan>(ship_entity)
             .unwrap()
-            .segments[0]
-            .c2,
+            .segments[1]
+            .c1,
     );
-    assert!((updated_c2 - dragged_c2).length() < 1e-2);
+    assert!((updated_c1_1 - dragged_c1_1).length() < 1e-2);
 
     // Spline container has child meshes for spline, control handles, speed pips, and facing glyph.
     let spline_container = app
@@ -938,6 +988,12 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
     assert!(child_count > 10);
 
     // Adjust speed via WaypointSpeedButton and toggle Facing Mode via HUD button while PAUSED.
+    let speed_before_btn = app
+        .world()
+        .get::<BezierFlightPlan>(ship_entity)
+        .unwrap()
+        .segments[1]
+        .target_speed;
     let spd_plus = app
         .world_mut()
         .query::<(Entity, &WaypointSpeedButton)>()
@@ -950,15 +1006,15 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
         app.world()
             .resource::<FlightPlannerState>()
             .selected_waypoint,
-        Some(0)
+        Some(1)
     );
     assert!(
         (app.world()
             .get::<BezierFlightPlan>(ship_entity)
             .unwrap()
-            .segments[0]
+            .segments[1]
             .target_speed
-            - 160.0)
+            - (speed_before_btn + 25.0))
             .abs()
             < 1e-3
     );
@@ -1043,14 +1099,17 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
 
     let tf_now = *app.world().get::<SpaceTransform>(ship_entity).unwrap();
     let base = Vec2::new(tf_now.x as f32, tf_now.y as f32);
-    for offset in [
+    for (idx, offset) in [
         Vec2::new(600.0, 0.0),
         Vec2::new(1200.0, 0.0),
         Vec2::new(1800.0, 0.0),
         Vec2::new(2400.0, 40.0),
-    ] {
-        move_camera_and_cursor_to_world(&mut app, base + offset);
-        click_mouse_button(&mut app, MouseButton::Right);
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pivot = base + offset;
+        right_drag_world(&mut app, pivot, pivot + Vec2::new(70.0, 0.0), idx > 0);
     }
     assert_eq!(
         app.world()
@@ -1062,7 +1121,7 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
     );
 
     app.world_mut().write_message(SetSimClock::SetSpeed {
-        multiplier: 16,
+        multiplier: 4,
         unpause: true,
     });
     let advance_until_mid_next_seg = |app: &mut App| {
@@ -1083,7 +1142,7 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
     );
 
     // 3a. Multi-frame drag while active_segment > 0 && segment_t > 0.4.
-    // Pick Control2 on the next segment (well outside the moving ship's ShipInteriorGrid bounds).
+    // Pick forward handle Control1 on segment after next (well outside moving ship bounds).
     let plan_before_drag = app
         .world()
         .get::<BezierFlightPlan>(ship_entity)
@@ -1092,26 +1151,26 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
     let start_pos = *app.world().get::<SpaceTransform>(ship_entity).unwrap();
     let trimmed_before_drag = active_trimmed_segments(&plan_before_drag);
     let active_seg_idx = usize::from(plan_before_drag.active_segment);
-    let drag_seg_idx = active_seg_idx + 1;
-    let orig_c2 = Vec2::from_array(plan_before_drag.segments[drag_seg_idx].c2);
-    let drag_mid = orig_c2 + Vec2::new(0.0, 40.0);
-    let drag_end = orig_c2 + Vec2::new(0.0, 80.0);
+    let drag_seg_idx = active_seg_idx + 2;
+    let orig_c1 = Vec2::from_array(plan_before_drag.segments[drag_seg_idx].c1);
+    let drag_mid = orig_c1 + Vec2::new(0.0, 30.0);
+    let drag_end = orig_c1 + Vec2::new(0.0, 60.0);
 
-    move_camera_and_cursor_to_world(&mut app, orig_c2);
+    move_camera_and_cursor_to_world(&mut app, orig_c1);
     app.update();
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
         .press(MouseButton::Left);
     app.update();
-    assert_eq!(
+    assert!(matches!(
         app.world().resource::<FlightPlannerState>().active_drag,
-        Some(BezierDragTarget::Control2(1))
-    );
+        Some(BezierDragTarget::Control1(1 | 2))
+    ));
     assert_eq!(
         app.world()
             .resource::<FlightPlannerState>()
             .selected_waypoint,
-        Some(1)
+        Some(2)
     );
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
@@ -1122,15 +1181,16 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
     app.update();
     assert_eq!(
         app.world().resource::<FlightPlannerState>().active_drag,
-        Some(BezierDragTarget::Control2(1)),
+        Some(BezierDragTarget::Control1(2)),
         "drag must stay locked on frame 2 after active_segment resets to 0"
     );
     move_camera_and_cursor_to_world(&mut app, drag_end);
     app.update();
-    assert_eq!(
+    app.update();
+    assert!(matches!(
         app.world().resource::<FlightPlannerState>().active_drag,
-        Some(BezierDragTarget::Control2(1))
-    );
+        Some(BezierDragTarget::Control1(1 | 2))
+    ));
     app.world_mut()
         .resource_mut::<ButtonInput<MouseButton>>()
         .release(MouseButton::Left);
@@ -1156,7 +1216,15 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
         plan_after_drag.segments[0].p0[0] >= trimmed_before_drag[0].p0[0] - 1.0,
         "trimmed p0 should preserve forward curve progress instead of snapping back"
     );
-    assert!((Vec2::from_array(plan_after_drag.segments[1].c2) - drag_end).length() < 1e-2);
+    let edited_seg = plan_after_drag.segments.last().unwrap();
+    let p_joint = Vec2::from_array(edited_seg.p0);
+    let expected_dir = (drag_end - p_joint).normalize();
+    let actual_dir = (Vec2::from_array(edited_seg.c1) - p_joint).normalize();
+    assert!(
+        actual_dir.dot(expected_dir) > 0.99,
+        "expected Control1 dir {expected_dir:?} from p_joint={p_joint:?}, got {actual_dir:?} (c1={:?}, drag_end={drag_end:?})",
+        edited_seg.c1
+    );
 
     // 3b. Append a waypoint while active_segment >= 1 && segment_t > 0.4.
     assert!(advance_until_mid_next_seg(&mut app));
@@ -1168,8 +1236,13 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
     let trimmed_before_append = active_trimmed_segments(&plan_before_append);
     let pos_before_append = *app.world().get::<SpaceTransform>(ship_entity).unwrap();
 
-    move_camera_and_cursor_to_world(&mut app, base + Vec2::new(2800.0, 90.0));
-    click_mouse_button(&mut app, MouseButton::Right);
+    let append_pivot = base + Vec2::new(2800.0, 90.0);
+    right_drag_world(
+        &mut app,
+        append_pivot,
+        append_pivot + Vec2::new(120.0, 0.0),
+        true,
+    );
 
     let plan_after_append = app
         .world()
@@ -1199,7 +1272,7 @@ fn bezier_planner_ui_edits_while_paused_guards_tile_picking_and_renders_velocity
         .clone();
     let trimmed_before_speed = active_trimmed_segments(&plan_before_speed);
     let pos_before_speed = *app.world().get::<SpaceTransform>(ship_entity).unwrap();
-    let expected_speed = trimmed_before_speed.last().unwrap().target_speed + 20.0;
+    let expected_speed = trimmed_before_speed.last().unwrap().target_speed + 25.0;
     app.world_mut()
         .resource_mut::<FlightPlannerState>()
         .selected_waypoint = Some(trimmed_before_speed.len() - 1);
@@ -1332,4 +1405,504 @@ fn dev_tools_hull_switcher_swaps_between_mule_and_gladius_cleanly() {
         .hull_id
         .clone();
     assert_eq!(switched_back, "aegis_mule_mk1");
+}
+
+#[test]
+fn pen_tool_geometry_flight_controls_and_handle_lifecycle_helpers() {
+    let tf = SpaceTransform {
+        x: 0.0,
+        y: 0.0,
+        rotation: 0.0,
+    };
+    let vel = SpaceVelocity {
+        vx: 100.0,
+        vy: 0.0,
+        angular_vel: 0.0,
+    };
+    let cfg = FlightControlConfig {
+        drag_distance_to_speed_scale: 1.5,
+        drag_deadzone: 18.0,
+        handle_length_scale: 0.8,
+        min_speed: 0.0,
+        max_speed: 300.0,
+        incoming_accel_reference: 65.0,
+        min_incoming_handle_ratio: 0.25,
+        max_incoming_handle_ratio: 1.0,
+        agility_limit_factor: 0.85,
+    };
+    // Verify agility cap: sharp close 90° turn clamps speed lower than a wide sweeping turn,
+    // and heavier (lower-accel) ships clamp lower than nimble ships.
+    let tight_turn = compute_pen_preview_spec_with_accel(
+        &tf,
+        &vel,
+        &BezierFlightPlan::default(),
+        Vec2::new(180.0, 180.0),
+        Vec2::new(180.0, 380.0),
+        false,
+        Some(116.7),
+        None,
+        &cfg,
+    )
+    .expect("tight turn spec");
+    assert!(tight_turn.agility_clamped);
+    let wide_turn = compute_pen_preview_spec_with_accel(
+        &tf,
+        &vel,
+        &BezierFlightPlan::default(),
+        Vec2::new(500.0, 500.0),
+        Vec2::new(500.0, 700.0),
+        false,
+        Some(116.7),
+        None,
+        &cfg,
+    )
+    .expect("wide turn spec");
+    assert!(wide_turn.target_speed > tight_turn.target_speed);
+    let heavy_turn = compute_pen_preview_spec_with_accel(
+        &tf,
+        &vel,
+        &BezierFlightPlan::default(),
+        Vec2::new(500.0, 500.0),
+        Vec2::new(500.0, 700.0),
+        false,
+        Some(80.0),
+        None,
+        &cfg,
+    )
+    .expect("heavy turn spec");
+    assert!(heavy_turn.target_speed < wide_turn.target_speed);
+    assert!(
+        incoming_handle_ratio_for_accel(Some(130.0), &cfg)
+            < incoming_handle_ratio_for_accel(Some(90.0), &cfg)
+    );
+    let mule_ratio = incoming_handle_ratio_for_accel(Some(116.7), &cfg);
+    let accel_spec = compute_pen_preview_spec_with_accel(
+        &tf,
+        &vel,
+        &BezierFlightPlan::default(),
+        Vec2::new(400.0, 100.0),
+        Vec2::new(500.0, 100.0),
+        false,
+        Some(116.7),
+        None,
+        &cfg,
+    )
+    .expect("accel spec");
+    assert!((accel_spec.incoming_ratio - mule_ratio).abs() < 1e-4);
+    let accel_chord = (accel_spec.pivot - Vec2::from_array(accel_spec.segment.p0)).length();
+    let expected_in_len = smooth_incoming_handle_len(accel_chord, 80.0, mule_ratio);
+    assert!(
+        ((accel_spec.pivot - accel_spec.incoming_handle).length() - expected_in_len).abs() < 1e-2
+    );
+    assert!(((accel_spec.outgoing_handle - accel_spec.pivot).length() - 80.0).abs() < 1e-2);
+    // Verify smooth_incoming_handle_len prevents both pinch collapse and backward overshoot.
+    assert!((smooth_incoming_handle_len(800.0, 40.0, 0.56) - 800.0 * 0.38).abs() < 1e-2);
+    assert!((smooth_incoming_handle_len(100.0, 500.0, 0.80) - 100.0 * 0.58).abs() < 1e-2);
+    // Verify TailForward handle resolves for the final fly-through waypoint.
+    let single_seg = BezierFlightPlan {
+        segments: vec![accel_spec.segment],
+        facing_mode: FacingMode::FollowTangent,
+        active_segment: 0,
+        segment_t: 0.0,
+    };
+    let tail_pos = tail_forward_handle_pos(
+        &single_seg,
+        Some((accel_spec.segment.p1, accel_spec.forward_handle_vec)),
+        mule_ratio,
+    );
+    assert_eq!(tail_pos, Some((0, accel_spec.outgoing_handle)));
+    let empty_plan = BezierFlightPlan::default();
+
+    // 1. Within deadzone -> arrival/stop waypoint with target_speed == 0.
+    let stop_spec = compute_pen_preview_spec(
+        &tf,
+        &vel,
+        &empty_plan,
+        Vec2::new(400.0, 0.0),
+        Vec2::new(410.0, 0.0),
+        false,
+        &cfg,
+    )
+    .expect("stop spec");
+    assert!(stop_spec.is_stop);
+    assert_eq!(stop_spec.target_speed, 0.0);
+    assert_eq!(stop_spec.incoming_handle, Vec2::new(400.0, 0.0));
+    assert_eq!(stop_spec.outgoing_handle, Vec2::new(400.0, 0.0));
+    assert!(stop_spec.drag_dir.is_none());
+
+    // 2. Beyond deadzone -> symmetric p2 = P - (D - P)*scale, chained p1 = P + (D - P)*scale, clamped speed.
+    let fly_spec = compute_pen_preview_spec(
+        &tf,
+        &vel,
+        &empty_plan,
+        Vec2::new(400.0, 100.0),
+        Vec2::new(500.0, 100.0),
+        false,
+        &cfg,
+    )
+    .expect("fly spec");
+    assert!(!fly_spec.is_stop);
+    assert!((fly_spec.target_speed - 150.0).abs() < 1e-3);
+    let fly_chord = (fly_spec.pivot - Vec2::from_array(fly_spec.segment.p0)).length();
+    let expected_fly_in = smooth_incoming_handle_len(fly_chord, 80.0, fly_spec.incoming_ratio);
+    assert!(((fly_spec.pivot - fly_spec.incoming_handle).length() - expected_fly_in).abs() < 1e-2);
+    assert!((fly_spec.outgoing_handle - Vec2::new(480.0, 100.0)).length() < 1e-3);
+
+    let clamped_spec = compute_pen_preview_spec(
+        &tf,
+        &vel,
+        &empty_plan,
+        Vec2::new(400.0, 0.0),
+        Vec2::new(900.0, 0.0),
+        false,
+        &cfg,
+    )
+    .expect("clamped spec");
+    assert!((clamped_spec.target_speed - 300.0).abs() < 1e-3);
+
+    // 3. Chaining preserves outgoing handle as next segment's c1.
+    let mut plan = BezierFlightPlan::default();
+    let cmd1 = build_pen_waypoint_command(
+        Entity::PLACEHOLDER,
+        &tf,
+        &vel,
+        &plan,
+        Vec2::new(400.0, 100.0),
+        Vec2::new(500.0, 100.0),
+        false,
+        &cfg,
+        FacingMode::FollowTangent,
+        false,
+    )
+    .expect("cmd1");
+    project_horizon::systems::apply_set_bezier_flight_plan(&tf, &vel, &mut plan, &cmd1);
+    assert_eq!(plan.segments.len(), 1);
+
+    let (cmd2, _) = build_pen_waypoint_command_with_accel(
+        Entity::PLACEHOLDER,
+        &tf,
+        &vel,
+        &plan,
+        Vec2::new(800.0, 260.0),
+        Vec2::new(860.0, 260.0),
+        true,
+        None,
+        Some(fly_spec.forward_handle_vec),
+        &cfg,
+        FacingMode::FollowTangent,
+        false,
+    )
+    .expect("cmd2");
+    project_horizon::systems::apply_set_bezier_flight_plan(&tf, &vel, &mut plan, &cmd2);
+    assert_eq!(plan.segments.len(), 2);
+    assert!(
+        (Vec2::from_array(plan.segments[1].c1) - fly_spec.outgoing_handle).length() < 1e-2,
+        "chained segment c1 must mirror previous Pen-tool forward anchor"
+    );
+
+    // 4. #68: When segment_t > 0.0, Control1(0) is excluded; hidden c2 is always non-pickable.
+    plan.segment_t = 0.25;
+    let c1_0 = Vec2::from_array(plan.segments[0].c1);
+    assert_eq!(
+        pick_bezier_handle_with_lifecycle(c1_0, &plan, 20.0, None, 1.0),
+        None
+    );
+    assert!(
+        drag_bezier_handle_command_with_lock(
+            Entity::PLACEHOLDER,
+            &tf,
+            &vel,
+            &plan,
+            BezierDragTarget::Control1(0),
+            c1_0 + Vec2::new(0.0, 40.0),
+            FacingMode::FollowTangent,
+            false,
+        )
+        .is_none()
+    );
+    let c2_0 = Vec2::from_array(plan.segments[0].c2);
+    assert_eq!(
+        pick_bezier_handle_with_lifecycle(c2_0, &plan, 20.0, None, 1.0),
+        None
+    );
+
+    // 5. #69: Approaching waypoint locks segs[0].c2 against picking & segs[1].c1 mirroring.
+    plan.segment_t = INCOMING_HANDLE_LOCK_T + 0.05;
+    assert!(is_incoming_c2_locked(&plan, &tf));
+    assert_eq!(
+        pick_bezier_handle_with_lifecycle(c2_0, &plan, 20.0, None, 1.0),
+        None
+    );
+
+    let near_tf = SpaceTransform {
+        x: (plan.segments[0].p1[0] - (INCOMING_HANDLE_LOCK_RADIUS - 20.0)) as f64,
+        y: plan.segments[0].p1[1] as f64,
+        rotation: 0.0,
+    };
+    plan.segment_t = 0.2;
+    assert!(is_incoming_c2_locked(&plan, &near_tf));
+
+    let seg0_c2_before = active_trimmed_segments(&plan)[0].c2;
+    let dragged_c1_1 = Vec2::from_array(plan.segments[1].c1) + Vec2::new(0.0, 120.0);
+    let lock_cmd = drag_bezier_handle_command_with_lock(
+        Entity::PLACEHOLDER,
+        &near_tf,
+        &vel,
+        &plan,
+        BezierDragTarget::Control1(1),
+        dragged_c1_1,
+        FacingMode::FollowTangent,
+        true,
+    )
+    .expect("decoupled drag cmd");
+    assert!(lock_cmd.decouple_first_joint);
+    project_horizon::systems::apply_set_bezier_flight_plan(&near_tf, &vel, &mut plan, &lock_cmd);
+    assert!(
+        (Vec2::from_array(plan.segments[0].c2) - Vec2::from_array(seg0_c2_before)).length() < 1e-2,
+        "locked segs[0].c2 must not whip when segs[1].c1 is dragged"
+    );
+    assert!(
+        (Vec2::from_array(plan.segments[1].c1) - dragged_c1_1).length() < 1e-2,
+        "apply_set_bezier_flight_plan must preserve decoupled segs[1].c1"
+    );
+}
+
+#[test]
+fn pen_tool_right_drag_replace_shift_chain_del_clear_and_active_handle_lifecycle() {
+    let mut app = setup_paused_sim_ui_app();
+    let ship_entity = app
+        .world_mut()
+        .query_filtered::<Entity, With<ShipInteriorGrid>>()
+        .single(app.world())
+        .unwrap();
+
+    // 1. Quick Right-click within deadzone plots an arrival/stop waypoint (target_speed == 0).
+    move_camera_and_cursor_to_world(&mut app, Vec2::new(420.0, 140.0));
+    click_mouse_button(&mut app, MouseButton::Right);
+    let stop_plan = app
+        .world()
+        .get::<BezierFlightPlan>(ship_entity)
+        .unwrap()
+        .clone();
+    assert_eq!(stop_plan.segments.len(), 1);
+    assert_eq!(stop_plan.segments[0].target_speed, 0.0);
+
+    // 2. Right-drag without Shift shows live Pen preview (speed readout & symmetric handles) and replaces route.
+    let pivot1 = Vec2::new(500.0, 0.0);
+    let drag1 = Vec2::new(660.0, 0.0);
+    move_camera_and_cursor_to_world(&mut app, pivot1);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Right);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear_just_pressed(MouseButton::Right);
+    move_camera_and_cursor_to_world(&mut app, drag1);
+    app.update();
+
+    let preview_container = app
+        .world_mut()
+        .query_filtered::<Entity, With<PenPreviewContainer>>()
+        .single(app.world())
+        .unwrap();
+    let preview_children = app
+        .world()
+        .get::<Children>(preview_container)
+        .expect("Pen preview children while Right-dragging");
+    let preview_texts: Vec<String> = preview_children
+        .iter()
+        .filter_map(|child| app.world().get::<Text2d>(child).map(|t| t.0.clone()))
+        .collect();
+    assert!(
+        preview_texts
+            .iter()
+            .any(|t| t.contains("NEW") && t.contains("320")),
+        "expected numeric speed readout (160 * 2.0 = 320 u/s) during Pen preview, got {preview_texts:?}"
+    );
+
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .release(MouseButton::Right);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear();
+    assert!(
+        app.world()
+            .get::<Children>(preview_container)
+            .is_none_or(|c| c.is_empty()),
+        "Pen preview must clear after release"
+    );
+
+    let replaced_plan = app
+        .world()
+        .get::<BezierFlightPlan>(ship_entity)
+        .unwrap()
+        .clone();
+    assert_eq!(replaced_plan.segments.len(), 1);
+    assert!((Vec2::from_array(replaced_plan.segments[0].p1) - pivot1).length() < 1e-2);
+    assert!((replaced_plan.segments[0].target_speed - 320.0).abs() < 1e-2);
+    // Verify incoming buildup handle stays smoothly bounded in [0.38, 0.58] * chord_len
+    // and collinear with forward handle while chaining preserves full forward handle (660, 0).
+    let mule_c2_len = (pivot1 - Vec2::from_array(replaced_plan.segments[0].c2)).length();
+    let seg0_chord = (pivot1 - Vec2::from_array(replaced_plan.segments[0].p0)).length();
+    assert!(
+        mule_c2_len >= seg0_chord * 0.37 && mule_c2_len <= seg0_chord * 0.59,
+        "expected smooth incoming handle in [0.38, 0.58] * {seg0_chord:.1}, got {mule_c2_len:.1}"
+    );
+    assert!((replaced_plan.segments[0].c2[1] - pivot1.y).abs() < 1e-2);
+
+    // 3. Shift + Right-drag chains a second waypoint preserving forward handle mirror.
+    let pivot2 = Vec2::new(980.0, 120.0);
+    let drag2 = Vec2::new(1100.0, 120.0);
+    right_drag_world(&mut app, pivot2, drag2, true);
+    let chained_plan = app
+        .world()
+        .get::<BezierFlightPlan>(ship_entity)
+        .unwrap()
+        .clone();
+    assert_eq!(chained_plan.segments.len(), 2);
+    assert!(
+        (Vec2::from_array(chained_plan.segments[1].c1) - Vec2::new(660.0, 0.0)).length() < 1e-2
+    );
+
+    // 4. Quick Right-click on existing waypoint handle removes that waypoint.
+    move_camera_and_cursor_to_world(&mut app, pivot2);
+    click_mouse_button(&mut app, MouseButton::Right);
+    assert_eq!(
+        app.world()
+            .get::<BezierFlightPlan>(ship_entity)
+            .unwrap()
+            .segments
+            .len(),
+        1
+    );
+
+    // 5. Del and Backspace clear the route while C / Home remain camera recenter.
+    tap_key(&mut app, KeyCode::KeyC);
+    assert!(
+        app.world()
+            .get::<BezierFlightPlan>(ship_entity)
+            .unwrap()
+            .is_active()
+    );
+    tap_key(&mut app, KeyCode::Home);
+    assert!(
+        app.world()
+            .get::<BezierFlightPlan>(ship_entity)
+            .unwrap()
+            .is_active()
+    );
+
+    tap_key(&mut app, KeyCode::Delete);
+    assert!(
+        !app.world()
+            .get::<BezierFlightPlan>(ship_entity)
+            .unwrap()
+            .is_active()
+    );
+
+    right_drag_world(&mut app, pivot1, drag1, false);
+    assert!(
+        app.world()
+            .get::<BezierFlightPlan>(ship_entity)
+            .unwrap()
+            .is_active()
+    );
+    tap_key(&mut app, KeyCode::Backspace);
+    assert!(
+        !app.world()
+            .get::<BezierFlightPlan>(ship_entity)
+            .unwrap()
+            .is_active()
+    );
+
+    // 6. Active-flight handle lifecycle: #68 hides departing p0->c1 & #69 locks/hides incoming c2.
+    right_drag_world(&mut app, pivot1, drag1, false);
+    right_drag_world(&mut app, pivot2, drag2, true);
+
+    {
+        let mut p = app
+            .world_mut()
+            .get_mut::<BezierFlightPlan>(ship_entity)
+            .unwrap();
+        p.segment_t = 0.25;
+    }
+    app.update();
+    let vis_mid: Vec<BezierHandleVisual> = app
+        .world_mut()
+        .query::<&BezierHandleVisual>()
+        .iter(app.world())
+        .copied()
+        .collect();
+    assert!(!vis_mid.contains(&BezierHandleVisual::ArmC1(0)));
+    assert!(!vis_mid.contains(&BezierHandleVisual::HandleC1(0)));
+    // Backward handles (`c2`) remain hidden from the player while operating internally.
+    assert!(!vis_mid.contains(&BezierHandleVisual::ArmC2(0)));
+    assert!(!vis_mid.contains(&BezierHandleVisual::HandleC2(0)));
+
+    // Approach waypoint: lock/hide segs[0].c2 and drag segs[1].c1 without whipping segs[0].c2.
+    let (seg0_c2_trimmed, c1_1_pos) = {
+        let mut p = app
+            .world_mut()
+            .get_mut::<BezierFlightPlan>(ship_entity)
+            .unwrap();
+        p.segment_t = 0.80;
+        let trimmed = active_trimmed_segments(&p);
+        (
+            Vec2::from_array(trimmed[0].c2),
+            Vec2::from_array(trimmed[1].c1),
+        )
+    };
+    app.update();
+    let vis_near: Vec<BezierHandleVisual> = app
+        .world_mut()
+        .query::<&BezierHandleVisual>()
+        .iter(app.world())
+        .copied()
+        .collect();
+    assert!(!vis_near.contains(&BezierHandleVisual::ArmC2(0)));
+    assert!(!vis_near.contains(&BezierHandleVisual::HandleC2(0)));
+    assert!(
+        app.world()
+            .resource::<FlightPlannerState>()
+            .locked_c2_waypoint
+            .is_some()
+    );
+
+    let dragged_c1_1 = c1_1_pos + Vec2::new(40.0, 90.0);
+    move_camera_and_cursor_to_world(&mut app, c1_1_pos);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Left);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear_just_pressed(MouseButton::Left);
+    move_camera_and_cursor_to_world(&mut app, dragged_c1_1);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .release(MouseButton::Left);
+    app.update();
+    app.world_mut()
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .clear();
+
+    let after_plan = app
+        .world()
+        .get::<BezierFlightPlan>(ship_entity)
+        .unwrap()
+        .clone();
+    assert!(
+        (Vec2::from_array(after_plan.segments[0].c2) - seg0_c2_trimmed).length() < 1.0,
+        "locked segs[0].c2 shifted unexpectedly during segs[1].c1 drag"
+    );
+    assert!(
+        (Vec2::from_array(after_plan.segments[1].c1) - dragged_c1_1).length() < 1.0,
+        "segs[1].c1 did not follow drag while segs[0].c2 was locked"
+    );
 }

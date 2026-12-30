@@ -1793,6 +1793,7 @@ fn flight_control_config_validation_accepts_healthy_boundaries_and_rejects_inval
         handle_length_scale: f32::MIN_POSITIVE,
         min_speed: 0.0,
         max_speed: 0.0,
+        ..FlightControlConfig::default()
     };
     assert!(validate_flight_control_config(&boundary).is_ok());
 
