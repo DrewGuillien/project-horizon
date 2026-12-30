@@ -3,9 +3,9 @@
 use crate::components::{
     BASE_CREW_MAX_HEALTH, BezierFlightPlan, CombatTargetState, CrewExertion, CrewLocation,
     CrewMember, CrewOrder, CrewRank, Department, GridPos, HardpointMount, PersistentId, ShieldArcs,
-    ShipHull, ShipInteriorGrid, ShipTile, SkillType, SpaceTransform, SpaceVelocity, Submodule,
-    SubmoduleCategory, TargetDrone, ThermalState, TileKind, WeaponFiringMode, WeaponHardpointState,
-    WeaponStatusFlags,
+    ShipHull, ShipInteriorGrid, ShipPowerPolicy, ShipTile, SkillType, SpaceTransform,
+    SpaceVelocity, Submodule, SubmoduleCategory, TargetDrone, ThermalState, TileKind,
+    WeaponFiringMode, WeaponHardpointState, WeaponStatusFlags,
 };
 use crate::resources::{DataRegistry, PersistentIdGenerator};
 use crate::systems::atmosphere::valid_grid_dimensions;
@@ -220,6 +220,7 @@ pub(crate) fn spawn_ship_with_details(
                 supports_automation: sub_def.supports_automation,
                 hardpoint_id: entry.hardpoint_id.clone(),
                 active: true,
+                power_shed: false,
                 health: 100.0,
                 thermal: ThermalState::default(),
             },
@@ -283,6 +284,7 @@ pub(crate) fn spawn_ship_with_details(
                 hardpoints,
             },
             grid.clone(),
+            ShipPowerPolicy::default(),
             pose,
             SpaceVelocity::default(),
             BezierFlightPlan::default(),

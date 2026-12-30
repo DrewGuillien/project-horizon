@@ -367,6 +367,7 @@ fn hardpoint_mount_and_submodule_ron_and_bincode_round_trip_and_legacy_defaults(
         supports_automation: true,
         hardpoint_id: Some("hp_dorsal_turret".to_string()),
         active: true,
+        power_shed: false,
         health: 95.0,
         thermal: Default::default(),
     };

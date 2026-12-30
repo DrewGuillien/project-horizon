@@ -290,6 +290,7 @@ fn all_tile_kinds_door_states_and_submodules_have_distinct_silhouettes() {
             supports_automation: false,
             hardpoint_id: None,
             active: true,
+            power_shed: false,
             health: 100.0,
             thermal: Default::default(),
         };

@@ -7,8 +7,9 @@
 
 use project_horizon::components::{
     AllowedMountKind, CrewLocation, CrewMember, CrewOrder, CrewRank, Department, GridPos, GridSize,
-    HardpointMount, HardpointSlotType, HullClass, PersistentId, ShipHull, ShipInteriorGrid,
-    ShipTile, SkillType, Submodule, SubmoduleCategory, ThermalState, TileKind,
+    HardpointMount, HardpointSlotType, HullClass, PersistentId, PowerPolicyPreset,
+    PowerPriorityOverride, ShipHull, ShipInteriorGrid, ShipPowerPolicy, ShipTile, SkillType,
+    Submodule, SubmoduleCategory, ThermalState, TileKind,
 };
 use project_horizon::resources::{PersistentIdGenerator, SimClock};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,8 @@ struct ShipSnapshot {
     id_gen: PersistentIdGenerator,
     ship_id: PersistentId,
     hull: ShipHull,
+    #[serde(default)]
+    power_policy: ShipPowerPolicy,
     grid: ShipInteriorGrid,
     submodules: Vec<(PersistentId, Submodule)>,
     crew: Vec<(PersistentId, CrewMember, CrewLocation)>,
@@ -208,6 +211,7 @@ fn build_sample_ship_snapshot() -> ShipSnapshot {
         supports_automation: false,
         hardpoint_id: None,
         active: true,
+        power_shed: false,
         health: 88.5,
         thermal: ThermalState {
             heat: 62.5,
@@ -234,6 +238,7 @@ fn build_sample_ship_snapshot() -> ShipSnapshot {
         supports_automation: true,
         hardpoint_id: None,
         active: true,
+        power_shed: true,
         health: 95.0,
         thermal: ThermalState {
             heat: 18.0,
@@ -286,11 +291,15 @@ fn build_sample_ship_snapshot() -> ShipSnapshot {
         work_progress: 0.0,
     };
 
+    let mut power_policy = ShipPowerPolicy::from_preset(PowerPolicyPreset::Combat);
+    power_policy.set_override(life_support_id, Some(PowerPriorityOverride::Critical));
+
     ShipSnapshot {
         clock,
         id_gen,
         ship_id,
         hull,
+        power_policy,
         grid,
         submodules: vec![(reactor_id, reactor), (life_support_id, life_support)],
         crew: vec![
@@ -368,6 +377,7 @@ fn assert_snapshot_eq(actual: &ShipSnapshot, expected: &ShipSnapshot) {
     assert_eq!(actual.hull.current_hull_hp, expected.hull.current_hull_hp);
     assert_eq!(actual.hull.mass_tons, expected.hull.mass_tons);
     assert_eq!(actual.hull.hardpoints, expected.hull.hardpoints);
+    assert_eq!(actual.power_policy, expected.power_policy);
 
     assert_eq!(actual.grid.width, expected.grid.width);
     assert_eq!(actual.grid.height, expected.grid.height);
@@ -399,6 +409,7 @@ fn assert_snapshot_eq(actual: &ShipSnapshot, expected: &ShipSnapshot) {
         assert_eq!(act_sub.supports_automation, exp_sub.supports_automation);
         assert_eq!(act_sub.hardpoint_id, exp_sub.hardpoint_id);
         assert_eq!(act_sub.active, exp_sub.active);
+        assert_eq!(act_sub.power_shed, exp_sub.power_shed);
         assert_eq!(act_sub.health, exp_sub.health);
         assert_eq!(act_sub.thermal, exp_sub.thermal);
     }
@@ -589,4 +600,37 @@ fn legacy_ship_tile_ron_omitting_integrity_and_armor_defaults_cleanly() {
     assert_eq!(decoded.integrity, 100.0);
     assert_eq!(decoded.max_integrity, 100.0);
     assert_eq!(decoded.armor, 0.0);
+}
+
+#[test]
+fn legacy_ship_power_policy_and_submodule_power_shed_ron_default_cleanly() {
+    let empty_policy: ShipPowerPolicy =
+        ron::from_str("()").expect("deserialize empty ShipPowerPolicy RON");
+    assert_eq!(empty_policy, ShipPowerPolicy::default());
+
+    let preset_only: ShipPowerPolicy =
+        ron::from_str("(preset: Combat,)").expect("deserialize preset-only ShipPowerPolicy RON");
+    assert_eq!(preset_only.preset, PowerPolicyPreset::Combat);
+    assert_eq!(
+        preset_only.category_order,
+        ShipPowerPolicy::default().category_order
+    );
+    assert!(preset_only.submodule_overrides.is_empty());
+
+    let legacy_sub_ron = r#"(
+        def_id: "aegis_lifesupport_s1",
+        display_name: "Legacy Scrubber",
+        manufacturer_id: "aegis_vanguard",
+        category: LifeSupport,
+        ship_id: (1),
+        grid_pos: (4, 1),
+        footprint: (width: 1, height: 1),
+        power_output_mw: 0.0,
+        power_draw_mw: 3.5,
+        active: true,
+    )"#;
+    let decoded_sub: Submodule =
+        ron::from_str(legacy_sub_ron).expect("deserialize legacy Submodule without power_shed");
+    assert!(!decoded_sub.power_shed);
+    assert!(decoded_sub.active);
 }

@@ -1,8 +1,8 @@
 //! Deterministic `FixedUpdate` physical conduit power flood-fill and Life Support coupling.
 
 use crate::components::{
-    DEFAULT_SUBMODULE_MAX_HEAT, PersistentId, ShipHull, ShipInteriorGrid, Submodule,
-    SubmoduleCategory, ThermalState,
+    DEFAULT_SUBMODULE_MAX_HEAT, PersistentId, ShipHull, ShipInteriorGrid, ShipPowerPolicy,
+    Submodule, SubmoduleCategory, ThermalState,
 };
 use crate::resources::{DataRegistry, GasDef, SimClock, SubmoduleDef};
 use crate::systems::atmosphere::{
@@ -45,17 +45,105 @@ fn subs_for_ship<'a>(
         .unwrap_or(&[])
 }
 
-/// `FixedUpdate` system computing `ShipTile::power_connected` for every ship grid via
-/// orthogonal flood-fill from active, intact Reactor `Submodule` tiles across `conduit_intact` tiles.
-pub fn power_flood_fill_system(
-    mut ships: Query<(Option<&PersistentId>, &mut ShipInteriorGrid)>,
-    submodules: Query<&Submodule>,
-) {
-    let subs_by_ship = group_submodules_by_ship(&submodules);
+/// Floating-point tolerance when comparing island MW supply against submodule MW demand.
+const POWER_BUDGET_EPSILON_MW: f32 = 1e-4;
 
-    for (ship_pid, mut grid) in &mut ships {
-        let ship_subs = subs_for_ship(&subs_by_ship, ship_pid);
-        recompute_ship_power(&mut grid, ship_pid.copied(), ship_subs);
+/// Distinct operational power states for an installed `Submodule` (`ADR-002`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubmodulePowerState {
+    /// Submodule integrity is `<= 0.0` or non-finite.
+    Destroyed,
+    /// Player manually turned off the submodule breaker (`Submodule.active == false`).
+    ManualOff,
+    /// Breaker is on, but no occupied tile connects to an active reactor via intact conduits.
+    Disconnected,
+    /// Connected to an active reactor, but load-shed due to MW deficit on its reactor island.
+    LoadShed,
+    /// Active, intact, conduit-connected, and funded within its reactor island's MW budget.
+    Powered,
+}
+
+/// Deterministic MW supply/demand snapshot across a ship's connected reactor islands.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PowerBudgetSummary {
+    pub total_supply_mw: f32,
+    pub total_demand_mw: f32,
+    pub total_allocated_mw: f32,
+    pub island_count: u32,
+    pub shed_submodules: Vec<PersistentId>,
+}
+
+fn submodule_has_connected_tile(grid: &ShipInteriorGrid, sub: &Submodule) -> bool {
+    if valid_grid_dimensions(grid).is_none() {
+        return false;
+    }
+    let end_x = sub
+        .grid_pos
+        .x()
+        .saturating_add(sub.footprint.width)
+        .min(grid.width);
+    let end_y = sub
+        .grid_pos
+        .y()
+        .saturating_add(sub.footprint.height)
+        .min(grid.height);
+    for ty in sub.grid_pos.y()..end_y {
+        for tx in sub.grid_pos.x()..end_x {
+            if grid.get(tx, ty).is_some_and(|t| t.power_connected) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Classifies `sub`'s operational power state without confusing manual breaker state,
+/// conduit disconnection, and MW deficit load-shedding (`ADR-002`).
+pub fn submodule_power_state(grid: &ShipInteriorGrid, sub: &Submodule) -> SubmodulePowerState {
+    if !sub.health.is_finite() || sub.health <= 0.0 {
+        return SubmodulePowerState::Destroyed;
+    }
+    if !sub.active {
+        return SubmodulePowerState::ManualOff;
+    }
+    if !submodule_has_connected_tile(grid, sub) {
+        return SubmodulePowerState::Disconnected;
+    }
+    if sub.power_shed {
+        return SubmodulePowerState::LoadShed;
+    }
+    SubmodulePowerState::Powered
+}
+
+/// `FixedUpdate` system computing `ShipTile::power_connected` and per-island MW priority
+/// load-shedding (`Submodule::power_shed`) for every ship grid.
+///
+/// Writes to `ShipTile::power_connected` and `Submodule::power_shed` are guarded by inequality
+/// checks so steady-state ticks avoid spurious Bevy change detection.
+pub fn power_flood_fill_system(
+    mut ships: Query<(
+        Option<&PersistentId>,
+        &mut ShipInteriorGrid,
+        Option<&ShipPowerPolicy>,
+    )>,
+    mut submodules: Query<(&PersistentId, &mut Submodule)>,
+) {
+    let default_policy = ShipPowerPolicy::default();
+    let mut all_subs: Vec<(PersistentId, Mut<'_, Submodule>)> = submodules
+        .iter_mut()
+        .map(|(pid, sub)| (*pid, sub))
+        .collect();
+    all_subs.sort_by_key(|(pid, _)| pid.0);
+
+    for (ship_pid, mut grid, policy_opt) in &mut ships {
+        let policy = policy_opt.unwrap_or(&default_policy);
+        let mut ship_subs: Vec<(PersistentId, &mut Submodule)> = all_subs
+            .iter_mut()
+            .filter_map(|(pid, sub)| {
+                (ship_pid.copied() == Some(sub.ship_id)).then_some((*pid, sub.as_mut()))
+            })
+            .collect();
+        recompute_ship_power_budget_mut(&mut grid, ship_pid.copied(), policy, &mut ship_subs);
     }
 }
 
@@ -87,23 +175,32 @@ pub fn interior_atmosphere_and_life_support_system(
 }
 
 /// Recomputes `power_connected` on `grid` via BFS from active Reactor tiles across `conduit_intact` tiles.
+///
+/// Writes are guarded so unchanged tiles are not spuriously marked dirty.
 pub fn recompute_ship_power(
     grid: &mut ShipInteriorGrid,
     ship_pid: Option<PersistentId>,
     submodules: &[&Submodule],
 ) {
-    for tile in &mut grid.tiles {
-        tile.power_connected = false;
-    }
-
     let Some(ship_pid) = ship_pid else {
+        for tile in &mut grid.tiles {
+            if tile.power_connected {
+                tile.power_connected = false;
+            }
+        }
         return;
     };
 
     let Some((width, height)) = valid_grid_dimensions(grid) else {
+        for tile in &mut grid.tiles {
+            if tile.power_connected {
+                tile.power_connected = false;
+            }
+        }
         return;
     };
 
+    let mut connected = vec![false; grid.tiles.len()];
     let mut queue = VecDeque::new();
 
     for sub in submodules {
@@ -127,9 +224,9 @@ pub fn recompute_ship_power(
             for tx in start_x..end_x {
                 if let Some(idx) = grid.index(tx, ty)
                     && grid.tiles[idx].conduit_intact
-                    && !grid.tiles[idx].power_connected
+                    && !connected[idx]
                 {
-                    grid.tiles[idx].power_connected = true;
+                    connected[idx] = true;
                     queue.push_back((usize::from(tx), usize::from(ty)));
                 }
             }
@@ -138,11 +235,257 @@ pub fn recompute_ship_power(
 
     while let Some((x, y)) = queue.pop_front() {
         for_each_cardinal_neighbor(x, y, width, height, |n_idx| {
-            if grid.tiles[n_idx].conduit_intact && !grid.tiles[n_idx].power_connected {
-                grid.tiles[n_idx].power_connected = true;
+            if grid.tiles[n_idx].conduit_intact && !connected[n_idx] {
+                connected[n_idx] = true;
                 queue.push_back((n_idx % width, n_idx / width));
             }
         });
+    }
+
+    for (tile, is_conn) in grid.tiles.iter_mut().zip(connected) {
+        if tile.power_connected != is_conn {
+            tile.power_connected = is_conn;
+        }
+    }
+}
+
+fn collect_footprint_islands(
+    grid: &ShipInteriorGrid,
+    sub: &Submodule,
+    island_id: &[Option<u32>],
+) -> Vec<u32> {
+    let end_x = sub
+        .grid_pos
+        .x()
+        .saturating_add(sub.footprint.width)
+        .min(grid.width);
+    let end_y = sub
+        .grid_pos
+        .y()
+        .saturating_add(sub.footprint.height)
+        .min(grid.height);
+    let mut touched = Vec::new();
+    for ty in sub.grid_pos.y()..end_y {
+        for tx in sub.grid_pos.x()..end_x {
+            if let Some(idx) = grid.index(tx, ty)
+                && let Some(id) = island_id[idx]
+                && !touched.contains(&id)
+            {
+                touched.push(id);
+            }
+        }
+    }
+    touched.sort_unstable();
+    touched
+}
+
+/// Recomputes `ShipTile::power_connected` per connected reactor island and enforces
+/// deterministic priority MW load-shedding on `submodules` according to `policy` (`ADR-002`).
+///
+/// Never mutates `Submodule::active`; only updates `Submodule::power_shed` and
+/// `ShipTile::power_connected` when a value actually changes.
+pub fn recompute_ship_power_budget(
+    grid: &mut ShipInteriorGrid,
+    ship_pid: Option<PersistentId>,
+    policy: &ShipPowerPolicy,
+    submodules: &mut [(PersistentId, &mut Submodule)],
+) -> PowerBudgetSummary {
+    recompute_ship_power_budget_mut(grid, ship_pid, policy, submodules)
+}
+
+fn recompute_ship_power_budget_mut(
+    grid: &mut ShipInteriorGrid,
+    ship_pid: Option<PersistentId>,
+    policy: &ShipPowerPolicy,
+    submodules: &mut [(PersistentId, &mut Submodule)],
+) -> PowerBudgetSummary {
+    let Some(ship_pid) = ship_pid else {
+        for tile in &mut grid.tiles {
+            if tile.power_connected {
+                tile.power_connected = false;
+            }
+        }
+        return PowerBudgetSummary::default();
+    };
+
+    let Some((width, height)) = valid_grid_dimensions(grid) else {
+        for tile in &mut grid.tiles {
+            if tile.power_connected {
+                tile.power_connected = false;
+            }
+        }
+        for (_, sub) in submodules.iter_mut() {
+            if sub.ship_id == ship_pid && sub.power_shed {
+                sub.power_shed = false;
+            }
+        }
+        return PowerBudgetSummary::default();
+    };
+
+    let mut reactor_indices: Vec<usize> = submodules
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (_, sub))| {
+            (sub.ship_id == ship_pid
+                && sub.category == SubmoduleCategory::Reactor
+                && sub.active
+                && sub.health.is_finite()
+                && sub.health > 0.0)
+                .then_some(idx)
+        })
+        .collect();
+    reactor_indices.sort_by_key(|&i| submodules[i].0.0);
+
+    // Phase 1: Orthogonal flood-fill assigning connected reactor islands.
+    let mut island_id: Vec<Option<u32>> = vec![None; grid.tiles.len()];
+    let mut island_count: u32 = 0;
+    let mut queue = VecDeque::new();
+
+    for &r_idx in &reactor_indices {
+        let sub = &submodules[r_idx].1;
+        let start_x = sub.grid_pos.x();
+        let start_y = sub.grid_pos.y();
+        let end_x = start_x.saturating_add(sub.footprint.width).min(grid.width);
+        let end_y = start_y
+            .saturating_add(sub.footprint.height)
+            .min(grid.height);
+
+        for ty in start_y..end_y {
+            for tx in start_x..end_x {
+                if let Some(idx) = grid.index(tx, ty)
+                    && grid.tiles[idx].conduit_intact
+                    && island_id[idx].is_none()
+                {
+                    let cur_island = island_count;
+                    island_count = island_count.saturating_add(1);
+                    island_id[idx] = Some(cur_island);
+                    queue.push_back((usize::from(tx), usize::from(ty)));
+
+                    while let Some((x, y)) = queue.pop_front() {
+                        for_each_cardinal_neighbor(x, y, width, height, |n_idx| {
+                            if grid.tiles[n_idx].conduit_intact && island_id[n_idx].is_none() {
+                                island_id[n_idx] = Some(cur_island);
+                                queue.push_back((n_idx % width, n_idx / width));
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Conditionally update ShipTile::power_connected (avoids spurious Changed<ShipInteriorGrid>).
+    for (tile, island) in grid.tiles.iter_mut().zip(&island_id) {
+        let is_conn = island.is_some();
+        if tile.power_connected != is_conn {
+            tile.power_connected = is_conn;
+        }
+    }
+
+    let island_len = usize::try_from(island_count).unwrap_or(0);
+    let mut island_supply = vec![0.0_f32; island_len];
+    for &r_idx in &reactor_indices {
+        let sub = &submodules[r_idx].1;
+        let touched = collect_footprint_islands(grid, sub, &island_id);
+        if touched.is_empty() {
+            continue;
+        }
+        let output = sanitize_nonneg(sub.power_output_mw);
+        let share = output / (touched.len() as f32);
+        for id in touched {
+            if let Some(slot) = usize::try_from(id)
+                .ok()
+                .and_then(|i| island_supply.get_mut(i))
+            {
+                *slot += share;
+            }
+        }
+    }
+
+    // Phase 2: Bucket active, healthy, connected consumers by reactor island.
+    let mut island_consumers: Vec<Vec<usize>> = vec![Vec::new(); island_len];
+    let mut new_shed = vec![false; submodules.len()];
+
+    for (idx, (_, sub)) in submodules.iter().enumerate() {
+        if sub.ship_id != ship_pid
+            || sub.category == SubmoduleCategory::Reactor
+            || !sub.active
+            || !sub.health.is_finite()
+            || sub.health <= 0.0
+        {
+            continue;
+        }
+        let draw = sanitize_nonneg(sub.power_draw_mw);
+        if draw <= 0.0 {
+            continue;
+        }
+        let touched = collect_footprint_islands(grid, sub, &island_id);
+        let Some(&chosen_island) = touched.iter().max_by(|&&a, &&b| {
+            let sup_a = usize::try_from(a)
+                .ok()
+                .and_then(|i| island_supply.get(i))
+                .copied()
+                .unwrap_or(0.0);
+            let sup_b = usize::try_from(b)
+                .ok()
+                .and_then(|i| island_supply.get(i))
+                .copied()
+                .unwrap_or(0.0);
+            sup_a.total_cmp(&sup_b).then_with(|| b.cmp(&a))
+        }) else {
+            // Disconnected from all active reactor islands: NOT load-shed.
+            continue;
+        };
+        if let Some(bucket) = usize::try_from(chosen_island)
+            .ok()
+            .and_then(|i| island_consumers.get_mut(i))
+        {
+            bucket.push(idx);
+        }
+    }
+
+    // Phase 3: Allocate MW greedily from highest priority to lowest per island.
+    let mut total_supply_mw = 0.0_f32;
+    let mut total_demand_mw = 0.0_f32;
+    let mut total_allocated_mw = 0.0_f32;
+    let mut shed_submodules = Vec::new();
+
+    for (island_idx, consumers) in island_consumers.iter_mut().enumerate() {
+        let supply = island_supply.get(island_idx).copied().unwrap_or(0.0);
+        total_supply_mw += supply;
+        let mut remaining = supply;
+
+        consumers.sort_by_key(|&i| policy.priority_key(submodules[i].0, submodules[i].1.category));
+
+        for &sub_idx in consumers.iter() {
+            let draw = sanitize_nonneg(submodules[sub_idx].1.power_draw_mw);
+            total_demand_mw += draw;
+            if remaining + POWER_BUDGET_EPSILON_MW >= draw {
+                remaining = (remaining - draw).max(0.0);
+                total_allocated_mw += draw;
+                new_shed[sub_idx] = false;
+            } else {
+                new_shed[sub_idx] = true;
+                shed_submodules.push(submodules[sub_idx].0);
+            }
+        }
+    }
+
+    // Conditionally update Submodule::power_shed (avoids spurious Changed<Submodule>).
+    for ((_, sub), &shed) in submodules.iter_mut().zip(&new_shed) {
+        if sub.ship_id == ship_pid && sub.power_shed != shed {
+            sub.power_shed = shed;
+        }
+    }
+
+    shed_submodules.sort_by_key(|pid| pid.0);
+
+    PowerBudgetSummary {
+        total_supply_mw,
+        total_demand_mw,
+        total_allocated_mw,
+        island_count,
+        shed_submodules,
     }
 }
 
@@ -306,6 +649,7 @@ pub fn step_life_support(
         sub.ship_id == ship_pid
             && sub.category == SubmoduleCategory::LifeSupport
             && sub.active
+            && !sub.power_shed
             && sub.health.is_finite()
             && sub.health > 0.0
     });
@@ -318,6 +662,7 @@ pub fn step_life_support(
         if sub.ship_id != ship_pid
             || sub.category != SubmoduleCategory::LifeSupport
             || !sub.active
+            || sub.power_shed
             || !sub.health.is_finite()
             || sub.health <= 0.0
         {
@@ -373,32 +718,13 @@ pub fn step_life_support(
     }
 }
 
-/// Returns `true` if `sub` is active, has positive finite health, and at least one occupied tile is powered.
+/// Returns `true` if `sub` is active, not load-shed, has positive finite health,
+/// and at least one occupied tile is conduit-connected to an active reactor.
 pub fn is_submodule_powered_and_intact(grid: &ShipInteriorGrid, sub: &Submodule) -> bool {
-    if !sub.active || !sub.health.is_finite() || sub.health <= 0.0 {
+    if !sub.active || sub.power_shed || !sub.health.is_finite() || sub.health <= 0.0 {
         return false;
     }
-    if valid_grid_dimensions(grid).is_none() {
-        return false;
-    }
-    let end_x = sub
-        .grid_pos
-        .x()
-        .saturating_add(sub.footprint.width)
-        .min(grid.width);
-    let end_y = sub
-        .grid_pos
-        .y()
-        .saturating_add(sub.footprint.height)
-        .min(grid.height);
-    for ty in sub.grid_pos.y()..end_y {
-        for tx in sub.grid_pos.x()..end_x {
-            if grid.get(tx, ty).is_some_and(|t| t.power_connected) {
-                return true;
-            }
-        }
-    }
-    false
+    submodule_has_connected_tile(grid, sub)
 }
 
 /// Returns `true` if the ship has an active, intact, powered `BusAdapter` submodule (`ADR-007`).

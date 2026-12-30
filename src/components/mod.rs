@@ -291,10 +291,207 @@ pub struct Submodule {
     #[serde(default)]
     pub hardpoint_id: Option<String>,
     pub active: bool,
+    /// Derived brownout flag set when connected reactor-island demand exceeds MW supply (`ADR-002`).
+    ///
+    /// Distinct from manual breaker state (`active == false`) and conduit disconnection
+    /// (`ShipTile::power_connected == false`). Never mutates `active`.
+    #[serde(default)]
+    pub power_shed: bool,
     #[serde(default = "default_submodule_health")]
     pub health: f32,
     #[serde(default)]
     pub thermal: ThermalState,
+}
+
+/// Default category priority ordering (highest priority first) for `ShipPowerPolicy` (`ADR-002`).
+///
+/// Exact preset names and default orderings remain open for `/design` and `/playtest` tuning.
+pub const DEFAULT_POWER_CATEGORY_ORDER: [SubmoduleCategory; 11] = [
+    SubmoduleCategory::LifeSupport,
+    SubmoduleCategory::Helm,
+    SubmoduleCategory::Thruster,
+    SubmoduleCategory::Shield,
+    SubmoduleCategory::FireControl,
+    SubmoduleCategory::Weapon,
+    SubmoduleCategory::BusAdapter,
+    SubmoduleCategory::Medbay,
+    SubmoduleCategory::CargoBay,
+    SubmoduleCategory::JumpDrive,
+    SubmoduleCategory::Reactor,
+];
+
+fn default_power_category_order() -> Vec<SubmoduleCategory> {
+    DEFAULT_POWER_CATEGORY_ORDER.to_vec()
+}
+
+/// Macro power-priority preset for rapid crisis MW shifting (`ADR-002`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PowerPolicyPreset {
+    #[default]
+    Balanced,
+    Combat,
+    Escape,
+    EmergencyLifeSupport,
+    Custom,
+}
+
+impl PowerPolicyPreset {
+    /// Returns the category priority ordering (highest priority first) for this preset.
+    pub fn category_order(self) -> Vec<SubmoduleCategory> {
+        match self {
+            Self::Balanced | Self::Custom => DEFAULT_POWER_CATEGORY_ORDER.to_vec(),
+            Self::Combat => vec![
+                SubmoduleCategory::Shield,
+                SubmoduleCategory::FireControl,
+                SubmoduleCategory::Weapon,
+                SubmoduleCategory::Helm,
+                SubmoduleCategory::Thruster,
+                SubmoduleCategory::BusAdapter,
+                SubmoduleCategory::LifeSupport,
+                SubmoduleCategory::Medbay,
+                SubmoduleCategory::CargoBay,
+                SubmoduleCategory::JumpDrive,
+                SubmoduleCategory::Reactor,
+            ],
+            Self::Escape => vec![
+                SubmoduleCategory::Helm,
+                SubmoduleCategory::Thruster,
+                SubmoduleCategory::Shield,
+                SubmoduleCategory::BusAdapter,
+                SubmoduleCategory::LifeSupport,
+                SubmoduleCategory::FireControl,
+                SubmoduleCategory::Weapon,
+                SubmoduleCategory::Medbay,
+                SubmoduleCategory::CargoBay,
+                SubmoduleCategory::JumpDrive,
+                SubmoduleCategory::Reactor,
+            ],
+            Self::EmergencyLifeSupport => vec![
+                SubmoduleCategory::LifeSupport,
+                SubmoduleCategory::Medbay,
+                SubmoduleCategory::Helm,
+                SubmoduleCategory::BusAdapter,
+                SubmoduleCategory::Thruster,
+                SubmoduleCategory::Shield,
+                SubmoduleCategory::FireControl,
+                SubmoduleCategory::Weapon,
+                SubmoduleCategory::CargoBay,
+                SubmoduleCategory::JumpDrive,
+                SubmoduleCategory::Reactor,
+            ],
+        }
+    }
+}
+
+/// Optional per-submodule priority override tier relative to category-level ordering (`ADR-002`).
+///
+/// Lower rank receives MW first during a deficit (`Critical` allocated before `Low`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PowerPriorityOverride {
+    Critical,
+    High,
+    Normal,
+    Low,
+}
+
+impl PowerPriorityOverride {
+    /// Numeric sort tier (`0` highest priority, `3` lowest priority).
+    #[inline]
+    pub const fn tier_rank(self) -> u8 {
+        match self {
+            Self::Critical => 0,
+            Self::High => 1,
+            Self::Normal => 2,
+            Self::Low => 3,
+        }
+    }
+}
+
+const fn fallback_category_rank(category: SubmoduleCategory) -> u16 {
+    match category {
+        SubmoduleCategory::LifeSupport => 0,
+        SubmoduleCategory::Helm => 1,
+        SubmoduleCategory::Thruster => 2,
+        SubmoduleCategory::Shield => 3,
+        SubmoduleCategory::FireControl => 4,
+        SubmoduleCategory::Weapon => 5,
+        SubmoduleCategory::BusAdapter => 6,
+        SubmoduleCategory::Medbay => 7,
+        SubmoduleCategory::CargoBay => 8,
+        SubmoduleCategory::JumpDrive => 9,
+        SubmoduleCategory::Reactor => 10,
+    }
+}
+
+/// Authoritative per-ship MW power-allocation policy supporting two-tier control:
+/// macro presets/category ordering plus per-submodule priority overrides (`ADR-002`).
+#[derive(Component, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(default)]
+pub struct ShipPowerPolicy {
+    pub preset: PowerPolicyPreset,
+    #[serde(default = "default_power_category_order")]
+    pub category_order: Vec<SubmoduleCategory>,
+    #[serde(default)]
+    pub submodule_overrides: HashMap<PersistentId, PowerPriorityOverride>,
+}
+
+impl Default for ShipPowerPolicy {
+    fn default() -> Self {
+        Self::from_preset(PowerPolicyPreset::Balanced)
+    }
+}
+
+impl ShipPowerPolicy {
+    /// Builds a `ShipPowerPolicy` initialized to `preset`'s category ordering with no overrides.
+    pub fn from_preset(preset: PowerPolicyPreset) -> Self {
+        Self {
+            preset,
+            category_order: preset.category_order(),
+            submodule_overrides: HashMap::new(),
+        }
+    }
+
+    /// Returns the deterministic category rank (`0` = highest priority).
+    pub fn category_rank(&self, category: SubmoduleCategory) -> u16 {
+        if let Some(pos) = self.category_order.iter().position(|&c| c == category) {
+            u16::try_from(pos).unwrap_or(u16::MAX)
+        } else {
+            let base = u16::try_from(self.category_order.len()).unwrap_or(u16::MAX);
+            base.saturating_add(fallback_category_rank(category))
+        }
+    }
+
+    /// Returns the total deterministic allocation sort key `(tier_rank, category_rank, persistent_id)`.
+    ///
+    /// Smaller keys receive MW first; larger keys are load-shed first.
+    pub fn priority_key(
+        &self,
+        sub_pid: PersistentId,
+        category: SubmoduleCategory,
+    ) -> (u8, u16, u64) {
+        let tier = self
+            .submodule_overrides
+            .get(&sub_pid)
+            .copied()
+            .map_or(PowerPriorityOverride::Normal.tier_rank(), |ov| {
+                ov.tier_rank()
+            });
+        (tier, self.category_rank(category), sub_pid.0)
+    }
+
+    /// Sets or clears a per-submodule priority override (`None` restores category default).
+    ///
+    /// Returns `true` if the override map changed.
+    pub fn set_override(
+        &mut self,
+        sub_pid: PersistentId,
+        priority: Option<PowerPriorityOverride>,
+    ) -> bool {
+        match priority {
+            Some(ov) => self.submodule_overrides.insert(sub_pid, ov) != Some(ov),
+            None => self.submodule_overrides.remove(&sub_pid).is_some(),
+        }
+    }
 }
 
 /// Structural category of a single ship interior tile.

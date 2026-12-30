@@ -325,6 +325,7 @@ fn pure_combat_ui_helpers_and_non_color_telemetry() {
         supports_automation: false,
         hardpoint_id: Some("hp_port_cannon".into()),
         active: true,
+        power_shed: false,
         health: 100.0,
         thermal: ThermalState {
             heat: 45.0,
@@ -350,6 +351,7 @@ fn pure_combat_ui_helpers_and_non_color_telemetry() {
         supports_automation: false,
         hardpoint_id: Some("hp_port_turret".into()),
         active: true,
+        power_shed: false,
         health: 100.0,
         thermal: ThermalState {
             heat: 38.0,
@@ -460,6 +462,7 @@ fn pure_combat_ui_helpers_and_non_color_telemetry() {
         supports_automation: false,
         hardpoint_id: None,
         active: true,
+        power_shed: false,
         health: 100.0,
         thermal: ThermalState::default(),
     };
@@ -1389,6 +1392,7 @@ fn tile_inspector_displays_heat_pct_and_brand_status() {
             supports_automation: false,
             hardpoint_id: Some("hp_dorsal_turret".into()),
             active: true,
+            power_shed: false,
             health: 100.0,
             thermal: ThermalState {
                 heat: 64.0,

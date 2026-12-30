@@ -60,6 +60,7 @@ fn make_submodule(ship_pid: PersistentId, grid_pos: GridPos, health: f32) -> Sub
         supports_automation: false,
         hardpoint_id: None,
         active: true,
+        power_shed: false,
         health,
         thermal: ThermalState::default(),
     }
@@ -416,6 +417,7 @@ fn shield_absorbed_and_zero_damage_projectiles_do_not_penetrate() {
             supports_automation: false,
             hardpoint_id: None,
             active: true,
+            power_shed: false,
             health: 100.0,
             thermal: ThermalState::default(),
         },
@@ -440,6 +442,7 @@ fn shield_absorbed_and_zero_damage_projectiles_do_not_penetrate() {
             supports_automation: false,
             hardpoint_id: None,
             active: true,
+            power_shed: false,
             health: 100.0,
             thermal: ThermalState::default(),
         },

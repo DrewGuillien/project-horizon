@@ -896,6 +896,7 @@ fn thermal_load_applies_mismatch_penalty_bus_adapter_mitigation_synergy_and_tile
         supports_automation: false,
         hardpoint_id: None,
         active: true,
+        power_shed: false,
         health: 100.0,
         thermal: ThermalState::default(),
     };
@@ -914,6 +915,7 @@ fn thermal_load_applies_mismatch_penalty_bus_adapter_mitigation_synergy_and_tile
         supports_automation: false,
         hardpoint_id: None,
         active: true,
+        power_shed: false,
         health: 100.0,
         thermal: ThermalState::default(),
     };
@@ -1488,6 +1490,7 @@ fn overheat_ignition_uses_supports_combustion_and_config_threshold() {
         supports_automation: false,
         hardpoint_id: None,
         active: true,
+        power_shed: false,
         health: 100.0,
         thermal: ThermalState {
             heat: 100.0,

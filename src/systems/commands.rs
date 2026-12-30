@@ -5,11 +5,12 @@
 
 use crate::components::{
     BezierFlightPlan, BezierSegment, CombatTargetState, CrewExertion, CrewLocation, CrewMember,
-    CrewOrder, FacingMode, GridPos, PersistentId, ShipInteriorGrid, SpaceTransform, SpaceVelocity,
-    Submodule, TileKind, WeaponFiringMode, WeaponHardpointState,
+    CrewOrder, FacingMode, GridPos, PersistentId, PowerPolicyPreset, PowerPriorityOverride,
+    ShipInteriorGrid, ShipPowerPolicy, SpaceTransform, SpaceVelocity, Submodule, SubmoduleCategory,
+    TileKind, WeaponFiringMode, WeaponHardpointState,
 };
 #[cfg(feature = "dev-tools")]
-use crate::components::{Projectile, ShipHull, SubmoduleCategory, TargetDrone, ThermalState};
+use crate::components::{Projectile, ShipHull, TargetDrone, ThermalState};
 use crate::resources::{DataRegistry, SimClock, SpeciesDef};
 #[cfg(feature = "dev-tools")]
 use crate::resources::{PersistentIdGenerator, SubmoduleDef};
@@ -18,6 +19,7 @@ use crate::systems::atmosphere::valid_grid_dimensions;
 use crate::systems::crew::{
     CrewSimConfig, compute_crew_order_path_for_species, resolve_station_target_tile_for_species,
 };
+use crate::systems::power::recompute_ship_power_budget;
 use crate::systems::space_physics::{
     build_c1_bezier_segments_from_waypoints, enforce_c1_continuity_on_segments_with_options,
     is_mannable_station,
@@ -26,6 +28,7 @@ use crate::systems::space_physics::{
 use crate::systems::spawner::{spawn_drone, spawn_ship_with_details, spawn_starter_crew_for_hull};
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// System set in `Update` where `SimPlugin` applies queued player/playtester commands.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -173,6 +176,45 @@ pub struct SelectCombatTarget {
 pub struct SetWeaponFiringMode {
     pub submodule_id: PersistentId,
     pub firing_mode: WeaponFiringMode,
+}
+
+/// Player command message to update a ship's `ShipPowerPolicy` (`ADR-002`).
+#[derive(Message, Debug, Clone, PartialEq, Eq)]
+pub enum SetPowerPolicy {
+    /// Applies a macro power-priority preset, optionally clearing per-submodule overrides.
+    ApplyPreset {
+        ship_entity: Entity,
+        preset: PowerPolicyPreset,
+        clear_overrides: bool,
+    },
+    /// Replaces the category-level priority ordering (`Custom` preset).
+    SetCategoryOrder {
+        ship_entity: Entity,
+        category_order: Vec<SubmoduleCategory>,
+    },
+    /// Sets or clears a per-submodule priority override (`None` restores category default).
+    SetSubmoduleOverride {
+        ship_entity: Entity,
+        submodule_id: PersistentId,
+        priority: Option<PowerPriorityOverride>,
+    },
+    /// Clears all per-submodule priority overrides on the ship.
+    ClearOverrides { ship_entity: Entity },
+}
+
+/// Player command message to toggle or set a submodule's manual breaker (`Submodule.active`) (`ADR-002`).
+///
+/// Separate from MW load-shedding (`Submodule.power_shed`); turning a redundant breaker off
+/// frees MW for other submodules on the same reactor island.
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToggleSubmodulePower {
+    /// Flips `Submodule.active`.
+    Toggle { submodule_id: PersistentId },
+    /// Explicitly sets `Submodule.active`.
+    SetActive {
+        submodule_id: PersistentId,
+        active: bool,
+    },
 }
 
 /// Playtester command message to spawn a `TargetDrone` from `drones.ron` (`dev-tools` feature).
@@ -663,6 +705,141 @@ pub fn apply_weapon_firing_mode_commands_system(
     }
 }
 
+/// Applies a `SetPowerPolicy` command to `policy`, returning `true` if `policy` changed.
+pub fn apply_set_power_policy(policy: &mut ShipPowerPolicy, cmd: &SetPowerPolicy) -> bool {
+    match cmd {
+        SetPowerPolicy::ApplyPreset {
+            preset,
+            clear_overrides,
+            ..
+        } => {
+            let mut changed = false;
+            if *preset != PowerPolicyPreset::Custom {
+                let next_order = preset.category_order();
+                if policy.preset != *preset || policy.category_order != next_order {
+                    policy.preset = *preset;
+                    policy.category_order = next_order;
+                    changed = true;
+                }
+            }
+            if *clear_overrides && !policy.submodule_overrides.is_empty() {
+                policy.submodule_overrides.clear();
+                changed = true;
+            }
+            changed
+        }
+        SetPowerPolicy::SetCategoryOrder { category_order, .. } => {
+            if category_order.is_empty() {
+                return false;
+            }
+            let mut deduped = Vec::with_capacity(category_order.len());
+            for &cat in category_order {
+                if !deduped.contains(&cat) {
+                    deduped.push(cat);
+                }
+            }
+            let changed =
+                policy.preset != PowerPolicyPreset::Custom || policy.category_order != deduped;
+            if changed {
+                policy.preset = PowerPolicyPreset::Custom;
+                policy.category_order = deduped;
+            }
+            changed
+        }
+        SetPowerPolicy::SetSubmoduleOverride {
+            submodule_id,
+            priority,
+            ..
+        } => policy.set_override(*submodule_id, *priority),
+        SetPowerPolicy::ClearOverrides { .. } => {
+            let had_any = !policy.submodule_overrides.is_empty();
+            policy.submodule_overrides.clear();
+            had_any
+        }
+    }
+}
+
+/// Applies a `ToggleSubmodulePower` command to `sub`, returning `true` if `sub.active` changed.
+pub fn apply_toggle_submodule_power(sub: &mut Submodule, cmd: ToggleSubmodulePower) -> bool {
+    let next_active = match cmd {
+        ToggleSubmodulePower::Toggle { .. } => !sub.active,
+        ToggleSubmodulePower::SetActive { active, .. } => active,
+    };
+    if sub.active != next_active {
+        sub.active = next_active;
+        true
+    } else {
+        false
+    }
+}
+
+/// Consumes `SetPowerPolicy` and `ToggleSubmodulePower` messages in `SimCommandSet::Apply`
+/// and immediately recomputes MW budgets for affected ships so paused (`0x`) updates take effect right away.
+pub fn apply_power_commands_system(
+    mut policy_cmds: MessageReader<SetPowerPolicy>,
+    mut toggle_cmds: MessageReader<ToggleSubmodulePower>,
+    mut ships: Query<(&PersistentId, &mut ShipInteriorGrid, &mut ShipPowerPolicy)>,
+    mut submodules: Query<(&PersistentId, &mut Submodule)>,
+) {
+    let mut dirty_ships: HashSet<PersistentId> = HashSet::new();
+
+    for cmd in policy_cmds.read() {
+        let ship_entity = match cmd {
+            SetPowerPolicy::ApplyPreset { ship_entity, .. }
+            | SetPowerPolicy::SetCategoryOrder { ship_entity, .. }
+            | SetPowerPolicy::SetSubmoduleOverride { ship_entity, .. }
+            | SetPowerPolicy::ClearOverrides { ship_entity } => *ship_entity,
+        };
+        let Ok((&ship_pid, _, mut policy)) = ships.get_mut(ship_entity) else {
+            continue;
+        };
+        if let SetPowerPolicy::SetSubmoduleOverride { submodule_id, .. } = cmd {
+            let belongs_to_ship = submodules
+                .iter()
+                .any(|(pid, sub)| *pid == *submodule_id && sub.ship_id == ship_pid);
+            if !belongs_to_ship {
+                continue;
+            }
+        }
+        if apply_set_power_policy(&mut policy, cmd) {
+            dirty_ships.insert(ship_pid);
+        }
+    }
+
+    for &cmd in toggle_cmds.read() {
+        let target_id = match cmd {
+            ToggleSubmodulePower::Toggle { submodule_id }
+            | ToggleSubmodulePower::SetActive { submodule_id, .. } => submodule_id,
+        };
+        for (pid, mut sub) in &mut submodules {
+            if *pid == target_id && apply_toggle_submodule_power(&mut sub, cmd) {
+                dirty_ships.insert(sub.ship_id);
+            }
+        }
+    }
+
+    if dirty_ships.is_empty() {
+        return;
+    }
+
+    let mut all_subs: Vec<(PersistentId, Mut<'_, Submodule>)> = submodules
+        .iter_mut()
+        .map(|(pid, sub)| (*pid, sub))
+        .collect();
+    all_subs.sort_by_key(|(pid, _)| pid.0);
+
+    for (ship_pid, mut grid, policy) in &mut ships {
+        if !dirty_ships.contains(ship_pid) {
+            continue;
+        }
+        let mut ship_subs: Vec<(PersistentId, &mut Submodule)> = all_subs
+            .iter_mut()
+            .filter_map(|(pid, sub)| (sub.ship_id == *ship_pid).then_some((*pid, sub.as_mut())))
+            .collect();
+        recompute_ship_power_budget(&mut grid, Some(*ship_pid), &policy, &mut ship_subs);
+    }
+}
+
 /// Consumes `DevSpawnDroneCommand` messages (`dev-tools`) and spawns drones from `DataRegistry`.
 #[cfg(feature = "dev-tools")]
 pub fn apply_dev_spawn_drone_commands_system(
@@ -875,6 +1052,7 @@ fn build_dev_submodule(def: &SubmoduleDef, ship_pid: PersistentId, grid_pos: Gri
         supports_automation: def.supports_automation,
         hardpoint_id: None,
         active: true,
+        power_shed: false,
         health: 100.0,
         thermal: ThermalState::default(),
     }
