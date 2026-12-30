@@ -1466,3 +1466,125 @@ fn power_flood_fill_handles_invalid_grid_dimensions_and_skips_steady_state() {
     assert_eq!(after_second.recompute_count, after_first.recompute_count);
     assert!(after_second.skipped_count > after_first.skipped_count);
 }
+
+#[test]
+fn same_frame_remove_and_reinsert_policy_and_persistent_id_triggers_recompute() {
+    let mut app = setup_headless_sim_app();
+    app.world_mut().resource_mut::<SimClock>().paused = true;
+
+    // 1. ShipPowerPolicy: start cached as default Balanced, then same-frame remove + insert(Combat).
+    let ship_pid = PersistentId(9985);
+    let ship = app
+        .world_mut()
+        .spawn((
+            ship_pid,
+            build_grid(7, 3, &["#######", "#.....#", "#######"]),
+            ShipPowerPolicy::default(),
+        ))
+        .id();
+    app.world_mut().spawn((
+        PersistentId(9986),
+        make_sub(ship_pid, SubmoduleCategory::Reactor, 1, 1, 10.0, 0.0),
+    ));
+    let ls = app
+        .world_mut()
+        .spawn((
+            PersistentId(9987),
+            make_sub(ship_pid, SubmoduleCategory::LifeSupport, 3, 1, 0.0, 6.0),
+        ))
+        .id();
+    let shield = app
+        .world_mut()
+        .spawn((
+            PersistentId(9988),
+            make_sub(ship_pid, SubmoduleCategory::Shield, 5, 1, 0.0, 6.0),
+        ))
+        .id();
+
+    app.update();
+    let after_init = app
+        .world()
+        .resource::<PowerFloodFillStats>()
+        .recompute_count;
+    assert!(!app.world().get::<Submodule>(ls).expect("ls").power_shed);
+    assert!(
+        app.world()
+            .get::<Submodule>(shield)
+            .expect("shield")
+            .power_shed
+    );
+
+    // Same-frame remove + re-insert Combat policy on a ship cached with default Balanced.
+    app.world_mut()
+        .entity_mut(ship)
+        .remove::<ShipPowerPolicy>()
+        .insert(ShipPowerPolicy::from_preset(PowerPolicyPreset::Combat));
+    app.update();
+    let after_policy_swap = app
+        .world()
+        .resource::<PowerFloodFillStats>()
+        .recompute_count;
+    assert!(
+        after_policy_swap > after_init,
+        "same-frame remove + insert(Combat) must trigger recompute even when cached policy was default"
+    );
+    assert!(app.world().get::<Submodule>(ls).expect("ls").power_shed);
+    assert!(
+        !app.world()
+            .get::<Submodule>(shield)
+            .expect("shield")
+            .power_shed
+    );
+
+    // 2. PersistentId: start cached as None, then same-frame insert + remove + insert.
+    let anon_ship_pid = PersistentId(9989);
+    let anon_ship = app
+        .world_mut()
+        .spawn((
+            build_grid(5, 3, &["#####", "#...#", "#####"]),
+            ShipPowerPolicy::default(),
+        ))
+        .id();
+    app.world_mut().spawn((
+        PersistentId(9992),
+        make_sub(anon_ship_pid, SubmoduleCategory::Reactor, 1, 1, 10.0, 0.0),
+    ));
+
+    app.update();
+    let after_anon_init = app
+        .world()
+        .resource::<PowerFloodFillStats>()
+        .recompute_count;
+    assert!(
+        !app.world()
+            .get::<ShipInteriorGrid>(anon_ship)
+            .expect("anon grid")
+            .get(3, 1)
+            .expect("tile")
+            .power_connected
+    );
+
+    // Same-frame insert -> remove -> insert PersistentId on a ship cached as None.
+    app.world_mut()
+        .entity_mut(anon_ship)
+        .insert(anon_ship_pid)
+        .remove::<PersistentId>()
+        .insert(anon_ship_pid);
+    app.update();
+    let after_pid_swap = app
+        .world()
+        .resource::<PowerFloodFillStats>()
+        .recompute_count;
+    assert!(
+        after_pid_swap > after_anon_init,
+        "same-frame insert + remove + insert PersistentId must trigger recompute from cached None"
+    );
+    assert!(
+        app.world()
+            .get::<ShipInteriorGrid>(anon_ship)
+            .expect("anon grid")
+            .get(3, 1)
+            .expect("tile")
+            .power_connected
+    );
+}

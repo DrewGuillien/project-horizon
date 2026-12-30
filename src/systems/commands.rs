@@ -506,7 +506,10 @@ pub fn apply_dev_hazard_commands_system(
         .collect();
     all_subs.sort_by_key(|(pid, _)| pid.0);
 
-    for ship_ent in dirty_ships {
+    let mut dirty_ship_list: Vec<Entity> = dirty_ships.into_iter().collect();
+    dirty_ship_list.sort_unstable();
+
+    for ship_ent in dirty_ship_list {
         let Ok((ship_pid_opt, mut grid, policy_opt)) = ships.get_mut(ship_ent) else {
             continue;
         };

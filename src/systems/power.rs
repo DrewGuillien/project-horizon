@@ -225,6 +225,18 @@ fn sub_keys_match(live: &[(Entity, SubmodulePowerKey)], cached: &[SubmodulePower
     live.len() == cached.len() && live.iter().zip(cached).all(|((_, l), c)| l == c)
 }
 
+fn is_ship_pid_dirty(
+    ship_ent: Entity,
+    ship_pid_opt: &Option<Ref<'_, PersistentId>>,
+    cached_pid: Option<PersistentId>,
+    removed_pids: &HashSet<Entity>,
+) -> bool {
+    match ship_pid_opt {
+        Some(pid_ref) => pid_ref.is_changed() && Some(**pid_ref) != cached_pid,
+        None => removed_pids.contains(&ship_ent) && cached_pid.is_some(),
+    }
+}
+
 type PowerShipQueryItem<'a> = (
     Entity,
     Option<Ref<'a, PersistentId>>,
@@ -274,13 +286,12 @@ pub fn power_flood_fill_system(
         let Some(cached) = cache.ships.get(&ship_ent) else {
             return true;
         };
-        if cache.scratch_pid_removed.contains(&ship_ent) {
-            cached.ship_pid.is_some()
-        } else if let Some(pid_ref) = &ship_pid_opt {
-            pid_ref.is_changed() && Some(**pid_ref) != cached.ship_pid
-        } else {
-            false
-        }
+        is_ship_pid_dirty(
+            ship_ent,
+            &ship_pid_opt,
+            cached.ship_pid,
+            &cache.scratch_pid_removed,
+        )
     });
 
     let subs_snapshot_ready = any_sub_changed || any_new_or_pid_dirty;
@@ -305,24 +316,23 @@ pub fn power_flood_fill_system(
         let is_dirty = match cache.ships.get(&ship_ent) {
             None => true,
             Some(cached) => {
-                let pid_dirty = if cache.scratch_pid_removed.contains(&ship_ent) {
-                    cached.ship_pid.is_some()
-                } else if let Some(pid_ref) = &ship_pid_opt {
-                    pid_ref.is_changed() && current_pid != cached.ship_pid
-                } else {
-                    false
-                };
+                let pid_dirty = is_ship_pid_dirty(
+                    ship_ent,
+                    &ship_pid_opt,
+                    cached.ship_pid,
+                    &cache.scratch_pid_removed,
+                );
 
                 let grid_dirty = grid.is_changed()
                     && ((grid.width, grid.height, grid.tiles.len()) != cached.grid_dims
                         || !conduit_bits_match(&grid, &cached.conduit_bits));
 
-                let policy_dirty = if cache.scratch_policy_removed.contains(&ship_ent) {
-                    cached.policy != default_policy
-                } else if let Some(policy_ref) = &policy_opt {
-                    policy_ref.is_changed() && **policy_ref != cached.policy
-                } else {
-                    false
+                let policy_dirty = match &policy_opt {
+                    Some(policy_ref) => policy_ref.is_changed() && **policy_ref != cached.policy,
+                    None => {
+                        cache.scratch_policy_removed.contains(&ship_ent)
+                            && cached.policy != default_policy
+                    }
                 };
 
                 let subs_dirty = subs_snapshot_ready
