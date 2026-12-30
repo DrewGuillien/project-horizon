@@ -724,6 +724,7 @@ fn repair_tile_patches_floor_and_wall_breaches_and_restores_severed_conduit_powe
             supports_automation: false,
             hardpoint_id: None,
             active: true,
+            power_shed: false,
             health: 100.0,
             thermal: Default::default(),
         },

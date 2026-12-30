@@ -12,13 +12,15 @@ pub use atmosphere::{
 };
 pub use commands::{
     AssignCrewOrder, BezierRouteSpec, BezierWaypoint, ClearBezierFlightPlan, SelectCombatTarget,
-    SetBezierFlightPlan, SetSimClock, SetWeaponFiringMode, SimCommandSet, ToggleDoor,
-    apply_assign_crew_order, apply_assign_crew_order_for_species, apply_assign_crew_order_system,
-    apply_assign_crew_order_with_stations, apply_bezier_flight_plan_commands_system,
-    apply_clear_bezier_flight_plan, apply_clock_commands_system,
-    apply_combat_target_commands_system, apply_door_commands_system, apply_select_combat_target,
-    apply_set_bezier_flight_plan, apply_set_sim_clock, apply_set_weapon_firing_mode,
-    apply_toggle_door, apply_weapon_firing_mode_commands_system, tile_has_conduit, tile_has_door,
+    SetBezierFlightPlan, SetPowerPolicy, SetSimClock, SetWeaponFiringMode, SimCommandSet,
+    ToggleDoor, ToggleSubmodulePower, apply_assign_crew_order, apply_assign_crew_order_for_species,
+    apply_assign_crew_order_system, apply_assign_crew_order_with_stations,
+    apply_bezier_flight_plan_commands_system, apply_clear_bezier_flight_plan,
+    apply_clock_commands_system, apply_combat_target_commands_system, apply_door_commands_system,
+    apply_power_commands_system, apply_select_combat_target, apply_set_bezier_flight_plan,
+    apply_set_power_policy, apply_set_sim_clock, apply_set_weapon_firing_mode, apply_toggle_door,
+    apply_toggle_submodule_power, apply_weapon_firing_mode_commands_system, tile_has_conduit,
+    tile_has_door,
 };
 #[cfg(feature = "dev-tools")]
 pub use commands::{
@@ -42,11 +44,12 @@ pub use crew::{
 };
 pub use power::{
     OVERHEAT_CLEAR_RATIO, OVERHEAT_FIRE_IGNITION_RATE_PER_SEC, OVERHEAT_THROTTLE_MULT,
-    PASSIVE_COOLING_BASE_PER_SEC, PASSIVE_COOLING_PROPORTIONAL_PER_SEC,
-    apply_submodule_heat_impulse, compute_ship_power_reliability, has_powered_bus_adapter,
-    interior_atmosphere_and_life_support_system, power_flood_fill_system, recompute_ship_power,
-    sanitize_thermal_state, step_life_support, step_submodule_thermal,
-    submodule_brand_synergy_multiplier, submodule_power_reliability, submodule_thermal_multipliers,
+    PASSIVE_COOLING_BASE_PER_SEC, PASSIVE_COOLING_PROPORTIONAL_PER_SEC, PowerBudgetSummary,
+    SubmodulePowerState, apply_submodule_heat_impulse, compute_ship_power_reliability,
+    has_powered_bus_adapter, interior_atmosphere_and_life_support_system, power_flood_fill_system,
+    recompute_ship_power, recompute_ship_power_budget, sanitize_thermal_state, step_life_support,
+    step_submodule_thermal, submodule_brand_synergy_multiplier, submodule_power_reliability,
+    submodule_power_state, submodule_thermal_multipliers,
 };
 pub use space_physics::{
     PenetrationReport, ShipStationManning, ShipThrustAuthority, SpaceFlightConfig, TILE_WORLD_SIZE,
@@ -88,7 +91,9 @@ impl Plugin for SimPlugin {
             .add_message::<SetBezierFlightPlan>()
             .add_message::<ClearBezierFlightPlan>()
             .add_message::<SelectCombatTarget>()
-            .add_message::<SetWeaponFiringMode>();
+            .add_message::<SetWeaponFiringMode>()
+            .add_message::<SetPowerPolicy>()
+            .add_message::<ToggleSubmodulePower>();
 
         #[cfg(feature = "dev-tools")]
         app.add_message::<DevHazardCommand>()
@@ -116,6 +121,7 @@ impl Plugin for SimPlugin {
                 apply_bezier_flight_plan_commands_system,
                 apply_combat_target_commands_system,
                 apply_weapon_firing_mode_commands_system,
+                apply_power_commands_system,
             )
                 .in_set(SimCommandSet::Apply),
         );

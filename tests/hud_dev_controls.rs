@@ -1825,6 +1825,7 @@ fn dev_tools_bus_adapter_reuses_existing_adapter_and_mismatch_refuses_helios_hul
                 supports_automation: false,
                 hardpoint_id: None,
                 active: true,
+                power_shed: false,
                 health: 100.0,
                 thermal: ThermalState::default(),
             },

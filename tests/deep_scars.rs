@@ -97,6 +97,7 @@ fn make_submodule(
         supports_automation: false,
         health: 100.0,
         active: true,
+        power_shed: false,
         ship_id,
         gas_generation,
         gas_scrubbing: HashMap::new(),

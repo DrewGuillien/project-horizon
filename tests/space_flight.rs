@@ -851,6 +851,7 @@ fn u16_max_submodule_footprint_bounds_never_panic() {
         supports_automation: false,
         hardpoint_id: None,
         active: true,
+        power_shed: false,
         health: 100.0,
         thermal: Default::default(),
     };
