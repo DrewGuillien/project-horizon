@@ -40,5 +40,6 @@
 - **`points:1` (`.ron` balance, docs, minor UI copy/style):** Passing `scripts/check.ps1` / `scripts/check.sh` (or diff check for docs) in PR body + `review-compliance` (`compliance:approved`).
 - **`points:2` (`type:feature`):** Passing `scripts/check.ps1` / `scripts/check.sh` + `review-style` (`style:approved`) + `review-compliance` (`compliance:approved`).
 - **`points:5`, `points:8`, or `type:bug`:** Passing `scripts/check.ps1` / `scripts/check.sh` + `review-style` + `review-compliance` + `qa-verifier` (`qa:approved`).
+- **Art Assets (`art:*` or any PR adding/modifying `assets/sprites/`):** **Mandatory Human Approval Gate.** After automated checks and leaf reviewer approvals, **do not merge**—present the PR link and asset paths/previews to the Lead Game Designer and wait for explicit approval in chat before running `gh pr merge`.
 - **Post-Merge & PR CI:** GitHub Actions runs on PRs and merges to `main` (`ubuntu-latest`, `windows-latest`, `macos-latest`). Queue a `wave:0-priority` `/bug` PR immediately if `main` turns red.
 - **Circuit Breaker (`bounces:2`):** Any issue failing review twice receives `status:blocked` and halts for human input.
