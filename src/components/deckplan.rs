@@ -35,6 +35,15 @@ pub const DEFAULT_INTERIOR_WALL_ARMOR: f32 = 5.0;
 /// Default door/airlock opening width in ship-local units.
 pub const DEFAULT_DOOR_PORTAL_WIDTH: f32 = 40.0;
 
+/// Default continuous crew collision radius in ship-local units (`ADR-013`).
+///
+/// Sized to clear all `40.0`-wide `DoorPortal`s and starter `station_anchor` clearances on
+/// `aegis_mule_mk1` and `helios_gladius_mk1` without clipping solid walls or submodules.
+pub const DEFAULT_CREW_COLLISION_RADIUS: f32 = 8.0;
+
+/// Default arm/tool interaction reach radius for continuous `ShipDeckplan` crew (`ADR-013`).
+pub const DEFAULT_CREW_REACH_RADIUS: f32 = 28.0;
+
 /// Zero-tile continuous 2D ship interior deckplan (`ADR-013`).
 #[derive(Component, Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(default)]
@@ -441,6 +450,212 @@ pub struct OrientedBox2D {
     pub rotation_rad: f32,
 }
 
+/// Continuous collision footprint for a submodule placed on a `ShipDeckplan` (`ADR-013`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub enum DeckplanFootprint {
+    /// Full width and height of an oriented bounding box in ship-local units.
+    Rect { width: f32, height: f32 },
+    /// Radius of a circular collision footprint in ship-local units.
+    Circle { radius: f32 },
+}
+
+impl Default for DeckplanFootprint {
+    fn default() -> Self {
+        Self::Rect {
+            width: 0.0,
+            height: 0.0,
+        }
+    }
+}
+
+impl DeckplanFootprint {
+    /// Computes the signed distance from `point` to this footprint's boundary (negative inside,
+    /// zero on boundary, positive outside) together with a unit outward normal.
+    ///
+    /// Returns `None` for non-positive dimensions or non-finite inputs.
+    pub fn signed_distance_and_normal(
+        self,
+        point: [f32; 2],
+        center: [f32; 2],
+        rotation_deg: f32,
+    ) -> Option<(f32, [f32; 2])> {
+        if !is_finite_vec2(point) || !is_finite_vec2(center) || !rotation_deg.is_finite() {
+            return None;
+        }
+        let rel_x = f64::from(point[0]) - f64::from(center[0]);
+        let rel_y = f64::from(point[1]) - f64::from(center[1]);
+
+        match self {
+            Self::Circle { radius } => {
+                if !radius.is_finite() || radius <= 0.0 {
+                    return None;
+                }
+                let d = (rel_x * rel_x + rel_y * rel_y).sqrt();
+                let normal = if d > GEOM_EPSILON_F64 {
+                    [(rel_x / d) as f32, (rel_y / d) as f32]
+                } else {
+                    [1.0, 0.0]
+                };
+                Some(((d - f64::from(radius)) as f32, normal))
+            }
+            Self::Rect { width, height } => {
+                if !width.is_finite() || width <= 0.0 || !height.is_finite() || height <= 0.0 {
+                    return None;
+                }
+                let hw = 0.5 * f64::from(width);
+                let hh = 0.5 * f64::from(height);
+                let rot = f64::from(rotation_deg).to_radians();
+                let (sin_r, cos_r) = rot.sin_cos();
+
+                // Transform into box local frame (-rotation_deg).
+                let lx = rel_x * cos_r + rel_y * sin_r;
+                let ly = -rel_x * sin_r + rel_y * cos_r;
+
+                let qx = lx.abs() - hw;
+                let qy = ly.abs() - hh;
+
+                let (sd_local, n_local) = if qx > 0.0 || qy > 0.0 {
+                    let ox = qx.max(0.0);
+                    let oy = qy.max(0.0);
+                    let out_len = (ox * ox + oy * oy).sqrt();
+                    let sx = if lx >= 0.0 { 1.0 } else { -1.0 };
+                    let sy = if ly >= 0.0 { 1.0 } else { -1.0 };
+                    let nx = if out_len > GEOM_EPSILON_F64 {
+                        sx * ox / out_len
+                    } else {
+                        sx
+                    };
+                    let ny = if out_len > GEOM_EPSILON_F64 {
+                        sy * oy / out_len
+                    } else {
+                        sy
+                    };
+                    (out_len, [nx, ny])
+                } else if qx > qy {
+                    // Closer to left/right face.
+                    (qx, [if lx >= 0.0 { 1.0 } else { -1.0 }, 0.0])
+                } else {
+                    // Closer to bottom/top face.
+                    (qy, [0.0, if ly >= 0.0 { 1.0 } else { -1.0 }])
+                };
+
+                // Rotate outward normal back to ship-local frame (+rotation_deg).
+                let nx = n_local[0] * cos_r - n_local[1] * sin_r;
+                let ny = n_local[0] * sin_r + n_local[1] * cos_r;
+                Some((sd_local as f32, [nx as f32, ny as f32]))
+            }
+        }
+    }
+
+    /// Returns `true` if `point` lies strictly inside or on the boundary of this footprint.
+    #[inline]
+    pub fn contains_point(self, point: [f32; 2], center: [f32; 2], rotation_deg: f32) -> bool {
+        self.signed_distance_and_normal(point, center, rotation_deg)
+            .is_some_and(|(sd, _)| sd <= 0.0)
+    }
+}
+
+/// Runtime ship-local pose, collision footprint, and optional `station_anchor` for a
+/// `Submodule` installed on a `ShipDeckplan` (`ADR-013`).
+#[derive(Component, Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct DeckplanSubmodulePose {
+    pub ship_id: PersistentId,
+    pub pos: [f32; 2],
+    pub rotation_deg: f32,
+    pub footprint: DeckplanFootprint,
+    pub station_anchor: Option<[f32; 2]>,
+    pub room_id: Option<PersistentId>,
+    pub hardpoint_id: Option<String>,
+}
+
+impl Default for DeckplanSubmodulePose {
+    fn default() -> Self {
+        Self {
+            ship_id: PersistentId::default(),
+            pos: [0.0, 0.0],
+            rotation_deg: 0.0,
+            footprint: DeckplanFootprint::default(),
+            station_anchor: None,
+            room_id: None,
+            hardpoint_id: None,
+        }
+    }
+}
+
+/// Active continuous deckplan order for a crew member (`ADR-013`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Default)]
+pub enum DeckplanCrewOrder {
+    #[default]
+    Idle,
+    /// Navigate to a continuous ship-local position `[x, y]`.
+    MoveTo { pos: [f32; 2] },
+    /// Navigate to and man a submodule's `station_anchor`.
+    ManStation(PersistentId),
+    /// Navigate within reach of a `FireNode` and extinguish it.
+    FightFire(PersistentId),
+    /// Navigate within reach of a `BreachNode` and patch/seal it.
+    RepairBreach(PersistentId),
+    /// Navigate within reach of a severed `ConduitSegment` and repair it.
+    RepairConduit(PersistentId),
+}
+
+/// Macro navigation status for continuous room-portal crew movement (`ADR-013`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeckplanNavStatus {
+    #[default]
+    Idle,
+    Moving,
+    Arrived,
+    Working,
+    Blocked,
+}
+
+fn default_crew_collision_radius() -> f32 {
+    DEFAULT_CREW_COLLISION_RADIUS
+}
+
+/// Authoritative continuous ship-local pose and navigation state for a `CrewMember`
+/// aboard a `ShipDeckplan` (`ADR-013`).
+#[derive(Component, Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct DeckplanCrewLocation {
+    pub ship_id: PersistentId,
+    /// Ship-local continuous position `[x, y]`.
+    pub pos: [f32; 2],
+    /// Crew collision radius in ship-local units (`> 0.0`).
+    #[serde(default = "default_crew_collision_radius")]
+    pub collision_radius: f32,
+    /// Cached enclosing `Room` ID (derived deterministically from `pos`).
+    pub room_id: Option<PersistentId>,
+    /// Remaining macro-route sequence of open `DoorPortal` IDs (next portal at index `0`).
+    pub portal_path: Vec<PersistentId>,
+    /// Remaining macro-route sequence of destination `Room` IDs corresponding to `portal_path`.
+    pub room_path: Vec<PersistentId>,
+    /// Active continuous deckplan order.
+    pub order: DeckplanCrewOrder,
+    /// Current navigation status (`Idle`, `Moving`, `Arrived`, `Working`, `Blocked`).
+    pub nav_status: DeckplanNavStatus,
+    /// Continuous progress `[0.0, 1.0)` on multi-step repairs such as severed conduits.
+    pub work_progress: f32,
+}
+
+impl Default for DeckplanCrewLocation {
+    fn default() -> Self {
+        Self {
+            ship_id: PersistentId::default(),
+            pos: [0.0, 0.0],
+            collision_radius: DEFAULT_CREW_COLLISION_RADIUS,
+            room_id: None,
+            portal_path: Vec::new(),
+            room_path: Vec::new(),
+            order: DeckplanCrewOrder::Idle,
+            nav_status: DeckplanNavStatus::Idle,
+            work_progress: 0.0,
+        }
+    }
+}
+
 /// Ship-local 2D ray defined by origin and direction vector.
 ///
 /// Intersection distances (`t_ray`, `t_enter`, `t_exit`) are measured as Euclidean distances along
@@ -540,32 +755,57 @@ pub fn point_in_polygon(point: [f32; 2], vertices: &[[f32; 2]]) -> bool {
     inside
 }
 
-/// Computes the minimum Euclidean distance from `point` to the line segment `a..=b`.
+/// Projects `point` onto the line segment `a..=b` and returns the closest point on that segment.
 ///
-/// Returns `f32::INFINITY` if any input coordinate is non-finite.
-pub fn point_to_segment_distance(point: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+/// Returns `a` if the segment is degenerate (zero-length) or returns `[f32::NAN, f32::NAN]` if
+/// any input coordinate is non-finite.
+pub fn closest_point_on_segment(point: [f32; 2], a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
     if !is_finite_vec2(point) || !is_finite_vec2(a) || !is_finite_vec2(b) {
-        return f32::INFINITY;
+        return [f32::NAN, f32::NAN];
     }
     let ax = f64::from(a[0]);
     let ay = f64::from(a[1]);
-    let bx = f64::from(b[0]);
-    let by = f64::from(b[1]);
-    let px = f64::from(point[0]);
-    let py = f64::from(point[1]);
-
-    let abx = bx - ax;
-    let aby = by - ay;
+    let abx = f64::from(b[0]) - ax;
+    let aby = f64::from(b[1]) - ay;
     let len_sq = abx * abx + aby * aby;
     let t = if len_sq <= 1e-12 {
         0.0
     } else {
-        (((px - ax) * abx + (py - ay) * aby) / len_sq).clamp(0.0, 1.0)
+        (((f64::from(point[0]) - ax) * abx + (f64::from(point[1]) - ay) * aby) / len_sq)
+            .clamp(0.0, 1.0)
     };
-    let cx = ax + t * abx;
-    let cy = ay + t * aby;
-    let dx = px - cx;
-    let dy = py - cy;
+    [(ax + t * abx) as f32, (ay + t * aby) as f32]
+}
+
+/// Computes the arithmetic centroid of finite vertices in `vertices` (`[0.0, 0.0]` if none).
+pub(crate) fn polygon_centroid(vertices: &[[f32; 2]]) -> [f32; 2] {
+    let mut sx = 0.0_f64;
+    let mut sy = 0.0_f64;
+    let mut count = 0_usize;
+    for &v in vertices {
+        if is_finite_vec2(v) {
+            sx += f64::from(v[0]);
+            sy += f64::from(v[1]);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        [0.0, 0.0]
+    } else {
+        [(sx / count as f64) as f32, (sy / count as f64) as f32]
+    }
+}
+
+/// Computes the minimum Euclidean distance from `point` to the line segment `a..=b`.
+///
+/// Returns `f32::INFINITY` if any input coordinate is non-finite.
+pub fn point_to_segment_distance(point: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let closest = closest_point_on_segment(point, a, b);
+    if !is_finite_vec2(closest) {
+        return f32::INFINITY;
+    }
+    let dx = f64::from(point[0]) - f64::from(closest[0]);
+    let dy = f64::from(point[1]) - f64::from(closest[1]);
     (dx * dx + dy * dy).sqrt() as f32
 }
 

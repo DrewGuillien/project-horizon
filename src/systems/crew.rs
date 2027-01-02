@@ -183,6 +183,93 @@ pub fn is_tile_walkable(tile: &ShipTile) -> bool {
     }
 }
 
+/// Returns the baseline breathable gas drain rate (%/s) for `exertion`.
+#[inline]
+pub(crate) fn exertion_o2_drain_rate(exertion: CrewExertion, config: &CrewSimConfig) -> f32 {
+    match exertion {
+        CrewExertion::Idle => config.idle_o2_drain_per_sec,
+        CrewExertion::Moving => config.moving_o2_drain_per_sec,
+        CrewExertion::Working => config.working_o2_drain_per_sec,
+        CrewExertion::FightingFire => config.fighting_fire_o2_drain_per_sec,
+    }
+}
+
+/// Returns `(gas_id, min_safe_pct)` for the active species (defaulting to `"oxygen"`).
+#[inline]
+pub(crate) fn species_breathable_gas<'a>(
+    species: Option<&'a SpeciesDef>,
+    config: &CrewSimConfig,
+) -> Option<(&'a str, f32)> {
+    match species {
+        Some(spec) => spec
+            .breathable_gas
+            .as_ref()
+            .map(|b| (b.gas_id.as_str(), b.min_safe_pct)),
+        None => Some(("oxygen", config.low_o2_threshold_pct)),
+    }
+}
+
+/// Returns the clamped `[0.0, 100.0]` percentage of `gas_id` in `gases` (`0.0` if absent/non-finite).
+#[inline]
+fn map_gas_pct(gases: &HashMap<String, f32>, gas_id: &str) -> f32 {
+    gases
+        .get(gas_id)
+        .copied()
+        .filter(|v| v.is_finite())
+        .map_or(0.0, |v| v.clamp(0.0, 100.0))
+}
+
+/// Returns `true` if `gases` violates breathable minimums, exceeds toxic maximums, or contains
+/// non-finite entries for any monitored gas of `species`.
+pub(crate) fn is_gas_mix_hazardous_for_species(
+    gases: &HashMap<String, f32>,
+    config: &CrewSimConfig,
+    species: Option<&SpeciesDef>,
+) -> bool {
+    let has_nonfinite_gas = |gas_id: &str| gases.get(gas_id).is_some_and(|v| !v.is_finite());
+
+    if let Some(spec) = species {
+        if let Some(breathable) = &spec.breathable_gas
+            && (has_nonfinite_gas(&breathable.gas_id)
+                || map_gas_pct(gases, &breathable.gas_id) < sanitize_pct(breathable.min_safe_pct))
+        {
+            return true;
+        }
+        for toxic in &spec.toxic_gases {
+            if has_nonfinite_gas(&toxic.gas_id)
+                || map_gas_pct(gases, &toxic.gas_id) > sanitize_pct(toxic.max_safe_pct)
+            {
+                return true;
+            }
+        }
+        false
+    } else {
+        has_nonfinite_gas("oxygen") || map_gas_pct(gases, "oxygen") < config.low_o2_threshold_pct
+    }
+}
+
+/// Sums toxic gas health damage per second from `gases` in deterministic sorted gas-ID order.
+pub(crate) fn toxic_gas_damage_per_sec(
+    gases: &HashMap<String, f32>,
+    species: Option<&SpeciesDef>,
+) -> f32 {
+    let Some(spec) = species else {
+        return 0.0;
+    };
+    let mut toxic_refs: Vec<_> = spec.toxic_gases.iter().collect();
+    toxic_refs.sort_by(|a, b| a.gas_id.cmp(&b.gas_id));
+    let mut total = 0.0_f32;
+    for toxic in toxic_refs {
+        let max_safe = sanitize_pct(toxic.max_safe_pct);
+        let current_pct = sanitize_pct(map_gas_pct(gases, &toxic.gas_id));
+        if current_pct > max_safe && max_safe < 100.0 {
+            let excess_ratio = ((current_pct - max_safe) / (100.0 - max_safe)).clamp(0.0, 1.0);
+            total += sanitize_nonneg(toxic.damage_per_sec) * excess_ratio;
+        }
+    }
+    total
+}
+
 /// Returns `true` if `tile` poses fire, hypoxia, or toxic gas hazards for `species`
 /// (falling back to `config.low_o2_threshold_pct` on `"oxygen"` when `species` is `None`).
 #[inline]
@@ -195,27 +282,7 @@ pub fn is_tile_hazardous_for_species(
     if fire_unsafe {
         return true;
     }
-
-    let has_nonfinite_gas = |gas_id: &str| tile.gases.get(gas_id).is_some_and(|v| !v.is_finite());
-
-    if let Some(spec) = species {
-        if let Some(breathable) = &spec.breathable_gas
-            && (has_nonfinite_gas(&breathable.gas_id)
-                || tile.gas_pct(&breathable.gas_id) < sanitize_pct(breathable.min_safe_pct))
-        {
-            return true;
-        }
-        for toxic in &spec.toxic_gases {
-            if has_nonfinite_gas(&toxic.gas_id)
-                || tile.gas_pct(&toxic.gas_id) > sanitize_pct(toxic.max_safe_pct)
-            {
-                return true;
-            }
-        }
-        false
-    } else {
-        has_nonfinite_gas("oxygen") || tile.gas_pct("oxygen") < config.low_o2_threshold_pct
-    }
+    is_gas_mix_hazardous_for_species(&tile.gases, config, species)
 }
 
 /// Returns `true` if `tile` has active fire or oxygen below `config.low_o2_threshold_pct`.
@@ -864,20 +931,8 @@ pub fn step_crew_respiration_and_health(
         return;
     };
 
-    let base_drain_rate = match exertion {
-        CrewExertion::Idle => config.idle_o2_drain_per_sec,
-        CrewExertion::Moving => config.moving_o2_drain_per_sec,
-        CrewExertion::Working => config.working_o2_drain_per_sec,
-        CrewExertion::FightingFire => config.fighting_fire_o2_drain_per_sec,
-    };
-
-    let breathable: Option<(&str, f32)> = match species {
-        Some(spec) => spec
-            .breathable_gas
-            .as_ref()
-            .map(|b| (b.gas_id.as_str(), b.min_safe_pct)),
-        None => Some(("oxygen", config.low_o2_threshold_pct)),
-    };
+    let base_drain_rate = exertion_o2_drain_rate(exertion, config);
+    let breathable = species_breathable_gas(species, config);
 
     let mut health_loss = 0.0_f32;
     if let Some((gas_id, min_safe_pct)) = breathable {
@@ -893,16 +948,7 @@ pub fn step_crew_respiration_and_health(
         }
     }
 
-    if let Some(spec) = species {
-        for toxic in &spec.toxic_gases {
-            let max_safe = sanitize_pct(toxic.max_safe_pct);
-            let current_pct = sanitize_pct(tile.gas_pct(&toxic.gas_id));
-            if current_pct > max_safe && max_safe < 100.0 {
-                let excess_ratio = ((current_pct - max_safe) / (100.0 - max_safe)).clamp(0.0, 1.0);
-                health_loss += sanitize_nonneg(toxic.damage_per_sec) * excess_ratio * dt_secs;
-            }
-        }
-    }
+    health_loss += toxic_gas_damage_per_sec(&tile.gases, species) * dt_secs;
 
     let fire = sanitize_pct(tile.fire_intensity);
     if fire > 0.0 {

@@ -1,7 +1,7 @@
 //! Deterministic `FixedUpdate` per-room multi-gas atmosphere diffusion, `BreachNode` venting,
 //! and `FireNode` combustion/spread/extinguish simulation for `ShipDeckplan` (`ADR-004`, `ADR-013`).
 
-use crate::components::deckplan::is_finite_vec2;
+use crate::components::deckplan::{is_finite_vec2, polygon_centroid};
 use crate::components::{
     DECKPLAN_LEGACY_TILE_UNITS, DEFAULT_DOOR_PORTAL_WIDTH, DoorPortal, FireNode, PersistentId,
     Room, ShipDeckplan,
@@ -127,7 +127,7 @@ pub fn step_deckplan_atmosphere_and_fire_with_ids(
     step_deckplan_with_index(deckplan, &index, dt_secs, config, gas_defs, next_id);
 }
 
-fn step_deckplan_with_index(
+pub(crate) fn step_deckplan_with_index(
     deckplan: &mut ShipDeckplan,
     index: &DeckplanAtmoIndex,
     dt_secs: f32,
@@ -143,7 +143,7 @@ fn step_deckplan_with_index(
 
 /// Canonical, ID-sorted lookup tables for a `ShipDeckplan` snapshot (deduplicating duplicate
 /// `PersistentId`s deterministically, first entry wins).
-struct DeckplanAtmoIndex {
+pub(crate) struct DeckplanAtmoIndex {
     /// `room_id.0 -> (room_vec_idx, positive_finite_area_or_0)`.
     rooms: BTreeMap<u64, (usize, f64)>,
     /// Canonical interior portals (`door_open`, `room_b.is_some()`, distinct valid positive-area
@@ -163,7 +163,7 @@ struct CanonicalPortal {
 }
 
 impl DeckplanAtmoIndex {
-    fn build(deckplan: &ShipDeckplan) -> Self {
+    pub(crate) fn build(deckplan: &ShipDeckplan) -> Self {
         let mut rooms: BTreeMap<u64, (usize, f64)> = BTreeMap::new();
         for (idx, room) in deckplan.rooms.iter().enumerate() {
             let raw_area = f64::from(room.area());
@@ -255,7 +255,7 @@ impl DeckplanAtmoIndex {
     }
 }
 
-fn next_fallback_fire_id(deckplan: &ShipDeckplan) -> u64 {
+pub(crate) fn next_fallback_fire_id(deckplan: &ShipDeckplan) -> u64 {
     deckplan
         .fire_nodes
         .iter()
@@ -280,20 +280,7 @@ fn resolve_portal_anchor(
         }
     }
     if let Some(&(room_idx, _)) = rooms.get(&fallback_room_id.0) {
-        let room = &deckplan.rooms[room_idx];
-        let mut sx = 0.0_f64;
-        let mut sy = 0.0_f64;
-        let mut count = 0_usize;
-        for &v in &room.polygon {
-            if is_finite_vec2(v) {
-                sx += f64::from(v[0]);
-                sy += f64::from(v[1]);
-                count += 1;
-            }
-        }
-        if count > 0 {
-            return [(sx / count as f64) as f32, (sy / count as f64) as f32];
-        }
+        return polygon_centroid(&deckplan.rooms[room_idx].polygon);
     }
     [0.0, 0.0]
 }
@@ -394,7 +381,7 @@ fn fires_need_step(
     false
 }
 
-fn deckplan_needs_step(
+pub(crate) fn deckplan_needs_step(
     deckplan: &ShipDeckplan,
     index: &DeckplanAtmoIndex,
     config: &AtmosphereFireConfig,

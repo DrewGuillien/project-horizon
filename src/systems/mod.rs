@@ -4,6 +4,8 @@ pub mod atmosphere;
 pub mod commands;
 pub mod crew;
 pub mod deckplan_atmosphere;
+pub mod deckplan_crew;
+pub mod deckplan_nav;
 pub mod deckplan_power;
 pub mod power;
 pub mod space_physics;
@@ -49,6 +51,12 @@ pub use deckplan_atmosphere::{
     DECKPLAN_REF_PORTAL_WIDTH, DECKPLAN_REF_ROOM_AREA, DEFAULT_SPREAD_FIRE_RADIUS,
     deckplan_atmosphere_and_fire_system, step_deckplan_atmosphere_and_fire,
     step_deckplan_atmosphere_and_fire_with_ids,
+};
+pub use deckplan_crew::{
+    AssignDeckplanCrewOrder, DeckplanRoute, DeckplanSubmoduleRef, apply_assign_deckplan_crew_order,
+    apply_assign_deckplan_crew_order_system, deckplan_interior_simulation_system,
+    find_deckplan_portal_path, find_enclosing_room, step_deckplan_crew_on_ship,
+    step_deckplan_crew_respiration_and_health,
 };
 pub use deckplan_power::{
     DeckplanPowerCache, DeckplanPowerState, deckplan_power_flood_fill_system,
@@ -102,6 +110,7 @@ impl Plugin for SimPlugin {
             .add_message::<SetSimClock>()
             .add_message::<ToggleDoor>()
             .add_message::<AssignCrewOrder>()
+            .add_message::<AssignDeckplanCrewOrder>()
             .add_message::<SetBezierFlightPlan>()
             .add_message::<ClearBezierFlightPlan>()
             .add_message::<SelectCombatTarget>()
@@ -133,6 +142,7 @@ impl Plugin for SimPlugin {
                 apply_clock_commands_system,
                 apply_door_commands_system,
                 apply_assign_crew_order_system,
+                apply_assign_deckplan_crew_order_system,
                 apply_bezier_flight_plan_commands_system,
                 apply_combat_target_commands_system,
                 apply_weapon_firing_mode_commands_system,
@@ -162,7 +172,7 @@ impl Plugin for SimPlugin {
                 power_flood_fill_system,
                 deckplan_power_flood_fill_system,
                 interior_simulation_system,
-                deckplan_atmosphere_and_fire_system,
+                deckplan_interior_simulation_system,
                 space_flight_system,
             )
                 .chain(),

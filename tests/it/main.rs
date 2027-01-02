@@ -7,6 +7,7 @@ mod crew_orders_ui;
 mod crew_sim;
 mod deckplan_atmosphere;
 mod deckplan_catalog;
+mod deckplan_crew;
 mod deckplan_power;
 mod deep_scars;
 mod diegetic_overlays;
