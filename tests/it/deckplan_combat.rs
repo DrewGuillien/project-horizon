@@ -162,6 +162,8 @@ fn make_single_room_deckplan(gases: &[(&str, f32)]) -> ShipDeckplan {
     }
 }
 
+const THERMAL_HEAT_PER_DAMAGE: f32 = 0.45;
+
 #[allow(clippy::too_many_arguments)]
 fn make_projectile(
     owner_id: PersistentId,
@@ -175,7 +177,7 @@ fn make_projectile(
     shield_drain: f32,
 ) -> Projectile {
     let heat_impulse = match profile {
-        DamageProfile::Thermal => damage * 0.45,
+        DamageProfile::Thermal => damage * THERMAL_HEAT_PER_DAMAGE,
         DamageProfile::Kinetic => 0.0,
     };
     Projectile {
@@ -463,7 +465,7 @@ fn kinetic_shot_severs_conduit_drops_power_damages_wall_sub_spawns_breach_and_sc
         ))
         .id();
 
-    let reactor_ent = app
+    let _reactor_ent = app
         .world_mut()
         .spawn((
             reactor_pid,
@@ -502,7 +504,6 @@ fn kinetic_shot_severs_conduit_drops_power_damages_wall_sub_spawns_breach_and_sc
         .get::<DeckplanPowerState>(ship_ent)
         .expect("power state created");
     assert!(power_before.is_submodule_powered(shield_pid));
-    let _ = reactor_ent;
 
     // Fire heavy kinetic slug from west (-140, 0) moving east (+2000, 0) through:
     // exterior wall 1004 (x=-100) -> conduit 701 (x=-60) -> submodule 902 (x=20) -> east wall 1002 (x=100).
@@ -1286,7 +1287,8 @@ fn starter_ships_helios_spine_sever_vs_aegis_redundant_loop() {
     let registry = DataRegistry::load_from_dir("assets/data").expect("assets/data valid");
 
     // 1. Helios Gladius Mk.I: single spine conduit 8003 at y=0, x in [24, 128].
-    //    Severing it from the port side disconnects Bridge (9510, 9511, 9512) and PD turret (9507).
+    //    Severing it from the port side disconnects nose finisher cannon (9510), helm (9511),
+    //    fire control (9512), and PD turret (9507).
     let mut app_helios = setup_sim_app(1);
     app_helios.insert_resource(registry.clone());
     let (helios_ent, helios_subs) = spawn_real_deckplan_ship(
@@ -1302,7 +1304,7 @@ fn starter_ships_helios_spine_sever_vs_aegis_redundant_loop() {
             .world()
             .get::<DeckplanPowerState>(helios_ent)
             .unwrap()
-            .is_submodule_powered(PersistentId(9510))
+            .is_submodule_powered(PersistentId(9511))
     );
 
     let helios_shot = make_projectile(
@@ -1334,13 +1336,15 @@ fn starter_ships_helios_spine_sever_vs_aegis_redundant_loop() {
         .unwrap();
     let helm_sub = app_helios
         .world()
-        .get::<Submodule>(helios_subs[&9510])
+        .get::<Submodule>(helios_subs[&9511])
         .unwrap();
     assert_eq!(
-        deckplan_submodule_power_state(h_power, PersistentId(9510), helm_sub),
+        deckplan_submodule_power_state(h_power, PersistentId(9511), helm_sub),
         SubmodulePowerState::Disconnected,
-        "Helios helm must lose power when spine conduit 8003 is severed"
+        "Helios helm (9511) must lose power when spine conduit 8003 is severed"
     );
+    assert!(!h_power.is_submodule_powered(PersistentId(9510)));
+    assert!(!h_power.is_submodule_powered(PersistentId(9512)));
     assert!(!h_power.is_submodule_powered(PersistentId(9507)));
 
     // 2. Aegis Mule Mk.I: redundant loop — severing the center rail conduit 7015 (and port rail
@@ -1550,4 +1554,201 @@ fn degenerate_inputs_and_missing_id_gen_are_panic_free() {
     let dp_after = app.world().get::<ShipDeckplan>(ship_ent).unwrap();
     assert!(!dp_after.breach_nodes.is_empty());
     assert!(!dp_after.scar_nodes.is_empty());
+}
+
+#[test]
+fn translated_and_rotated_deckplan_always_hits_entry_exterior_wall_first() {
+    // Test multiple arbitrary non-axis-aligned ship transforms & local entry walls.
+    // Wall 1004: west (-100, -60..60), Wall 1002: east (+100, -60..60),
+    // Wall 1001: starboard/south (-100..100, -60), Wall 1003: port/north (-100..100, +60).
+    type EntryWallCase = (f64, f64, f32, [f32; 2], [f32; 2], u64);
+    let cases: &[EntryWallCase] = &[
+        (317.3, -184.7, 0.43, [-140.0, 12.0], [1.0, -0.08], 1004),
+        (-250.5, 412.2, 1.19, [145.0, -18.0], [-1.0, 0.12], 1002),
+        (1024.0, 512.0, -2.31, [20.0, 110.0], [-0.15, -1.0], 1003),
+        (-812.4, -333.9, 2.74, [-25.0, -110.0], [0.1, 1.0], 1001),
+        (
+            45.1,
+            88.9,
+            std::f32::consts::FRAC_PI_4,
+            [-140.0, 0.0],
+            [1.0, 0.0],
+            1004,
+        ),
+    ];
+
+    for &(sx, sy, rot, local_start, local_dir, expected_entry_wall) in cases {
+        let (sin_r, cos_r) = f64::from(rot).sin_cos();
+        let to_world = |p: [f32; 2]| -> [f64; 2] {
+            [
+                sx + f64::from(p[0]) * cos_r - f64::from(p[1]) * sin_r,
+                sy + f64::from(p[0]) * sin_r + f64::from(p[1]) * cos_r,
+            ]
+        };
+        let dir_world = |d: [f32; 2]| -> [f32; 2] {
+            let len = f64::from(d[0]).hypot(f64::from(d[1]));
+            let (nx, ny) = (f64::from(d[0]) / len, f64::from(d[1]) / len);
+            [
+                (nx * cos_r - ny * sin_r) as f32,
+                (nx * sin_r + ny * cos_r) as f32,
+            ]
+        };
+
+        let w_start = to_world(local_start);
+        let w_dir = dir_world(local_dir);
+        let speed = 5000.0_f32;
+
+        // 1. Low-energy shot (damage 15 < armor 25) must be stopped by the entry exterior wall:
+        //    only armor chip damage on expected_entry_wall, zero breach/scar/conduit/submodule hits.
+        let mut app_low = setup_sim_app(1);
+        let ship_pid = PersistentId(400);
+        let sub_pid = PersistentId(902);
+        let ship_ent = app_low
+            .world_mut()
+            .spawn((
+                ship_pid,
+                make_test_hull("rot_low", 500.0),
+                make_single_room_deckplan(&[("oxygen", 100.0)]),
+                SpaceTransform {
+                    x: sx,
+                    y: sy,
+                    rotation: rot,
+                },
+                SpaceVelocity::default(),
+                BezierFlightPlan::default(),
+            ))
+            .id();
+        let sub_ent = app_low
+            .world_mut()
+            .spawn((
+                sub_pid,
+                make_sub(ship_pid, SubmoduleCategory::CargoBay, 0.0, 1.0, 100.0),
+                make_pose(
+                    ship_pid,
+                    [0.0, 0.0],
+                    0.0,
+                    DeckplanFootprint::Circle { radius: 22.0 },
+                    Some(101),
+                ),
+            ))
+            .id();
+        app_low.world_mut().spawn((
+            PersistentId(700),
+            make_projectile(
+                PersistentId(1),
+                w_start,
+                [w_dir[0] * speed, w_dir[1] * speed],
+                DamageProfile::Kinetic,
+                15.0,
+                0.0,
+                0.5,
+                1.0,
+                0.0,
+            ),
+        ));
+        app_low.update();
+
+        let dp_low = app_low.world().get::<ShipDeckplan>(ship_ent).unwrap();
+        let entry_w_low = dp_low
+            .walls
+            .iter()
+            .find(|w| w.id == PersistentId(expected_entry_wall))
+            .unwrap();
+        assert_approx(
+            entry_w_low.integrity,
+            entry_w_low.max_integrity - 15.0 * 0.25,
+            1e-3,
+            "low-energy shot applies only armor chip to entry wall",
+        );
+        for other_w in dp_low
+            .walls
+            .iter()
+            .filter(|w| w.id != PersistentId(expected_entry_wall))
+        {
+            assert_approx(
+                other_w.integrity,
+                other_w.max_integrity,
+                1e-4,
+                "other walls untouched when entry wall stops shot",
+            );
+        }
+        assert!(
+            dp_low.breach_nodes.is_empty(),
+            "armor-stopped shot must not breach interior"
+        );
+        assert!(
+            dp_low.scar_nodes.is_empty(),
+            "armor-stopped shot must not spawn scars"
+        );
+        assert_eq!(
+            dp_low.conduit_segment_intact(PersistentId(701)),
+            Some(true),
+            "armor-stopped shot must not sever conduit"
+        );
+        assert_approx(
+            app_low.world().get::<Submodule>(sub_ent).unwrap().health,
+            100.0,
+            1e-4,
+            "armor-stopped shot must not damage interior submodule",
+        );
+
+        // 2. High-energy piercing shot must damage expected_entry_wall with armor reduction
+        //    and anchor a BreachNode + ScarNode to that exact entry exterior wall.
+        let mut app_high = setup_sim_app(1);
+        let ship_ent_h = app_high
+            .world_mut()
+            .spawn((
+                ship_pid,
+                make_test_hull("rot_high", 500.0),
+                make_single_room_deckplan(&[("oxygen", 100.0)]),
+                SpaceTransform {
+                    x: sx,
+                    y: sy,
+                    rotation: rot,
+                },
+                SpaceVelocity::default(),
+                BezierFlightPlan::default(),
+            ))
+            .id();
+        app_high.world_mut().spawn((
+            PersistentId(701),
+            make_projectile(
+                PersistentId(1),
+                w_start,
+                [w_dir[0] * speed, w_dir[1] * speed],
+                DamageProfile::Kinetic,
+                110.0,
+                0.7,
+                0.6,
+                1.0,
+                0.0,
+            ),
+        ));
+        app_high.update();
+
+        let dp_high = app_high.world().get::<ShipDeckplan>(ship_ent_h).unwrap();
+        let entry_w_high = dp_high
+            .walls
+            .iter()
+            .find(|w| w.id == PersistentId(expected_entry_wall))
+            .unwrap();
+        assert!(
+            entry_w_high.integrity < entry_w_high.max_integrity,
+            "piercing shot must damage entry exterior wall {expected_entry_wall} at ({sx}, {sy}, rot={rot})"
+        );
+        assert!(
+            dp_high
+                .breach_nodes
+                .iter()
+                .any(|b| b.wall_segment_id == Some(PersistentId(expected_entry_wall))),
+            "piercing shot must breach entry exterior wall {expected_entry_wall} at ({sx}, {sy}, rot={rot})"
+        );
+        assert!(
+            dp_high
+                .scar_nodes
+                .iter()
+                .any(|s| s.wall_segment_id == Some(PersistentId(expected_entry_wall))),
+            "piercing shot must scar entry exterior wall {expected_entry_wall} at ({sx}, {sy}, rot={rot})"
+        );
+    }
 }

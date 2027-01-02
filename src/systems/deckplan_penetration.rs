@@ -17,10 +17,12 @@ use crate::systems::deckplan_atmosphere::room_oxidizer_pct;
 use crate::systems::deckplan_nav::find_enclosing_room;
 use crate::systems::power::apply_submodule_heat_impulse;
 use crate::systems::space_physics::{
-    ARMOR_CHIP_INTEGRITY_FACTOR, BREACH_ENERGY_SCALE, DEFAULT_RAYCAST_SCAR_IMPULSE,
-    IMPACT_SCAR_MIN_ENERGY, IMPACT_SCAR_STRESS_SCALE, KINETIC_BREACH_MULT,
-    KINETIC_CONDUIT_SEVER_THRESHOLD, KINETIC_FIRE_ENERGY_SCALE, THERMAL_BREACH_MULT,
-    THERMAL_CONDUIT_SEVER_THRESHOLD, THERMAL_FIRE_ENERGY_SCALE,
+    ARMOR_CHIP_INTEGRITY_FACTOR, BREACH_ENERGY_SCALE, DEFAULT_THERMAL_HEAT_PER_ENERGY,
+    EXTERIOR_PEN_COST_FACTOR, IMPACT_SCAR_MIN_ENERGY, IMPACT_SCAR_STRESS_SCALE,
+    INTERIOR_PEN_COST_FACTOR, KINETIC_BREACH_MULT, KINETIC_CONDUIT_SEVER_THRESHOLD,
+    KINETIC_FIRE_ENERGY_SCALE, SUBMODULE_PASS_COST_BASE, THERMAL_BREACH_MULT,
+    THERMAL_CONDUIT_SEVER_THRESHOLD, THERMAL_FIRE_ENERGY_SCALE, WALL_EXTERIOR_PASS_COST_BASE,
+    WALL_INTERIOR_PASS_COST_BASE,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -35,10 +37,6 @@ const FIRE_MERGE_RADIUS: f32 = 24.0;
 
 /// Merge radius for intensifying an existing `BreachNode` on the same `WallSegment`.
 const BREACH_MERGE_RADIUS: f32 = 16.0;
-
-/// Fallback heat impulse per post-armor energy unit when a caller passes `heat_impulse == 0.0`
-/// for a `DamageProfile::Thermal` hit.
-const DEFAULT_THERMAL_HEAT_PER_ENERGY: f32 = 0.45;
 
 /// Minimum finite ray length when no hull polygon bounds are available.
 const DEFAULT_RAY_MAX_DIST: f32 = 2048.0;
@@ -119,6 +117,86 @@ pub(crate) fn next_fallback_deckplan_node_id(deckplan: &ShipDeckplan) -> u64 {
     max_fire.max(max_breach).max(max_scar).saturating_add(1)
 }
 
+#[inline]
+fn world_point_to_local(
+    pt: [f64; 2],
+    ship_tf: &SpaceTransform,
+    sin_r: f64,
+    cos_r: f64,
+) -> [f32; 2] {
+    let dx = pt[0] - ship_tf.x;
+    let dy = pt[1] - ship_tf.y;
+    [
+        (dx * cos_r + dy * sin_r) as f32,
+        (-dx * sin_r + dy * cos_r) as f32,
+    ]
+}
+
+#[inline]
+fn local_segment_ray(l0: [f32; 2], l1: [f32; 2]) -> Option<(Ray2D, f32)> {
+    let seg_dx = l1[0] - l0[0];
+    let seg_dy = l1[1] - l0[1];
+    let seg_len = f64::from(seg_dx).hypot(f64::from(seg_dy)) as f32;
+    if !seg_len.is_finite() || seg_len <= 1e-6 {
+        return None;
+    }
+    Some((
+        Ray2D {
+            origin: l0,
+            dir: [seg_dx, seg_dy],
+        },
+        seg_len,
+    ))
+}
+
+#[inline]
+fn interpolate_world_entry(p0: [f64; 2], p1: [f64; 2], t_ray: f32, seg_len: f32) -> [f64; 2] {
+    let t_frac = (f64::from(t_ray) / f64::from(seg_len)).clamp(0.0, 1.0);
+    [
+        p0[0] + (p1[0] - p0[0]) * t_frac,
+        p0[1] + (p1[1] - p0[1]) * t_frac,
+    ]
+}
+
+fn accumulate_deckplan_aabb(
+    deckplan: &ShipDeckplan,
+    include_hull: bool,
+    extra_points: &[[f32; 2]],
+) -> Option<([f32; 2], [f32; 2])> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut include = |pt: [f32; 2]| {
+        if is_finite_vec2(pt) {
+            min_x = min_x.min(pt[0]);
+            min_y = min_y.min(pt[1]);
+            max_x = max_x.max(pt[0]);
+            max_y = max_y.max(pt[1]);
+        }
+    };
+    if include_hull {
+        for &v in &deckplan.hull_polygon {
+            include(v);
+        }
+    }
+    for w in &deckplan.walls {
+        include(w.p0);
+        include(w.p1);
+    }
+    for n in &deckplan.conduit_nodes {
+        include(n.pos);
+    }
+    for &pt in extra_points {
+        include(pt);
+    }
+    if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+        Some(([min_x, min_y], [max_x, max_y]))
+    } else {
+        None
+    }
+}
+
 /// Converts a world-space point and direction into ship-local `Ray2D` coordinates on a
 /// `ShipDeckplan`, inverting ship translation and rotation.
 ///
@@ -143,20 +221,16 @@ pub fn world_to_deckplan_ray(
     }
     let ndx = f64::from(world_dir[0]) / dir_len;
     let ndy = f64::from(world_dir[1]) / dir_len;
-
-    let dx = world_point[0] - ship_tf.x;
-    let dy = world_point[1] - ship_tf.y;
     let (sin_r, cos_r) = f64::from(ship_tf.rotation).sin_cos();
 
-    let lx = (dx * cos_r + dy * sin_r) as f32;
-    let ly = (-dx * sin_r + dy * cos_r) as f32;
+    let origin = world_point_to_local(world_point, ship_tf, sin_r, cos_r);
     let dlx = (ndx * cos_r + ndy * sin_r) as f32;
     let dly = (-ndx * sin_r + ndy * cos_r) as f32;
-    if !is_finite_vec2([lx, ly]) || !is_finite_vec2([dlx, dly]) {
+    if !is_finite_vec2(origin) || !is_finite_vec2([dlx, dly]) {
         return None;
     }
     Some(Ray2D {
-        origin: [lx, ly],
+        origin,
         dir: [dlx, dly],
     })
 }
@@ -235,102 +309,17 @@ pub fn ray_circle_intersect(
     })
 }
 
-/// Tests whether a world-space projectile step `p0..=p1` intersects `deckplan.hull_polygon`
-/// (or falls back to the tight AABB of deckplan geometry when `hull_polygon` is empty).
+/// Tests whether a world-space projectile step `p0..=p1` intersects `deckplan.hull_polygon`.
 ///
-/// Returns `Some((world_entry, local_impact_angle_rad))` on hit, or `None` on miss/degenerate input.
+/// Returns `Some((world_entry, local_impact_angle_rad))` on hit, or `None` on miss, degenerate
+/// input, or when `hull_polygon.len() < 3`.
 pub fn segment_intersects_hull_polygon(
     p0: [f64; 2],
     p1: [f64; 2],
     ship_tf: &SpaceTransform,
     deckplan: &ShipDeckplan,
 ) -> Option<([f64; 2], f32)> {
-    if !ship_tf.x.is_finite()
-        || !ship_tf.y.is_finite()
-        || !ship_tf.rotation.is_finite()
-        || !p0[0].is_finite()
-        || !p0[1].is_finite()
-        || !p1[0].is_finite()
-        || !p1[1].is_finite()
-    {
-        return None;
-    }
-
-    let (sin_r, cos_r) = f64::from(ship_tf.rotation).sin_cos();
-    let dx0 = p0[0] - ship_tf.x;
-    let dy0 = p0[1] - ship_tf.y;
-    let l0 = [
-        (dx0 * cos_r + dy0 * sin_r) as f32,
-        (-dx0 * sin_r + dy0 * cos_r) as f32,
-    ];
-    let dx1 = p1[0] - ship_tf.x;
-    let dy1 = p1[1] - ship_tf.y;
-    let l1 = [
-        (dx1 * cos_r + dy1 * sin_r) as f32,
-        (-dx1 * sin_r + dy1 * cos_r) as f32,
-    ];
-    if !is_finite_vec2(l0) || !is_finite_vec2(l1) {
-        return None;
-    }
-
-    if deckplan.hull_polygon.len() >= 3 {
-        if point_in_polygon(l0, &deckplan.hull_polygon) {
-            return Some((p0, l0[1].atan2(l0[0])));
-        }
-        let seg_dx = l1[0] - l0[0];
-        let seg_dy = l1[1] - l0[1];
-        let seg_len = f64::from(seg_dx).hypot(f64::from(seg_dy)) as f32;
-        if !seg_len.is_finite() || seg_len <= 1e-6 {
-            return None;
-        }
-        let ray = Ray2D {
-            origin: l0,
-            dir: [seg_dx, seg_dy],
-        };
-        let n = deckplan.hull_polygon.len();
-        let mut best: Option<(f32, [f32; 2])> = None;
-        for i in 0..n {
-            let a = deckplan.hull_polygon[i];
-            let b = deckplan.hull_polygon[(i + 1) % n];
-            if let Some(hit) = ray_segment_intersect(ray, seg_len, a, b)
-                && best.is_none_or(|(best_t, _)| hit.t_ray.total_cmp(&best_t).is_lt())
-            {
-                best = Some((hit.t_ray, hit.point));
-            }
-        }
-        let (t_ray, hit_local) = best?;
-        let t_frac = (f64::from(t_ray) / f64::from(seg_len)).clamp(0.0, 1.0);
-        let world_entry = [
-            p0[0] + (p1[0] - p0[0]) * t_frac,
-            p0[1] + (p1[1] - p0[1]) * t_frac,
-        ];
-        return Some((world_entry, hit_local[1].atan2(hit_local[0])));
-    }
-
-    None
-}
-
-/// Computes whether `deckplan` contains any continuous geometry suitable for raycast penetration.
-#[inline]
-pub(crate) fn deckplan_has_geometry(deckplan: &ShipDeckplan) -> bool {
-    !deckplan.hull_polygon.is_empty()
-        || !deckplan.walls.is_empty()
-        || !deckplan.conduit_segments.is_empty()
-}
-
-/// Intersects a ship-local segment `p0..=p1` against the tight AABB of `deckplan` walls and
-/// conduit nodes when `hull_polygon` is empty.
-pub(crate) fn segment_intersects_deckplan_bounds(
-    p0: [f64; 2],
-    p1: [f64; 2],
-    ship_tf: &SpaceTransform,
-    deckplan: &ShipDeckplan,
-    extra_points: &[[f32; 2]],
-) -> Option<([f64; 2], f32)> {
-    if let Some(hit) = segment_intersects_hull_polygon(p0, p1, ship_tf, deckplan) {
-        return Some(hit);
-    }
-    if !deckplan.hull_polygon.is_empty()
+    if deckplan.hull_polygon.len() < 3
         || !ship_tf.x.is_finite()
         || !ship_tf.y.is_finite()
         || !ship_tf.rotation.is_finite()
@@ -342,101 +331,101 @@ pub(crate) fn segment_intersects_deckplan_bounds(
         return None;
     }
 
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    let mut include = |pt: [f32; 2]| {
-        if is_finite_vec2(pt) {
-            min_x = min_x.min(pt[0]);
-            min_y = min_y.min(pt[1]);
-            max_x = max_x.max(pt[0]);
-            max_y = max_y.max(pt[1]);
-        }
-    };
-    for w in &deckplan.walls {
-        include(w.p0);
-        include(w.p1);
-    }
-    for n in &deckplan.conduit_nodes {
-        include(n.pos);
-    }
-    for &pt in extra_points {
-        include(pt);
-    }
-    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+    let (sin_r, cos_r) = f64::from(ship_tf.rotation).sin_cos();
+    let l0 = world_point_to_local(p0, ship_tf, sin_r, cos_r);
+    let l1 = world_point_to_local(p1, ship_tf, sin_r, cos_r);
+    if !is_finite_vec2(l0) || !is_finite_vec2(l1) {
         return None;
     }
+
+    if point_in_polygon(l0, &deckplan.hull_polygon) {
+        return Some((p0, l0[1].atan2(l0[0])));
+    }
+    let (ray, seg_len) = local_segment_ray(l0, l1)?;
+    let n = deckplan.hull_polygon.len();
+    let mut best: Option<(f32, [f32; 2])> = None;
+    for i in 0..n {
+        let a = deckplan.hull_polygon[i];
+        let b = deckplan.hull_polygon[(i + 1) % n];
+        if let Some(hit) = ray_segment_intersect(ray, seg_len, a, b)
+            && best.is_none_or(|(best_t, _)| hit.t_ray.total_cmp(&best_t).is_lt())
+        {
+            best = Some((hit.t_ray, hit.point));
+        }
+    }
+    let (t_ray, hit_local) = best?;
+    let world_entry = interpolate_world_entry(p0, p1, t_ray, seg_len);
+    Some((world_entry, hit_local[1].atan2(hit_local[0])))
+}
+
+/// Computes whether `deckplan` contains any continuous geometry suitable for raycast penetration.
+#[inline]
+pub(crate) fn deckplan_has_geometry(deckplan: &ShipDeckplan) -> bool {
+    deckplan.hull_polygon.len() >= 3
+        || !deckplan.walls.is_empty()
+        || !deckplan.conduit_segments.is_empty()
+}
+
+/// Intersects a ship-local segment `p0..=p1` against `deckplan.hull_polygon` when valid, or the
+/// tight AABB of `deckplan` walls, conduit nodes, and `extra_points` when `hull_polygon` is empty.
+pub(crate) fn segment_intersects_deckplan_bounds(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    ship_tf: &SpaceTransform,
+    deckplan: &ShipDeckplan,
+    extra_points: &[[f32; 2]],
+) -> Option<([f64; 2], f32)> {
+    if let Some(hit) = segment_intersects_hull_polygon(p0, p1, ship_tf, deckplan) {
+        return Some(hit);
+    }
+    if deckplan.hull_polygon.len() >= 3
+        || !ship_tf.x.is_finite()
+        || !ship_tf.y.is_finite()
+        || !ship_tf.rotation.is_finite()
+        || !p0[0].is_finite()
+        || !p0[1].is_finite()
+        || !p1[0].is_finite()
+        || !p1[1].is_finite()
+    {
+        return None;
+    }
+
+    let ([min_x, min_y], [max_x, max_y]) = accumulate_deckplan_aabb(deckplan, false, extra_points)?;
     let hw = ((max_x - min_x) * 0.5).max(1.0);
     let hh = ((max_y - min_y) * 0.5).max(1.0);
     let cx = (min_x + max_x) * 0.5;
     let cy = (min_y + max_y) * 0.5;
 
     let (sin_r, cos_r) = f64::from(ship_tf.rotation).sin_cos();
-    let dx0 = p0[0] - ship_tf.x;
-    let dy0 = p0[1] - ship_tf.y;
-    let l0 = [
-        (dx0 * cos_r + dy0 * sin_r) as f32,
-        (-dx0 * sin_r + dy0 * cos_r) as f32,
-    ];
-    let dx1 = p1[0] - ship_tf.x;
-    let dy1 = p1[1] - ship_tf.y;
-    let l1 = [
-        (dx1 * cos_r + dy1 * sin_r) as f32,
-        (-dx1 * sin_r + dy1 * cos_r) as f32,
-    ];
-    let seg_dx = l1[0] - l0[0];
-    let seg_dy = l1[1] - l0[1];
-    let seg_len = f64::from(seg_dx).hypot(f64::from(seg_dy)) as f32;
-    if !seg_len.is_finite() || seg_len <= 1e-6 {
+    let l0 = world_point_to_local(p0, ship_tf, sin_r, cos_r);
+    let l1 = world_point_to_local(p1, ship_tf, sin_r, cos_r);
+    if !is_finite_vec2(l0) || !is_finite_vec2(l1) {
         return None;
     }
+    let (ray, seg_len) = local_segment_ray(l0, l1)?;
     let obb = OrientedBox2D {
         center: [cx, cy],
         half_extents: [hw, hh],
         rotation_rad: 0.0,
     };
-    let hit = ray_obb_intersect(
-        Ray2D {
-            origin: l0,
-            dir: [seg_dx, seg_dy],
-        },
-        seg_len,
-        PersistentId(0),
-        obb,
-    )?;
-    let t_frac = (f64::from(hit.t_enter) / f64::from(seg_len)).clamp(0.0, 1.0);
-    let world_entry = [
-        p0[0] + (p1[0] - p0[0]) * t_frac,
-        p0[1] + (p1[1] - p0[1]) * t_frac,
-    ];
+    let hit = ray_obb_intersect(ray, seg_len, PersistentId(0), obb)?;
+    let world_entry = interpolate_world_entry(p0, p1, hit.t_enter, seg_len);
     Some((world_entry, hit.point[1].atan2(hit.point[0])))
 }
 
 /// Computes a finite ray traversal distance spanning the deckplan's bounding diagonal.
-fn compute_ray_max_dist(deckplan: &ShipDeckplan, origin: [f32; 2]) -> f32 {
-    let mut min_x = origin[0];
-    let mut min_y = origin[1];
-    let mut max_x = origin[0];
-    let mut max_y = origin[1];
-    let mut include = |pt: [f32; 2]| {
-        if is_finite_vec2(pt) {
-            min_x = min_x.min(pt[0]);
-            min_y = min_y.min(pt[1]);
-            max_x = max_x.max(pt[0]);
-            max_y = max_y.max(pt[1]);
-        }
+fn compute_ray_max_dist(
+    deckplan: &ShipDeckplan,
+    origin: [f32; 2],
+    sub_positions: &[[f32; 2]],
+) -> f32 {
+    let mut extras = Vec::with_capacity(1 + sub_positions.len());
+    extras.push(origin);
+    extras.extend_from_slice(sub_positions);
+    let Some(([min_x, min_y], [max_x, max_y])) = accumulate_deckplan_aabb(deckplan, true, &extras)
+    else {
+        return DEFAULT_RAY_MAX_DIST;
     };
-    for &v in &deckplan.hull_polygon {
-        include(v);
-    }
-    for w in &deckplan.walls {
-        include(w.p0);
-        include(w.p1);
-    }
-    for n in &deckplan.conduit_nodes {
-        include(n.pos);
-    }
     let diag = f64::from(max_x - min_x).hypot(f64::from(max_y - min_y)) as f32;
     if diag.is_finite() && diag > 0.0 {
         (diag + 64.0).max(DEFAULT_RAY_MAX_DIST)
@@ -639,13 +628,13 @@ pub fn apply_projectile_deckplan_raycast_with_ids(
     let Some(ray) = world_to_deckplan_ray(world_impact_point, world_dir, ship_tf) else {
         return report;
     };
-    let max_dist = compute_ray_max_dist(deckplan, ray.origin);
-
     let sub_refs: Vec<(PersistentId, &DeckplanSubmodulePose)> = submodules
         .iter()
         .filter(|(_, pose, sub)| sub.ship_id == ship_pid && pose.ship_id == ship_pid)
         .map(|(pid, pose, _)| (*pid, *pose))
         .collect();
+    let sub_positions: Vec<[f32; 2]> = sub_refs.iter().map(|(_, pose)| pose.pos).collect();
+    let max_dist = compute_ray_max_dist(deckplan, ray.origin, &sub_positions);
     let hits = collect_deckplan_ray_hits(deckplan, &sub_refs, ray, max_dist);
     if hits.is_empty() {
         report.remaining_energy = energy;
@@ -739,9 +728,7 @@ fn nearby_scar_conduit_reliability(deckplan: &ShipDeckplan, point: [f32; 2]) -> 
         if !is_finite_vec2(scar.pos) || !scar.radius.is_finite() || scar.radius <= 0.0 {
             continue;
         }
-        let dx = f64::from(point[0]) - f64::from(scar.pos[0]);
-        let dy = f64::from(point[1]) - f64::from(scar.pos[1]);
-        if dx * dx + dy * dy <= f64::from(scar.radius) * f64::from(scar.radius) {
+        if dist_sq_f64(point, scar.pos) <= f64::from(scar.radius) * f64::from(scar.radius) {
             worst_level = worst_level.max(scar.clamped_level());
         }
     }
@@ -905,9 +892,9 @@ fn resolve_wall_hit(
         let post_armor_energy = (*energy - absorbed_by_armor).max(0.0);
 
         let pass_through_cost = if wall.is_exterior {
-            10.0 * (1.0 - pen * 0.60)
+            WALL_EXTERIOR_PASS_COST_BASE * (1.0 - pen * EXTERIOR_PEN_COST_FACTOR)
         } else {
-            10.0 * (1.0 - pen * 0.50)
+            WALL_INTERIOR_PASS_COST_BASE * (1.0 - pen * INTERIOR_PEN_COST_FACTOR)
         };
         let wall_damage = post_armor_energy.min(pass_through_cost);
         let armor_chip = absorbed_by_armor * ARMOR_CHIP_INTEGRITY_FACTOR;
@@ -1049,7 +1036,7 @@ fn resolve_submodule_hit(
     };
 
     let post_armor_energy = *energy;
-    let pass_through_cost = 8.0 * (1.0 - pen * 0.50);
+    let pass_through_cost = SUBMODULE_PASS_COST_BASE * (1.0 - pen * INTERIOR_PEN_COST_FACTOR);
     let sub_damage = post_armor_energy.min(pass_through_cost);
     let heat_delta = if heat_in > 0.0 {
         heat_in
@@ -1140,6 +1127,3 @@ fn resolve_submodule_hit(
         }
     }
 }
-
-/// Keeps `DEFAULT_RAYCAST_SCAR_IMPULSE` re-exported cleanly for callers inspecting defaults.
-pub const DECKPLAN_DEFAULT_RAYCAST_SCAR_IMPULSE: f32 = DEFAULT_RAYCAST_SCAR_IMPULSE;

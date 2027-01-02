@@ -49,9 +49,16 @@ pub(crate) const THERMAL_FIRE_ENERGY_SCALE: f32 = 1.5;
 pub(crate) const KINETIC_FIRE_ENERGY_SCALE: f32 = 0.25;
 pub(crate) const KINETIC_CONDUIT_SEVER_THRESHOLD: f32 = 4.0;
 pub(crate) const THERMAL_CONDUIT_SEVER_THRESHOLD: f32 = 35.0;
-pub(crate) const DEFAULT_RAYCAST_SCAR_IMPULSE: f32 = 0.35;
+pub const DEFAULT_RAYCAST_SCAR_IMPULSE: f32 = 0.35;
 pub(crate) const IMPACT_SCAR_MIN_ENERGY: f32 = 12.0;
 pub(crate) const IMPACT_SCAR_STRESS_SCALE: f32 = 0.04;
+pub(crate) const WALL_EXTERIOR_PASS_COST_BASE: f32 = 10.0;
+pub(crate) const WALL_INTERIOR_PASS_COST_BASE: f32 = 10.0;
+pub(crate) const SUBMODULE_PASS_COST_BASE: f32 = 8.0;
+pub(crate) const EXTERIOR_PEN_COST_FACTOR: f32 = 0.60;
+pub(crate) const INTERIOR_PEN_COST_FACTOR: f32 = 0.50;
+pub(crate) const SHIELD_BLOCKED_HEAT_SCALE: f32 = 0.35;
+pub(crate) const DEFAULT_THERMAL_HEAT_PER_ENERGY: f32 = 0.45;
 
 const FALLBACK_THRUSTER_SPEC: ThrusterSpec = ThrusterSpec {
     thrust_kn: 400.0,
@@ -1636,7 +1643,7 @@ fn step_weapon_mount_and_fire(
     state.shots_fired = state.shots_fired.saturating_add(1);
 
     let heat_impulse = match w_spec.damage_profile {
-        DamageProfile::Thermal => w_spec.damage * 0.45,
+        DamageProfile::Thermal => w_spec.damage * DEFAULT_THERMAL_HEAT_PER_ENERGY,
         DamageProfile::Kinetic => 0.0,
     };
 
@@ -2135,9 +2142,15 @@ fn apply_projectile_interior_raycast_impl(
         let post_armor_energy = (energy - absorbed_by_armor).max(0.0);
 
         let pass_through_cost = match tile.kind {
-            TileKind::HullWall | TileKind::Hardpoint => 10.0 * (1.0 - pen * 0.60),
-            TileKind::Airlock | TileKind::BulkheadDoor => 10.0 * (1.0 - pen * 0.50),
-            TileKind::Floor | TileKind::Corridor => 8.0 * (1.0 - pen * 0.50),
+            TileKind::HullWall | TileKind::Hardpoint => {
+                WALL_EXTERIOR_PASS_COST_BASE * (1.0 - pen * EXTERIOR_PEN_COST_FACTOR)
+            }
+            TileKind::Airlock | TileKind::BulkheadDoor => {
+                WALL_INTERIOR_PASS_COST_BASE * (1.0 - pen * INTERIOR_PEN_COST_FACTOR)
+            }
+            TileKind::Floor | TileKind::Corridor => {
+                SUBMODULE_PASS_COST_BASE * (1.0 - pen * INTERIOR_PEN_COST_FACTOR)
+            }
         };
         let tile_damage = post_armor_energy.min(pass_through_cost);
         let armor_chip = absorbed_by_armor * ARMOR_CHIP_INTEGRITY_FACTOR;
@@ -2790,6 +2803,29 @@ fn step_drones_substep(
     }
 }
 
+fn apply_projectile_shield_and_hull_damage(
+    s_shields_opt: &mut Option<Mut<'_, ShieldArcs>>,
+    hull: &mut ShipHull,
+    local_impact_angle_rad: f32,
+    proj: &Projectile,
+) -> f32 {
+    if let Some(s_shields) = s_shields_opt.as_deref_mut() {
+        let (_, hd) = apply_shield_and_hull_damage(
+            s_shields,
+            &mut hull.current_hull_hp,
+            local_impact_angle_rad,
+            proj.damage,
+            proj.shield_penetration_mult,
+            proj.shield_drain_mult,
+        );
+        hd
+    } else {
+        let dmg = sanitize_nonneg(proj.damage);
+        hull.current_hull_hp = (hull.current_hull_hp - dmg).max(0.0);
+        dmg
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_projectile_against_targets(
     proj: &Projectile,
@@ -2844,27 +2880,23 @@ fn step_projectile_against_targets(
         {
             let extra_pts: Vec<[f32; 2]> = ship_sub_indices
                 .iter()
-                .filter_map(|&idx| sub_items[idx].3.map(|pose| pose.pos))
+                .filter_map(|&idx| {
+                    sub_items[idx]
+                        .3
+                        .filter(|pose| pose.ship_id == **ship_pid)
+                        .map(|pose| pose.pos)
+                })
                 .collect();
             let hit_opt = segment_intersects_deckplan_bounds(p0, p1, s_tf, deckplan, &extra_pts);
-            let Some((world_entry, local_impact_angle_rad)) = hit_opt else {
+            let Some((_world_entry, local_impact_angle_rad)) = hit_opt else {
                 continue;
             };
-            let hull_dmg = if let Some(s_shields) = s_shields_opt.as_deref_mut() {
-                let (_, hd) = apply_shield_and_hull_damage(
-                    s_shields,
-                    &mut hull.current_hull_hp,
-                    local_impact_angle_rad,
-                    proj.damage,
-                    proj.shield_penetration_mult,
-                    proj.shield_drain_mult,
-                );
-                hd
-            } else {
-                let dmg = sanitize_nonneg(proj.damage);
-                hull.current_hull_hp = (hull.current_hull_hp - dmg).max(0.0);
-                dmg
-            };
+            let hull_dmg = apply_projectile_shield_and_hull_damage(
+                s_shields_opt,
+                hull,
+                local_impact_angle_rad,
+                proj,
+            );
 
             let mut ray_spiked_heat = false;
             if hull_dmg > 0.0 {
@@ -2892,11 +2924,14 @@ fn step_projectile_against_targets(
                     tail = after;
                     base = abs_idx + 1;
                 }
+                // Cast from `p0` (strictly prior to hull entry along the exact same ray) so
+                // `f64 -> f32 -> f64 -> f32` round-trip truncation on `world_entry` can never
+                // skip the entry exterior `WallSegment`.
                 let report = apply_projectile_deckplan_raycast_with_ids(
                     target_ship_pid,
                     deckplan,
                     s_tf,
-                    world_entry,
+                    p0,
                     [proj.vx, proj.vy],
                     hull_dmg,
                     proj.armor_penetration,
@@ -2911,7 +2946,11 @@ fn step_projectile_against_targets(
                 ray_spiked_heat = report.heat_applied > 0.0;
             }
             if proj.heat_impulse > 0.0 && !ray_spiked_heat {
-                let heat_scale = if hull_dmg > 0.0 { 1.0 } else { 0.35 };
+                let heat_scale = if hull_dmg > 0.0 {
+                    1.0
+                } else {
+                    SHIELD_BLOCKED_HEAT_SCALE
+                };
                 let impulse = proj.heat_impulse * heat_scale;
                 if let Some(sub_idx) = ship_sub_indices.iter().copied().find(|&idx| {
                     let s = &sub_items[idx].1;
@@ -2927,21 +2966,12 @@ fn step_projectile_against_targets(
             continue;
         };
         if let Some(obb_hit) = segment_intersects_ship_obb(p0, p1, s_tf, grid) {
-            let hull_dmg = if let Some(s_shields) = s_shields_opt.as_deref_mut() {
-                let (_, hd) = apply_shield_and_hull_damage(
-                    s_shields,
-                    &mut hull.current_hull_hp,
-                    obb_hit.local_impact_angle_rad,
-                    proj.damage,
-                    proj.shield_penetration_mult,
-                    proj.shield_drain_mult,
-                );
-                hd
-            } else {
-                let dmg = sanitize_nonneg(proj.damage);
-                hull.current_hull_hp = (hull.current_hull_hp - dmg).max(0.0);
-                dmg
-            };
+            let hull_dmg = apply_projectile_shield_and_hull_damage(
+                s_shields_opt,
+                hull,
+                obb_hit.local_impact_angle_rad,
+                proj,
+            );
             if hull_dmg > 0.0 {
                 let target_ship_pid = **ship_pid;
                 apply_projectile_interior_raycast_impl(
@@ -2969,7 +2999,11 @@ fn step_projectile_against_targets(
                 );
             }
             if proj.heat_impulse > 0.0 {
-                let heat_scale = if hull_dmg > 0.0 { 1.0 } else { 0.35 };
+                let heat_scale = if hull_dmg > 0.0 {
+                    1.0
+                } else {
+                    SHIELD_BLOCKED_HEAT_SCALE
+                };
                 let impulse = proj.heat_impulse * heat_scale;
                 if let Some(sub_idx) = ship_sub_indices.iter().copied().find(|&idx| {
                     let s = &sub_items[idx].1;
