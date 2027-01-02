@@ -755,32 +755,57 @@ pub fn point_in_polygon(point: [f32; 2], vertices: &[[f32; 2]]) -> bool {
     inside
 }
 
-/// Computes the minimum Euclidean distance from `point` to the line segment `a..=b`.
+/// Projects `point` onto the line segment `a..=b` and returns the closest point on that segment.
 ///
-/// Returns `f32::INFINITY` if any input coordinate is non-finite.
-pub fn point_to_segment_distance(point: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+/// Returns `a` if the segment is degenerate (zero-length) or returns `[f32::NAN, f32::NAN]` if
+/// any input coordinate is non-finite.
+pub fn closest_point_on_segment(point: [f32; 2], a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
     if !is_finite_vec2(point) || !is_finite_vec2(a) || !is_finite_vec2(b) {
-        return f32::INFINITY;
+        return [f32::NAN, f32::NAN];
     }
     let ax = f64::from(a[0]);
     let ay = f64::from(a[1]);
-    let bx = f64::from(b[0]);
-    let by = f64::from(b[1]);
-    let px = f64::from(point[0]);
-    let py = f64::from(point[1]);
-
-    let abx = bx - ax;
-    let aby = by - ay;
+    let abx = f64::from(b[0]) - ax;
+    let aby = f64::from(b[1]) - ay;
     let len_sq = abx * abx + aby * aby;
     let t = if len_sq <= 1e-12 {
         0.0
     } else {
-        (((px - ax) * abx + (py - ay) * aby) / len_sq).clamp(0.0, 1.0)
+        (((f64::from(point[0]) - ax) * abx + (f64::from(point[1]) - ay) * aby) / len_sq)
+            .clamp(0.0, 1.0)
     };
-    let cx = ax + t * abx;
-    let cy = ay + t * aby;
-    let dx = px - cx;
-    let dy = py - cy;
+    [(ax + t * abx) as f32, (ay + t * aby) as f32]
+}
+
+/// Computes the arithmetic centroid of finite vertices in `vertices` (`[0.0, 0.0]` if none).
+pub(crate) fn polygon_centroid(vertices: &[[f32; 2]]) -> [f32; 2] {
+    let mut sx = 0.0_f64;
+    let mut sy = 0.0_f64;
+    let mut count = 0_usize;
+    for &v in vertices {
+        if is_finite_vec2(v) {
+            sx += f64::from(v[0]);
+            sy += f64::from(v[1]);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        [0.0, 0.0]
+    } else {
+        [(sx / count as f64) as f32, (sy / count as f64) as f32]
+    }
+}
+
+/// Computes the minimum Euclidean distance from `point` to the line segment `a..=b`.
+///
+/// Returns `f32::INFINITY` if any input coordinate is non-finite.
+pub fn point_to_segment_distance(point: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let closest = closest_point_on_segment(point, a, b);
+    if !is_finite_vec2(closest) {
+        return f32::INFINITY;
+    }
+    let dx = f64::from(point[0]) - f64::from(closest[0]);
+    let dy = f64::from(point[1]) - f64::from(closest[1]);
     (dx * dx + dy * dy).sqrt() as f32
 }
 

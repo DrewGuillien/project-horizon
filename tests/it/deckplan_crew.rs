@@ -1424,3 +1424,307 @@ fn deckplan_crew_types_ron_and_bincode_round_trip_and_legacy_defaults() {
     assert_eq!(n, loc_bytes.len());
     assert_eq!(loc_dec, loc);
 }
+
+#[test]
+fn reach_radius_interactions_cannot_bypass_closed_bulkhead() {
+    let fire_id = PersistentId(1101);
+    let breach_id = PersistentId(1102);
+    let seg_id = PersistentId(1105);
+    let ship_pid = PersistentId(1100);
+    let cfg = CrewSimConfig::default();
+
+    let mut dp = make_two_room_deckplan(false, 40.0); // closed bulkhead at x = 0.0
+    dp.fire_nodes.push(FireNode {
+        id: fire_id,
+        pos: [20.0, 0.0],
+        radius: 14.0,
+        intensity: 60.0,
+        room_id: PersistentId(2),
+    });
+    dp.breach_nodes.push(BreachNode {
+        id: breach_id,
+        pos: [10.0, 0.0],
+        wall_segment_id: None,
+        severity: 0.75,
+        room_id: PersistentId(2),
+    });
+    dp.conduit_nodes = vec![
+        ConduitNode {
+            id: PersistentId(1103),
+            pos: [10.0, -20.0],
+            room_id: Some(PersistentId(2)),
+            submodule_id: None,
+        },
+        ConduitNode {
+            id: PersistentId(1104),
+            pos: [10.0, 20.0],
+            room_id: Some(PersistentId(2)),
+            submodule_id: None,
+        },
+    ];
+    dp.conduit_segments = vec![ConduitSegment {
+        id: seg_id,
+        node_a: PersistentId(1103),
+        node_b: PersistentId(1104),
+        intact: false,
+    }];
+
+    for order in [
+        DeckplanCrewOrder::FightFire(fire_id),
+        DeckplanCrewOrder::RepairBreach(breach_id),
+        DeckplanCrewOrder::RepairConduit(seg_id),
+    ] {
+        let mut test_dp = dp.clone();
+        let mut member = make_crew_member("Sealed Tester", "human", Vec::new());
+        let mut loc = make_deckplan_crew_loc(ship_pid, [-12.0, 0.0]);
+        let mut exertion = CrewExertion::Idle;
+
+        let accepted = apply_assign_deckplan_crew_order(
+            &test_dp,
+            &mut member,
+            &mut loc,
+            &mut exertion,
+            &order,
+            &[],
+            &cfg,
+            None,
+        );
+        assert!(
+            !accepted,
+            "{order:?} must be rejected across a closed bulkhead"
+        );
+        assert_eq!(loc.nav_status, DeckplanNavStatus::Blocked);
+
+        for _ in 0..20 {
+            step_deckplan_crew_on_ship(
+                &mut test_dp,
+                Some(ship_pid),
+                &mut [(&mut member, &mut loc, &mut exertion)],
+                &[],
+                0.1,
+                &cfg,
+                None,
+            );
+            assert_eq!(loc.nav_status, DeckplanNavStatus::Blocked);
+            assert_eq!(exertion, CrewExertion::Idle);
+        }
+
+        assert!(
+            test_dp
+                .fire_nodes
+                .iter()
+                .any(|f| f.id == fire_id && (f.intensity - 60.0).abs() <= f32::EPSILON),
+            "{order:?} must not alter FireNode behind closed bulkhead"
+        );
+        assert!(
+            test_dp
+                .breach_nodes
+                .iter()
+                .any(|b| b.id == breach_id && (b.severity - 0.75).abs() <= f32::EPSILON),
+            "{order:?} must not alter BreachNode behind closed bulkhead"
+        );
+        assert_eq!(
+            test_dp.conduit_segment_intact(seg_id),
+            Some(false),
+            "{order:?} must not repair ConduitSegment behind closed bulkhead"
+        );
+    }
+}
+
+#[test]
+fn portal_clearance_matches_wall_thickness_and_endpoint_clipping() {
+    let cfg = CrewSimConfig::default();
+
+    // Door width 20.0 satisfies 2 * r (16.0) but fails 2 * (r + half_thickness) = 24.0.
+    let dp_thick_jamb = make_two_room_deckplan(true, 20.0);
+    assert!(
+        find_deckplan_portal_path(
+            &dp_thick_jamb,
+            [-64.0, 0.0],
+            PersistentId(1),
+            [64.0, 0.0],
+            PersistentId(2),
+            DEFAULT_CREW_COLLISION_RADIUS,
+            &cfg,
+            None,
+        )
+        .is_none(),
+        "portal width 20.0 must reject r=8.0 with wall thickness=8.0 (needs >= 24.0)"
+    );
+
+    // Door width 40.0 anchored at offset_t=0.0 clips half the cutout off the wall endpoint,
+    // leaving an effective cutout of 20.0 < 24.0.
+    let mut dp_clipped = make_two_room_deckplan(true, 40.0);
+    dp_clipped.doors[0].offset_t = 0.0;
+    assert!(
+        find_deckplan_portal_path(
+            &dp_clipped,
+            [-64.0, 0.0],
+            PersistentId(1),
+            [64.0, 0.0],
+            PersistentId(2),
+            DEFAULT_CREW_COLLISION_RADIUS,
+            &cfg,
+            None,
+        )
+        .is_none(),
+        "near-endpoint portal clipped to 20.0 must be rejected for r=8.0, thickness=8.0"
+    );
+
+    // Verify exact boundary width 24.0 passes cleanly.
+    let dp_exact = make_two_room_deckplan(true, 24.0);
+    assert!(
+        find_deckplan_portal_path(
+            &dp_exact,
+            [-64.0, 0.0],
+            PersistentId(1),
+            [64.0, 0.0],
+            PersistentId(2),
+            DEFAULT_CREW_COLLISION_RADIUS,
+            &cfg,
+            None,
+        )
+        .is_some(),
+        "portal width 24.0 == 2 * (8.0 + 4.0) should remain passable"
+    );
+}
+
+#[test]
+fn unpowered_station_stays_idle_blocked_moveto_rejects_and_zero_speed_is_idle() {
+    let registry = load_starter_registry();
+
+    // Unpowered/disconnected station keeps CrewExertion::Idle on arrival.
+    {
+        let mut app = setup_headless_sim_app(registry);
+        let ship_pid = PersistentId(1200);
+        let sub_id = PersistentId(1201);
+        app.world_mut().spawn((
+            ship_pid,
+            make_single_room_deckplan(128.0, 64.0),
+            ShipPowerPolicy::default(),
+        ));
+        app.world_mut().spawn((
+            sub_id,
+            Submodule {
+                def_id: "aegis_helm_console".to_string(),
+                display_name: "Helm".to_string(),
+                manufacturer_id: "aegis_vanguard".to_string(),
+                category: SubmoduleCategory::Helm,
+                ship_id: ship_pid,
+                grid_pos: GridPos(0, 0),
+                footprint: GridSize {
+                    width: 1,
+                    height: 1,
+                },
+                power_output_mw: 0.0,
+                power_draw_mw: 5.0,
+                gas_generation: HashMap::new(),
+                gas_scrubbing: HashMap::new(),
+                supports_automation: false,
+                hardpoint_id: None,
+                active: true,
+                power_shed: false,
+                health: 100.0,
+                thermal: Default::default(),
+            },
+            DeckplanSubmodulePose {
+                ship_id: ship_pid,
+                pos: [40.0, 0.0],
+                rotation_deg: 0.0,
+                footprint: DeckplanFootprint::Rect {
+                    width: 32.0,
+                    height: 28.0,
+                },
+                station_anchor: Some([0.0, 0.0]),
+                room_id: Some(PersistentId(1)),
+                hardpoint_id: None,
+            },
+        ));
+        let mut loc = make_deckplan_crew_loc(ship_pid, [0.0, 0.0]);
+        loc.order = DeckplanCrewOrder::ManStation(sub_id);
+        let crew_ent = app
+            .world_mut()
+            .spawn((
+                PersistentId(1202),
+                make_crew_member("Pilot", "human", Vec::new()),
+                loc,
+                CrewExertion::Working,
+            ))
+            .id();
+
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<DeckplanCrewLocation>(crew_ent)
+                .expect("loc")
+                .nav_status,
+            DeckplanNavStatus::Arrived
+        );
+        assert_eq!(
+            *app.world().get::<CrewExertion>(crew_ent).expect("ex"),
+            CrewExertion::Idle,
+            "unpowered/disconnected station must keep CrewExertion::Idle"
+        );
+    }
+
+    // MoveTo into a solid submodule fails immediately in apply_assign_deckplan_crew_order.
+    {
+        let dp = make_single_room_deckplan(128.0, 64.0);
+        let ship_pid = PersistentId(1210);
+        let pose = DeckplanSubmodulePose {
+            ship_id: ship_pid,
+            pos: [0.0, 0.0],
+            rotation_deg: 0.0,
+            footprint: DeckplanFootprint::Circle { radius: 24.0 },
+            station_anchor: None,
+            room_id: Some(PersistentId(1)),
+            hardpoint_id: None,
+        };
+        let sub_ref = project_horizon::systems::DeckplanSubmoduleRef {
+            id: PersistentId(1211),
+            pose: &pose,
+            submodule: None,
+        };
+        let mut member = make_crew_member("BlockedMove", "human", Vec::new());
+        let mut loc = make_deckplan_crew_loc(ship_pid, [-64.0, 0.0]);
+        let mut ex = CrewExertion::Idle;
+        let accepted = apply_assign_deckplan_crew_order(
+            &dp,
+            &mut member,
+            &mut loc,
+            &mut ex,
+            &DeckplanCrewOrder::MoveTo { pos: [0.0, 0.0] },
+            &[sub_ref],
+            &CrewSimConfig::default(),
+            None,
+        );
+        assert!(!accepted);
+        assert_eq!(loc.nav_status, DeckplanNavStatus::Blocked);
+    }
+
+    // Zero move speed leaves nav_status and exertion Idle instead of falsely claiming Moving.
+    {
+        let mut dp = make_single_room_deckplan(128.0, 64.0);
+        let ship_pid = PersistentId(1220);
+        let mut member = make_crew_member("Stationary", "human", Vec::new());
+        let mut loc = make_deckplan_crew_loc(ship_pid, [-64.0, 0.0]);
+        loc.order = DeckplanCrewOrder::MoveTo { pos: [64.0, 0.0] };
+        let mut ex = CrewExertion::Moving;
+        let zero_cfg = CrewSimConfig {
+            move_tiles_per_sec: 0.0,
+            ..Default::default()
+        };
+        step_deckplan_crew_on_ship(
+            &mut dp,
+            Some(ship_pid),
+            &mut [(&mut member, &mut loc, &mut ex)],
+            &[],
+            0.1,
+            &zero_cfg,
+            None,
+        );
+        assert_eq!(loc.nav_status, DeckplanNavStatus::Idle);
+        assert_eq!(ex, CrewExertion::Idle);
+        assert_eq!(loc.pos, [-64.0, 0.0]);
+    }
+}

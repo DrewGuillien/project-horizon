@@ -5,6 +5,7 @@ pub mod commands;
 pub mod crew;
 pub mod deckplan_atmosphere;
 pub mod deckplan_crew;
+pub mod deckplan_nav;
 pub mod deckplan_power;
 pub mod power;
 pub mod space_physics;

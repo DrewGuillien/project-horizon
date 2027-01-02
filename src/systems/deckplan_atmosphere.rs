@@ -1,7 +1,7 @@
 //! Deterministic `FixedUpdate` per-room multi-gas atmosphere diffusion, `BreachNode` venting,
 //! and `FireNode` combustion/spread/extinguish simulation for `ShipDeckplan` (`ADR-004`, `ADR-013`).
 
-use crate::components::deckplan::is_finite_vec2;
+use crate::components::deckplan::{is_finite_vec2, polygon_centroid};
 use crate::components::{
     DECKPLAN_LEGACY_TILE_UNITS, DEFAULT_DOOR_PORTAL_WIDTH, DoorPortal, FireNode, PersistentId,
     Room, ShipDeckplan,
@@ -280,20 +280,7 @@ fn resolve_portal_anchor(
         }
     }
     if let Some(&(room_idx, _)) = rooms.get(&fallback_room_id.0) {
-        let room = &deckplan.rooms[room_idx];
-        let mut sx = 0.0_f64;
-        let mut sy = 0.0_f64;
-        let mut count = 0_usize;
-        for &v in &room.polygon {
-            if is_finite_vec2(v) {
-                sx += f64::from(v[0]);
-                sy += f64::from(v[1]);
-                count += 1;
-            }
-        }
-        if count > 0 {
-            return [(sx / count as f64) as f32, (sy / count as f64) as f32];
-        }
+        return polygon_centroid(&deckplan.rooms[room_idx].polygon);
     }
     [0.0, 0.0]
 }
