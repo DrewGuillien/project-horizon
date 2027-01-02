@@ -5,6 +5,10 @@ use crate::components::{
     HardpointSlotType, HullClass, MAX_CREW_STAT_MULT, MIN_CREW_NONNEG_MULT, MIN_CREW_POSITIVE_MULT,
     MountKind, ShieldSpec, SubmoduleCategory, ThrusterSpec, TileKind, WeaponRole, WeaponSpec,
 };
+pub use crate::resources::deckplan_catalog::{
+    DeckplanHardpointDef, DeckplanSubmoduleDef, FootprintShapeDef, ShipDeckplanDef,
+    validate_deckplan,
+};
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -248,6 +252,8 @@ pub struct HullDef {
     pub sprite_path: Option<String>,
     #[serde(default)]
     pub tile_set: Option<TileSetPaths>,
+    #[serde(default)]
+    pub deckplan: Option<ShipDeckplanDef>,
 }
 
 /// Same-brand synergy bonus parameters for a submodule.
@@ -1312,6 +1318,9 @@ fn build_and_validate_hulls(
             validate_tile_set_paths(tile_set)?;
         }
         validate_hull_grid(&hull, submodules)?;
+        if let Some(deckplan) = &hull.deckplan {
+            validate_deckplan(&hull.id, deckplan, submodules)?;
+        }
         map.insert(hull.id.clone(), hull);
     }
     Ok(map)

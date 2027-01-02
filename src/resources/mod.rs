@@ -1,6 +1,7 @@
 //! Authoritative simulation resources for Project Horizon.
 
 pub mod catalog;
+pub mod deckplan_catalog;
 pub mod settings;
 
 pub use crate::components::{
@@ -12,6 +13,10 @@ pub use catalog::{
     DroneWeaponDef, FactoryLoadoutEntry, FlightControlConfig, GasByproductSpec, GasDef,
     HardpointDef, HullDef, ManufacturerDef, NonMatchingPenalty, SpeciesDef, SubmoduleDef,
     TileSetPaths, ToxicGasSpec, validate_asset_path, validate_flight_control_config,
+};
+pub use deckplan_catalog::{
+    DeckplanHardpointDef, DeckplanSubmoduleDef, FootprintShapeDef, ShipDeckplanDef,
+    validate_deckplan,
 };
 pub use settings::{
     CursorMode, DisplayMode, PlayerSettings, SETTINGS_APP_DIR, SETTINGS_FILE_NAME,
