@@ -3,6 +3,7 @@
 pub mod atmosphere;
 pub mod commands;
 pub mod crew;
+pub mod deckplan_atmosphere;
 pub mod deckplan_power;
 pub mod power;
 pub mod space_physics;
@@ -43,6 +44,11 @@ pub use crew::{
     interior_simulation_system, is_tile_hazardous, is_tile_hazardous_for_species, is_tile_walkable,
     resolve_crew_modifiers, resolve_station_target_tile_for_species, step_crew_o2_and_health,
     step_crew_on_ship, step_crew_respiration_and_health,
+};
+pub use deckplan_atmosphere::{
+    DECKPLAN_REF_PORTAL_WIDTH, DECKPLAN_REF_ROOM_AREA, DEFAULT_SPREAD_FIRE_RADIUS,
+    deckplan_atmosphere_and_fire_system, step_deckplan_atmosphere_and_fire,
+    step_deckplan_atmosphere_and_fire_with_ids,
 };
 pub use deckplan_power::{
     DeckplanPowerCache, DeckplanPowerState, deckplan_power_flood_fill_system,
@@ -156,6 +162,7 @@ impl Plugin for SimPlugin {
                 power_flood_fill_system,
                 deckplan_power_flood_fill_system,
                 interior_simulation_system,
+                deckplan_atmosphere_and_fire_system,
                 space_flight_system,
             )
                 .chain(),
