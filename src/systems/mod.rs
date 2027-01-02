@@ -6,6 +6,7 @@ pub mod crew;
 pub mod deckplan_atmosphere;
 pub mod deckplan_crew;
 pub mod deckplan_nav;
+pub mod deckplan_penetration;
 pub mod deckplan_power;
 pub mod power;
 pub mod space_physics;
@@ -58,6 +59,12 @@ pub use deckplan_crew::{
     find_deckplan_portal_path, find_enclosing_room, step_deckplan_crew_on_ship,
     step_deckplan_crew_respiration_and_health,
 };
+pub use deckplan_penetration::{
+    DEFAULT_IMPACT_FIRE_RADIUS, DEFAULT_SCAR_RADIUS, DeckplanHitKind, DeckplanPenetrationReport,
+    DeckplanRayHit, apply_projectile_deckplan_raycast, apply_projectile_deckplan_raycast_with_ids,
+    collect_deckplan_ray_hits, ray_circle_intersect, segment_intersects_hull_polygon,
+    world_to_deckplan_ray,
+};
 pub use deckplan_power::{
     DeckplanPowerCache, DeckplanPowerState, deckplan_power_flood_fill_system,
     deckplan_submodule_power_state, recompute_deckplan_power_budget,
@@ -73,10 +80,10 @@ pub use power::{
     submodule_power_state, submodule_thermal_multipliers,
 };
 pub use space_physics::{
-    PenetrationReport, ShipStationManning, ShipThrustAuthority, SpaceFlightConfig, TILE_WORLD_SIZE,
-    apply_projectile_interior_raycast, apply_projectile_interior_raycast_with_scar,
-    apply_shield_and_hull_damage, bezier_curvature_at, bezier_max_curvature,
-    bezier_max_curvature_in_range, build_c1_bezier_segments_from_waypoints,
+    DEFAULT_RAYCAST_SCAR_IMPULSE, PenetrationReport, ShipStationManning, ShipThrustAuthority,
+    SpaceFlightConfig, TILE_WORLD_SIZE, apply_projectile_interior_raycast,
+    apply_projectile_interior_raycast_with_scar, apply_shield_and_hull_damage, bezier_curvature_at,
+    bezier_max_curvature, bezier_max_curvature_in_range, build_c1_bezier_segments_from_waypoints,
     compute_intercept_lead_angle_rad, compute_ship_thrust_authority,
     effective_weapon_swivel_arc_deg, enforce_c1_continuity_on_segments,
     enforce_c1_continuity_on_segments_with_options, gunnery_reload_multiplier,
