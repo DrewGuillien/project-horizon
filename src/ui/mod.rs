@@ -113,9 +113,11 @@ pub use hud::{
     spawn_sim_clock_hud_system, sync_sim_clock_hud_system,
 };
 pub use hull_cutaway::{
-    CUTAWAY_HIDE_THRESHOLD, HULL_CUTAWAY_SHADER_ASSET_PATH, HullCutawayMaterial,
-    HullCutawayUniform, HullExteriorSprite, HullRoofLayer, bevy_asset_path, build_hull_roof_mesh,
-    hull_livery_colors, hull_sprite_size, sync_hull_cutaway_system,
+    CUTAWAY_HIDE_THRESHOLD, HULL_CUTAWAY_SHADER_ASSET_PATH, HULL_EDGE_FEATHER_PX,
+    HullCutawayMaterial, HullCutawayUniform, HullExteriorSprite, HullRoofLayer, HullRoofTriangle,
+    INTERIOR_EDGE_DISTANCE_SENTINEL, MAX_HULL_SDF_VERTS, TriangulatedHullPolygon, bevy_asset_path,
+    build_hull_roof_mesh, build_hull_roof_mesh_from_polygon, hull_livery_colors, hull_sprite_size,
+    sync_hull_cutaway_system, triangulate_hull_polygon,
 };
 pub use overlays::{
     BREACH_EPICENTER_OFFSET, CRITICAL_O2_THRESHOLD_PCT, DEFAULT_TOXIC_CO2_MAX_SAFE_PCT,

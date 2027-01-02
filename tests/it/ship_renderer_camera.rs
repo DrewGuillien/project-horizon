@@ -1,20 +1,23 @@
 use bevy::input::mouse::MouseScrollUnit;
+use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use project_horizon::components::{
-    AllowedMountKind, GridPos, GridSize, HardpointMount, HardpointSlotType, PersistentId,
-    ShipInteriorGrid, ShipTile, Submodule, SubmoduleCategory, TileKind,
+    AllowedMountKind, GridPos, GridSize, HardpointMount, HardpointSlotType, HullClass,
+    PersistentId, ShipDeckplan, ShipHull, ShipInteriorGrid, ShipTile, Submodule, SubmoduleCategory,
+    TileKind, polygon_signed_area,
 };
-use project_horizon::resources::{SimClock, validate_asset_path};
+use project_horizon::resources::{DataRegistry, SimClock, validate_asset_path};
 use project_horizon::systems::SimPlugin;
 use project_horizon::ui::{
     CUTAWAY_HIDE_THRESHOLD, CameraConfig, CameraRig, CameraZoomMode, ConduitState,
-    HULL_CUTAWAY_SHADER_ASSET_PATH, HullCutawayMaterial, HullRoofLayer, MainCamera,
-    RenderedShipRegistry, ShipVisualRoot, SubmoduleSilhouette, SubmoduleVisualRoot, TILE_SIZE,
-    TileSilhouette, UiPlugin, apply_scroll_zoom, build_hull_roof_mesh, camera_zoom_mode,
+    HULL_CUTAWAY_SHADER_ASSET_PATH, HullCutawayMaterial, HullRoofLayer,
+    INTERIOR_EDGE_DISTANCE_SENTINEL, MAX_HULL_SDF_VERTS, MainCamera, RenderedShipRegistry,
+    ShipVisualRoot, SubmoduleSilhouette, SubmoduleVisualRoot, TILE_SIZE, TileSilhouette, UiPlugin,
+    apply_scroll_zoom, build_hull_roof_mesh, build_hull_roof_mesh_from_polygon, camera_zoom_mode,
     clamp_pan_target, clamp_zoom_scale, compute_cutaway_alpha, cursor_zoom_pan_offset,
     grid_to_local_center, logical_drag_delta_to_world, normalize_scroll_lines, smooth_step_factor,
-    submodule_to_local_center, submodule_visual_spec, tile_visual_spec,
+    submodule_to_local_center, submodule_visual_spec, tile_visual_spec, triangulate_hull_polygon,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -149,11 +152,22 @@ fn hull_cutaway_shader_path_and_conservative_wgsl_bindings_are_valid() {
     assert!(
         shader_src.contains("@group(2) @binding(0) var<uniform> material: HullCutawayUniform;")
     );
+    assert!(shader_src.contains("hull_bounds: vec4<f32>"));
+    assert!(shader_src.contains("sdf_params: vec4<f32>"));
+    assert!(shader_src.contains("hull_verts: array<vec4<f32>, 16>"));
     assert!(shader_src.contains("@fragment"));
     assert!(shader_src.contains("@location(2) uv: vec2<f32>"));
-    // Conservative portable WGSL: no bindless or storage buffer extensions.
+    assert!(shader_src.contains("@location(4) color: vec4<f32>"));
+    assert!(shader_src.contains("fwidth(edge_dist_world)"));
+    // Conservative portable WGSL: no bindless, storage buffers, or texture sampling extensions.
     assert!(!shader_src.contains("binding_array"));
     assert!(!shader_src.contains("var<storage"));
+    assert!(!shader_src.contains("textureSample"));
+    // Uniform control flow: fwidth must appear outside any `if` block.
+    assert!(
+        !shader_src.contains("if (has_sdf)"),
+        "fwidth must stay in unconditional uniform control flow for strict WGSL/naga validation"
+    );
 }
 
 #[test]
@@ -168,9 +182,30 @@ fn hull_roof_mesh_covers_every_grid_tile_with_normalized_uvs() {
         .attribute(Mesh::ATTRIBUTE_POSITION)
         .expect("positions attribute");
     let uvs = mesh.attribute(Mesh::ATTRIBUTE_UV_0).expect("uv0 attribute");
-    assert_eq!(positions.len(), 48);
-    assert_eq!(uvs.len(), 48);
+    let colors = mesh
+        .attribute(Mesh::ATTRIBUTE_COLOR)
+        .expect("color edge-distance attribute");
+    assert_eq!(positions.len(), 72);
+    assert_eq!(uvs.len(), 72);
+    assert_eq!(colors.len(), 72);
     assert_eq!(mesh.indices().expect("indices").len(), 72);
+
+    // Every triangle in the legacy fallback masks interior cell diagonals with the sentinel value.
+    if let VertexAttributeValues::Float32x4(edge_attrs) = colors {
+        for tri_chunk in edge_attrs.as_chunks::<3>().0 {
+            let has_diag_sentinel = (0..3).any(|ch| {
+                tri_chunk
+                    .iter()
+                    .all(|v| (v[ch] - INTERIOR_EDGE_DISTANCE_SENTINEL).abs() < 1e-4)
+            });
+            assert!(
+                has_diag_sentinel,
+                "legacy grid triangle must mask its interior diagonal with sentinel"
+            );
+        }
+    } else {
+        panic!("expected Float32x4 ATTRIBUTE_COLOR");
+    }
 
     // Verify grid coordinate mapping puts row 0 at top (+Y) and col 0 at stern (-X).
     let top_left = grid_to_local_center(0, 0, 4, 3, TILE_SIZE);
@@ -498,4 +533,330 @@ fn ui_plugin_renders_ship_reacts_to_zoom_and_doors_without_mutating_sim_grid() {
             "severed break bar must be angled distinctly from intact horizontal bar"
         );
     }
+}
+
+fn assert_valid_hull_triangulation(label: &str, polygon: &[[f32; 2]]) {
+    let expected_area = polygon_signed_area(polygon).abs();
+    let tri_data = triangulate_hull_polygon(polygon)
+        .unwrap_or_else(|| panic!("{label}: expected valid triangulation"));
+    let n = tri_data.boundary.len();
+    assert_eq!(
+        tri_data.triangles.len(),
+        n - 2,
+        "{label}: simple polygon with {n} vertices must produce {} triangles",
+        n - 2
+    );
+
+    let mut total_area = 0.0_f64;
+    let mut boundary_edge_count = 0_usize;
+    for (idx, tri) in tri_data.triangles.iter().enumerate() {
+        let [v0, v1, v2] = tri.vertices;
+        let area2 = f64::from(v1[0] - v0[0]) * f64::from(v2[1] - v0[1])
+            - f64::from(v1[1] - v0[1]) * f64::from(v2[0] - v0[0]);
+        assert!(
+            area2 > 1e-4,
+            "{label}: triangle {idx} must have strictly positive CCW winding (area2={area2})"
+        );
+        total_area += 0.5 * area2;
+        boundary_edge_count += tri.boundary_edges.iter().filter(|&&b| b).count();
+    }
+    assert!(
+        (total_area - f64::from(expected_area)).abs() <= 1e-2,
+        "{label}: triangulated area {total_area} must match polygon area {expected_area}"
+    );
+    assert_eq!(
+        boundary_edge_count, n,
+        "{label}: boundary-only edge flags must match outer polygon edge count {n}"
+    );
+
+    let mesh = build_hull_roof_mesh_from_polygon(polygon)
+        .unwrap_or_else(|| panic!("{label}: expected valid roof mesh"));
+    let vert_count = tri_data.triangles.len() * 3;
+    assert_eq!(
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION).expect("pos").len(),
+        vert_count
+    );
+    assert_eq!(
+        mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
+            .expect("normal")
+            .len(),
+        vert_count
+    );
+    assert_eq!(mesh.indices().expect("indices").len(), vert_count);
+
+    // UVs must span [0.0, 1.0] across the hull AABB.
+    let Some(VertexAttributeValues::Float32x2(uvs)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0) else {
+        panic!("{label}: expected Float32x2 ATTRIBUTE_UV_0");
+    };
+    let (mut min_u, mut max_u, mut min_v, mut max_v) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+    for &[u, v] in uvs {
+        assert!(
+            u.is_finite() && v.is_finite(),
+            "{label}: UVs must be finite"
+        );
+        min_u = min_u.min(u);
+        max_u = max_u.max(u);
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+    }
+    assert!(min_u.abs() < 1e-4 && (max_u - 1.0).abs() < 1e-4);
+    assert!(min_v.abs() < 1e-4 && (max_v - 1.0).abs() < 1e-4);
+
+    // Verify interior diagonal channels store INTERIOR_EDGE_DISTANCE_SENTINEL on all 3 vertices
+    // and boundary edge channels hold non-negative distances (0.0 at both endpoints, >0 opposite).
+    let Some(VertexAttributeValues::Float32x4(edge_attrs)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+    else {
+        panic!("{label}: expected Float32x4 ATTRIBUTE_COLOR");
+    };
+    for (tri, chunk) in tri_data.triangles.iter().zip(edge_attrs.as_chunks::<3>().0) {
+        for ch in 0..3 {
+            if tri.boundary_edges[ch] {
+                assert!(
+                    chunk[ch][ch] > 0.0 && chunk[ch][ch] < INTERIOR_EDGE_DISTANCE_SENTINEL,
+                    "{label}: boundary edge opposite vertex {ch} must have positive altitude"
+                );
+                for (vi, attr) in chunk.iter().enumerate() {
+                    if vi != ch {
+                        assert_eq!(attr[ch], 0.0, "{label}: boundary edge endpoint must be 0.0");
+                    }
+                }
+            } else {
+                for attr in chunk {
+                    assert_eq!(
+                        attr[ch], INTERIOR_EDGE_DISTANCE_SENTINEL,
+                        "{label}: interior diagonal channel {ch} must equal sentinel on all 3 vertices"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn triangulates_catalog_hull_polygons_and_concave_shapes_with_exact_boundary_masks() {
+    let registry = DataRegistry::load_from_dir("assets/data").expect("load catalog");
+
+    let mule_poly = &registry
+        .hull("aegis_mule_mk1")
+        .expect("aegis_mule_mk1")
+        .deckplan
+        .as_ref()
+        .expect("aegis_mule_mk1 deckplan")
+        .hull_polygon;
+    assert_eq!(mule_poly.len(), 12);
+    assert_valid_hull_triangulation("aegis_mule_mk1", mule_poly);
+
+    let gladius_poly = &registry
+        .hull("helios_gladius_mk1")
+        .expect("helios_gladius_mk1")
+        .deckplan
+        .as_ref()
+        .expect("helios_gladius_mk1 deckplan")
+        .hull_polygon;
+    assert_eq!(gladius_poly.len(), 10);
+    assert_valid_hull_triangulation("helios_gladius_mk1", gladius_poly);
+
+    // Concave L-shaped polygon (CCW).
+    let l_shape_ccw = vec![
+        [0.0, 0.0],
+        [200.0, 0.0],
+        [200.0, 80.0],
+        [80.0, 80.0],
+        [80.0, 200.0],
+        [0.0, 200.0],
+    ];
+    assert_valid_hull_triangulation("concave_l_ccw", &l_shape_ccw);
+
+    // Same L-shape reversed (CW input) must normalize to CCW triangles cleanly.
+    let mut l_shape_cw = l_shape_ccw.clone();
+    l_shape_cw.reverse();
+    assert_valid_hull_triangulation("concave_l_cw", &l_shape_cw);
+
+    // Notched twin-prong hull silhouette (concave).
+    let notched = vec![
+        [-160.0, -80.0],
+        [160.0, -80.0],
+        [160.0, -24.0],
+        [64.0, -24.0],
+        [64.0, 24.0],
+        [160.0, 24.0],
+        [160.0, 80.0],
+        [-160.0, 80.0],
+    ];
+    assert_valid_hull_triangulation("concave_notched", &notched);
+}
+
+#[test]
+fn degenerate_and_oversized_hull_polygons_fail_or_fallback_without_panicking() {
+    let dummy_hull = ShipHull {
+        hull_id: "test_hull".into(),
+        display_name: "Test Hull".into(),
+        manufacturer_id: "aegis_vanguard".into(),
+        hull_class: HullClass::LightCourier,
+        base_hull_hp: 100.0,
+        current_hull_hp: 100.0,
+        mass_tons: 100.0,
+        hardpoints: Vec::new(),
+    };
+
+    let degenerates: Vec<(&str, Vec<[f32; 2]>)> = vec![
+        ("empty", vec![]),
+        ("one_vert", vec![[0.0, 0.0]]),
+        ("two_verts", vec![[0.0, 0.0], [10.0, 0.0]]),
+        (
+            "collinear",
+            vec![[0.0, 0.0], [10.0, 0.0], [20.0, 0.0], [30.0, 0.0]],
+        ),
+        (
+            "duplicate_collapsed",
+            vec![[5.0, 5.0], [5.0, 5.0], [5.0, 5.0], [5.0, 5.0]],
+        ),
+        (
+            "non_finite_nan",
+            vec![[0.0, 0.0], [f32::NAN, 0.0], [0.0, 10.0]],
+        ),
+        (
+            "non_finite_inf",
+            vec![[0.0, 0.0], [10.0, f32::INFINITY], [0.0, 10.0]],
+        ),
+    ];
+
+    for (label, poly) in degenerates {
+        assert!(
+            triangulate_hull_polygon(&poly).is_none(),
+            "{label}: expected None from triangulate_hull_polygon"
+        );
+        assert!(
+            build_hull_roof_mesh_from_polygon(&poly).is_none(),
+            "{label}: expected None from build_hull_roof_mesh_from_polygon"
+        );
+        let mat = HullCutawayMaterial::for_hull_polygon(&dummy_hull, &poly, 0.75);
+        assert_eq!(mat.uniform.sdf_params.w, 0.0, "{label}: SDF disabled");
+        assert!((mat.uniform.params.z - 0.75).abs() < 1e-5);
+    }
+
+    // Polygon exceeding MAX_HULL_SDF_VERTS still triangulates cleanly and disables uniform SDF.
+    let big_count = MAX_HULL_SDF_VERTS + 4;
+    let big_ring: Vec<[f32; 2]> = (0..big_count)
+        .map(|i| {
+            let theta = (i as f32 / big_count as f32) * std::f32::consts::TAU;
+            [theta.cos() * 200.0, theta.sin() * 120.0]
+        })
+        .collect();
+    assert_valid_hull_triangulation("oversized_36_vert", &big_ring);
+    let mat = HullCutawayMaterial::for_hull_polygon(&dummy_hull, &big_ring, 1.0);
+    assert_eq!(mat.uniform.sdf_params.w, 0.0);
+    assert_eq!(mat.uniform.sdf_params.x, 0.0);
+}
+
+#[test]
+fn roof_layer_uses_hull_polygon_from_catalog_and_prefers_ship_deckplan_component() {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, SimPlugin, UiPlugin));
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
+        1.0 / 60.0,
+    )));
+    app.insert_resource(SimClock {
+        paused: true,
+        speed_multiplier: 1,
+        total_elapsed_seconds: 0.0,
+    });
+    app.update();
+
+    let (mesh_handle, mat_handle) = {
+        let mut q = app.world_mut().query::<(
+            &Mesh2d,
+            &MeshMaterial2d<HullCutawayMaterial>,
+            &HullRoofLayer,
+        )>();
+        let (mesh_2d, mat_2d, _) = q.single(app.world()).expect("one HullRoofLayer");
+        (mesh_2d.0.clone(), mat_2d.0.clone())
+    };
+    let mesh = app
+        .world()
+        .resource::<Assets<Mesh>>()
+        .get(&mesh_handle)
+        .expect("roof mesh");
+    // aegis_mule_mk1 has a 12-vertex hull_polygon -> 10 triangles -> 30 unshared vertices/indices.
+    assert_eq!(
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION).expect("pos").len(),
+        30
+    );
+    assert_eq!(mesh.indices().expect("indices").len(), 30);
+
+    let mat = app
+        .world()
+        .resource::<Assets<HullCutawayMaterial>>()
+        .get(&mat_handle)
+        .expect("roof material");
+    assert_eq!(mat.uniform.sdf_params.x, 12.0);
+    assert_eq!(mat.uniform.sdf_params.w, 1.0);
+
+    // Explicit ShipDeckplan component overrides HullDef.deckplan polygon for roof mesh/material.
+    let custom_poly = vec![
+        [-100.0, -50.0],
+        [100.0, -50.0],
+        [140.0, 0.0],
+        [100.0, 50.0],
+        [-100.0, 50.0],
+    ];
+    let custom_ship = app
+        .world_mut()
+        .spawn((
+            PersistentId(9001),
+            ShipHull {
+                hull_id: "aegis_mule_mk1".into(),
+                display_name: "Custom Mule".into(),
+                manufacturer_id: "aegis_vanguard".into(),
+                hull_class: HullClass::LightCourier,
+                base_hull_hp: 100.0,
+                current_hull_hp: 100.0,
+                mass_tons: 100.0,
+                hardpoints: Vec::new(),
+            },
+            ShipInteriorGrid {
+                width: 2,
+                height: 2,
+                tiles: vec![sample_tile(TileKind::Floor, false); 4],
+            },
+            ShipDeckplan {
+                hull_polygon: custom_poly,
+                ..Default::default()
+            },
+            Transform::default(),
+        ))
+        .id();
+    app.update();
+
+    let (custom_mesh_h, custom_mat_h) = {
+        let mut q = app.world_mut().query::<(
+            &Mesh2d,
+            &MeshMaterial2d<HullCutawayMaterial>,
+            &HullRoofLayer,
+        )>();
+        q.iter(app.world())
+            .find(|(_, _, layer)| layer.ship_entity == custom_ship)
+            .map(|(m, mat, _)| (m.0.clone(), mat.0.clone()))
+            .expect("custom ship HullRoofLayer")
+    };
+    let custom_mesh = app
+        .world()
+        .resource::<Assets<Mesh>>()
+        .get(&custom_mesh_h)
+        .expect("custom roof mesh");
+    // 5-vertex custom polygon -> 3 triangles -> 9 vertices/indices.
+    assert_eq!(
+        custom_mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .expect("pos")
+            .len(),
+        9
+    );
+    let custom_mat = app
+        .world()
+        .resource::<Assets<HullCutawayMaterial>>()
+        .get(&custom_mat_h)
+        .expect("custom roof material");
+    assert_eq!(custom_mat.uniform.sdf_params.x, 5.0);
+    assert_eq!(custom_mat.uniform.sdf_params.w, 1.0);
 }
