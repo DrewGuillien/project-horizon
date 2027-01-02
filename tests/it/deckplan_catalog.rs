@@ -324,7 +324,7 @@ fn rejects_invalid_hull_polygon_cases() {
     dp.hull_polygon = vec![[0.0, 0.0], [100.0, 0.0]];
     assert_invalid_hull(
         validate_deckplan("h", &dp, &reg.submodules).expect_err("too few vertices"),
-        "hull_polygon",
+        "at least 3 vertices",
     );
 
     // Non-finite coordinate
@@ -408,7 +408,7 @@ fn rejects_invalid_room_polygons_and_containment() {
     dp.rooms[0].polygon = vec![[100.0, 0.0], [150.0, 0.0]];
     assert_invalid_hull(
         validate_deckplan("h", &dp, &reg.submodules).expect_err("room < 3 verts"),
-        "vertices",
+        "at least 3 vertices",
     );
 
     // Non-finite vertex
@@ -480,14 +480,14 @@ fn rejects_invalid_room_polygons_and_containment() {
     dp.submodules.clear();
     assert_invalid_hull(
         validate_deckplan("h", &dp, &reg.submodules).expect_err("room crosses concave notch"),
-        "hull_polygon",
+        "crosses hull_polygon edge",
     );
 
     // Quad whose top edge connects (-64, 128) -> (64, 128) across the concave opening.
     dp.rooms[0].polygon = vec![[-64.0, 128.0], [-64.0, 16.0], [64.0, 16.0], [64.0, 128.0]];
     assert_invalid_hull(
         validate_deckplan("h", &dp, &reg.submodules).expect_err("room chord across notch"),
-        "hull_polygon",
+        "exits hull_polygon at",
     );
 
     // Non-finite temperature_c
@@ -525,6 +525,15 @@ fn rejects_invalid_walls_and_portals() {
     assert_invalid_hull(
         validate_deckplan("h", &dp, &reg.submodules).expect_err("NaN wall endpoint"),
         "finite",
+    );
+
+    // Finite endpoints whose Euclidean length overflows f32 to INFINITY
+    let mut dp = valid_angled_deckplan();
+    dp.walls[0].p0 = [-2.0e38, 0.0];
+    dp.walls[0].p1 = [2.0e38, 0.0];
+    assert_invalid_hull(
+        validate_deckplan("h", &dp, &reg.submodules).expect_err("overflowed wall length"),
+        "finite length",
     );
 
     // Non-positive wall thickness
@@ -601,20 +610,61 @@ fn rejects_invalid_walls_and_portals() {
         "room_b",
     );
 
-    // Invalid width / offset_t
+    // Invalid width / offset_t (zero, non-finite, out of bounds)
     let mut dp = valid_angled_deckplan();
     dp.doors[0].width = 0.0;
     assert_invalid_hull(
         validate_deckplan("h", &dp, &reg.submodules).expect_err("zero door width"),
         "width",
     );
-
+    let mut dp = valid_angled_deckplan();
+    dp.doors[0].width = f32::INFINITY;
+    assert_invalid_hull(
+        validate_deckplan("h", &dp, &reg.submodules).expect_err("infinite door width"),
+        "width",
+    );
+    let mut dp = valid_angled_deckplan();
+    dp.doors[0].offset_t = f32::NAN;
+    assert_invalid_hull(
+        validate_deckplan("h", &dp, &reg.submodules).expect_err("NaN door offset_t"),
+        "offset_t",
+    );
     let mut dp = valid_angled_deckplan();
     dp.doors[0].offset_t = 1.2;
     assert_invalid_hull(
         validate_deckplan("h", &dp, &reg.submodules).expect_err("offset_t > 1"),
         "offset_t",
     );
+
+    // Tiny wall (length 1e-5) must reject a wider door (5e-5) without tolerance swallowing it.
+    let mut dp = valid_angled_deckplan();
+    dp.walls.push(WallSegment::new(
+        PersistentId(299),
+        [0.0, 0.0],
+        [1.0e-5, 0.0],
+        false,
+    ));
+    dp.doors.push(DoorPortal {
+        id: PersistentId(399),
+        kind: DoorPortalKind::BulkheadDoor,
+        wall_segment_id: PersistentId(299),
+        offset_t: 0.5,
+        width: 5.0e-5,
+        door_open: false,
+        room_a: PersistentId(102),
+        room_b: Some(PersistentId(101)),
+    });
+    assert_invalid_hull(
+        validate_deckplan("h", &dp, &reg.submodules).expect_err("door wider than tiny wall"),
+        "overhang",
+    );
+
+    // Full-wall-width portal centered at 0.5 (flush at exact start & end) must PASS.
+    let mut dp = valid_angled_deckplan();
+    dp.doors[1].offset_t = 0.5;
+    dp.doors[1].width = 128.0; // wall 201 length is exact 128.0
+    validate_deckplan("h", &dp, &reg.submodules)
+        .expect("full-wall portal flush at exact endpoints should pass");
 
     // Overhanging portal past wall start and end
     let mut dp = valid_angled_deckplan();
@@ -859,7 +909,7 @@ fn rejects_invalid_hardpoints_submodules_and_station_anchors() {
     dp.submodules[1].station_anchor = Some([f32::NAN, -16.0]);
     assert_invalid_hull(
         validate_deckplan("h", &dp, &reg.submodules).expect_err("NaN station_anchor"),
-        "station_anchor",
+        "must be finite",
     );
 
     // Unknown submodule room_id
@@ -890,12 +940,18 @@ fn rejects_invalid_hardpoints_submodules_and_station_anchors() {
         "non-weapon",
     );
 
+    // station_anchor on declared room boundary must PASS.
+    let mut dp = valid_angled_deckplan();
+    dp.submodules[1].station_anchor = Some([96.0, 0.0]); // lies on Bridge aft boundary edge
+    validate_deckplan("h", &dp, &reg.submodules)
+        .expect("station_anchor on room boundary should pass");
+
     // station_anchor outside hull
     let mut dp = valid_angled_deckplan();
     dp.submodules[1].station_anchor = Some([500.0, 0.0]);
     assert_invalid_hull(
         validate_deckplan("h", &dp, &reg.submodules).expect_err("station_anchor outside hull"),
-        "station_anchor",
+        "outside hull_polygon",
     );
 
     // station_anchor outside its declared room_id
@@ -903,7 +959,7 @@ fn rejects_invalid_hardpoints_submodules_and_station_anchors() {
     dp.submodules[1].station_anchor = Some([0.0, 0.0]); // in corridor 101, not bridge 100
     assert_invalid_hull(
         validate_deckplan("h", &dp, &reg.submodules).expect_err("station_anchor outside room"),
-        "station_anchor",
+        "outside room",
     );
 
     // Weapon missing hardpoint_id
@@ -919,7 +975,7 @@ fn rejects_invalid_hardpoints_submodules_and_station_anchors() {
     dp.submodules[3].hardpoint_id = Some("hp_missing".to_string());
     assert_invalid_hull(
         validate_deckplan("h", &dp, &reg.submodules).expect_err("unknown hardpoint_id"),
-        "hardpoint",
+        "unknown hardpoint",
     );
 
     // Two weapons binding same hardpoint_id

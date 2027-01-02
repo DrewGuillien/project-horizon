@@ -382,7 +382,15 @@ fn validate_walls(walls: &[WallSegment]) -> Result<HashMap<PersistentId, &WallSe
                 wall.id
             ));
         }
-        if segment_length_f64(wall.p0, wall.p1) <= GEOM_EPS_F64 || wall.length() <= 0.0 {
+        let len_f64 = segment_length_f64(wall.p0, wall.p1);
+        let len_f32 = wall.length();
+        if !len_f64.is_finite() || !len_f32.is_finite() {
+            return Err(format!(
+                "deckplan wall {:?} must have finite length",
+                wall.id
+            ));
+        }
+        if len_f64 <= GEOM_EPS_F64 || len_f32 <= 0.0 {
             return Err(format!(
                 "deckplan wall {:?} must have non-zero length",
                 wall.id
@@ -474,18 +482,27 @@ fn validate_portals(
             ));
         }
 
-        let wall_len = f64::from(wall.length());
+        let wall_len = segment_length_f64(wall.p0, wall.p1);
+        if !wall_len.is_finite() || wall_len <= 0.0 {
+            return Err(format!(
+                "deckplan door {:?} host wall {:?} must have finite positive length",
+                door.id, wall.id
+            ));
+        }
         let width = f64::from(door.width);
         let center = f64::from(door.offset_t) * wall_len;
         let half_w = 0.5 * width;
         let start = center - half_w;
         let end = center + half_w;
-        if width > wall_len + BOUNDARY_TOL_F64
-            || start < -BOUNDARY_TOL_F64
-            || end > wall_len + BOUNDARY_TOL_F64
+        let tol = BOUNDARY_TOL_F64.min(wall_len * 1e-4);
+        if !start.is_finite()
+            || !end.is_finite()
+            || width > wall_len + tol
+            || start < -tol
+            || end > wall_len + tol
         {
             return Err(format!(
-                "deckplan door {:?} overhangs host wall {:?} (span [{start:.3}, {end:.3}] vs length {wall_len:.3})",
+                "deckplan door {:?} overhangs host wall {:?} (span [{start:.6}, {end:.6}] vs length {wall_len:.6})",
                 door.id, wall.id
             ));
         }
@@ -499,6 +516,11 @@ fn validate_portals(
     let mut wall_keys: Vec<u64> = spans_by_wall.keys().copied().collect();
     wall_keys.sort_unstable();
     for wall_key in wall_keys {
+        let Some(wall) = walls_by_id.get(&PersistentId(wall_key)) else {
+            continue;
+        };
+        let wall_len = segment_length_f64(wall.p0, wall.p1);
+        let tol = BOUNDARY_TOL_F64.min(wall_len * 1e-4);
         if let Some(spans) = spans_by_wall.get_mut(&wall_key) {
             spans.sort_by(|a, b| {
                 a.0.total_cmp(&b.0)
@@ -508,7 +530,7 @@ fn validate_portals(
             for pair in spans.windows(2) {
                 let prev = pair[0];
                 let curr = pair[1];
-                if curr.0 < prev.1 - BOUNDARY_TOL_F64 {
+                if curr.0 < prev.1 - tol {
                     return Err(format!(
                         "deckplan doors {:?} and {:?} overlap on wall {:?}",
                         prev.2,

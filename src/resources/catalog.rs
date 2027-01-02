@@ -201,8 +201,6 @@ pub struct ManufacturerDef {
     pub cross_brand_penalty_exempt: bool,
     #[serde(default)]
     pub tile_set: Option<TileSetPaths>,
-    #[serde(default)]
-    pub deckplan: Option<ShipDeckplanDef>,
 }
 
 /// Recommended crew capacity metadata for a hull frame.
