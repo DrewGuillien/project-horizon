@@ -3,6 +3,7 @@
 pub mod atmosphere;
 pub mod commands;
 pub mod crew;
+pub mod deckplan_power;
 pub mod power;
 pub mod space_physics;
 pub mod spawner;
@@ -12,12 +13,13 @@ pub use atmosphere::{
 };
 pub use commands::{
     AssignCrewOrder, BezierRouteSpec, BezierWaypoint, ClearBezierFlightPlan, SelectCombatTarget,
-    SetBezierFlightPlan, SetPowerPolicy, SetSimClock, SetWeaponFiringMode, SimCommandSet,
-    ToggleDoor, ToggleSubmodulePower, apply_assign_crew_order, apply_assign_crew_order_for_species,
-    apply_assign_crew_order_system, apply_assign_crew_order_with_stations,
-    apply_bezier_flight_plan_commands_system, apply_clear_bezier_flight_plan,
-    apply_clock_commands_system, apply_combat_target_commands_system, apply_door_commands_system,
-    apply_power_commands_system, apply_select_combat_target, apply_set_bezier_flight_plan,
+    SetBezierFlightPlan, SetConduitSegmentIntact, SetPowerPolicy, SetSimClock, SetWeaponFiringMode,
+    SimCommandSet, ToggleDoor, ToggleSubmodulePower, apply_assign_crew_order,
+    apply_assign_crew_order_for_species, apply_assign_crew_order_system,
+    apply_assign_crew_order_with_stations, apply_bezier_flight_plan_commands_system,
+    apply_clear_bezier_flight_plan, apply_clock_commands_system,
+    apply_combat_target_commands_system, apply_door_commands_system, apply_power_commands_system,
+    apply_select_combat_target, apply_set_bezier_flight_plan, apply_set_conduit_segment_intact,
     apply_set_power_policy, apply_set_sim_clock, apply_set_weapon_firing_mode, apply_toggle_door,
     apply_toggle_submodule_power, apply_weapon_firing_mode_commands_system, tile_has_conduit,
     tile_has_door,
@@ -41,6 +43,10 @@ pub use crew::{
     interior_simulation_system, is_tile_hazardous, is_tile_hazardous_for_species, is_tile_walkable,
     resolve_crew_modifiers, resolve_station_target_tile_for_species, step_crew_o2_and_health,
     step_crew_on_ship, step_crew_respiration_and_health,
+};
+pub use deckplan_power::{
+    DeckplanPowerCache, DeckplanPowerState, deckplan_power_flood_fill_system,
+    deckplan_submodule_power_state, recompute_deckplan_power_budget,
 };
 pub use power::{
     OVERHEAT_CLEAR_RATIO, OVERHEAT_FIRE_IGNITION_RATE_PER_SEC, OVERHEAT_THROTTLE_MULT,
@@ -95,7 +101,8 @@ impl Plugin for SimPlugin {
             .add_message::<SelectCombatTarget>()
             .add_message::<SetWeaponFiringMode>()
             .add_message::<SetPowerPolicy>()
-            .add_message::<ToggleSubmodulePower>();
+            .add_message::<ToggleSubmodulePower>()
+            .add_message::<SetConduitSegmentIntact>();
 
         #[cfg(feature = "dev-tools")]
         app.add_message::<DevHazardCommand>()
@@ -147,6 +154,7 @@ impl Plugin for SimPlugin {
             (
                 advance_sim_clock,
                 power_flood_fill_system,
+                deckplan_power_flood_fill_system,
                 interior_simulation_system,
                 space_flight_system,
             )
