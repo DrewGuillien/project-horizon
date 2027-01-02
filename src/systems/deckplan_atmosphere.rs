@@ -127,7 +127,7 @@ pub fn step_deckplan_atmosphere_and_fire_with_ids(
     step_deckplan_with_index(deckplan, &index, dt_secs, config, gas_defs, next_id);
 }
 
-fn step_deckplan_with_index(
+pub(crate) fn step_deckplan_with_index(
     deckplan: &mut ShipDeckplan,
     index: &DeckplanAtmoIndex,
     dt_secs: f32,
@@ -143,7 +143,7 @@ fn step_deckplan_with_index(
 
 /// Canonical, ID-sorted lookup tables for a `ShipDeckplan` snapshot (deduplicating duplicate
 /// `PersistentId`s deterministically, first entry wins).
-struct DeckplanAtmoIndex {
+pub(crate) struct DeckplanAtmoIndex {
     /// `room_id.0 -> (room_vec_idx, positive_finite_area_or_0)`.
     rooms: BTreeMap<u64, (usize, f64)>,
     /// Canonical interior portals (`door_open`, `room_b.is_some()`, distinct valid positive-area
@@ -163,7 +163,7 @@ struct CanonicalPortal {
 }
 
 impl DeckplanAtmoIndex {
-    fn build(deckplan: &ShipDeckplan) -> Self {
+    pub(crate) fn build(deckplan: &ShipDeckplan) -> Self {
         let mut rooms: BTreeMap<u64, (usize, f64)> = BTreeMap::new();
         for (idx, room) in deckplan.rooms.iter().enumerate() {
             let raw_area = f64::from(room.area());
@@ -255,7 +255,7 @@ impl DeckplanAtmoIndex {
     }
 }
 
-fn next_fallback_fire_id(deckplan: &ShipDeckplan) -> u64 {
+pub(crate) fn next_fallback_fire_id(deckplan: &ShipDeckplan) -> u64 {
     deckplan
         .fire_nodes
         .iter()
@@ -394,7 +394,7 @@ fn fires_need_step(
     false
 }
 
-fn deckplan_needs_step(
+pub(crate) fn deckplan_needs_step(
     deckplan: &ShipDeckplan,
     index: &DeckplanAtmoIndex,
     config: &AtmosphereFireConfig,
