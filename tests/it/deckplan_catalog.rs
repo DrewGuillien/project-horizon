@@ -273,12 +273,13 @@ fn assert_invalid_hull(err: DataLoadError, needle: &str) {
 }
 
 #[test]
-fn starter_hulls_load_with_deckplan_none() {
+fn starter_hulls_load_with_validated_deckplans() {
     let registry = load_starter_registry();
-    for hull in registry.hulls.values() {
+    for hull_id in ["aegis_mule_mk1", "helios_gladius_mk1"] {
+        let hull = registry.hull(hull_id).expect("starter hull exists");
         assert!(
-            hull.deckplan.is_none(),
-            "existing hull `{}` should remain deckplan: None during transition slice",
+            hull.deckplan.is_some(),
+            "starter hull `{}` must define a validated ShipDeckplan",
             hull.id
         );
     }
