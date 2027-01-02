@@ -107,6 +107,12 @@ fn is_structural_sealed(kind: TileKind) -> bool {
     matches!(kind, TileKind::HullWall | TileKind::Hardpoint)
 }
 
+/// Snap threshold below which vacuum-vented gas concentrations are cleared to exact `0.0`.
+pub(crate) const VENT_ZERO_EPSILON: f32 = 1e-6;
+
+/// Snap threshold below which extinguishing fire intensities are cleared to exact `0.0`.
+pub(crate) const FIRE_ZERO_EPSILON: f32 = 1e-4;
+
 #[inline]
 pub(crate) fn sanitize_pct(val: f32) -> f32 {
     if val.is_finite() {
@@ -119,6 +125,18 @@ pub(crate) fn sanitize_pct(val: f32) -> f32 {
 #[inline]
 pub(crate) fn sanitize_nonneg(val: f32) -> f32 {
     if val.is_finite() { val.max(0.0) } else { 0.0 }
+}
+
+/// Retains only finite positive gas concentrations clamped to `[0.0, 100.0]`.
+pub(crate) fn sanitize_gas_map(gases: &mut HashMap<String, f32>) {
+    gases.retain(|_, val| {
+        if val.is_finite() && *val > 0.0 {
+            *val = val.clamp(0.0, 100.0);
+            true
+        } else {
+            false
+        }
+    });
 }
 
 /// Invokes `f(n_idx)` for each in-bounds orthogonal neighbor of `(x, y)`.
@@ -242,14 +260,7 @@ fn sanitize_tile_gases(tile: &mut ShipTile) {
         tile.gases.clear();
         return;
     }
-    tile.gases.retain(|_, val| {
-        if val.is_finite() && *val > 0.0 {
-            *val = val.clamp(0.0, 100.0);
-            true
-        } else {
-            false
-        }
-    });
+    sanitize_gas_map(&mut tile.gases);
 }
 
 fn collect_sorted_gas_ids(grid: &ShipInteriorGrid) -> Vec<String> {
@@ -411,6 +422,25 @@ fn consume_combustible_gases(
     }
 }
 
+/// Collects all positive combustible gas entries from `gases` sorted deterministically by gas ID,
+/// along with their summed concentration (`%`).
+pub(crate) fn collect_combustible_gases(
+    gases: &HashMap<String, f32>,
+    gas_defs: Option<&HashMap<String, GasDef>>,
+) -> (Vec<(String, f32)>, f32) {
+    let mut entries: Vec<(String, f32)> = gases
+        .iter()
+        .filter(|(gas_id, _)| gas_supports_combustion(gas_id, gas_defs))
+        .filter_map(|(gas_id, &raw_pct)| {
+            let pct = sanitize_pct(raw_pct);
+            (pct > 0.0).then(|| (gas_id.clone(), pct))
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let total: f32 = entries.iter().map(|(_, pct)| *pct).sum();
+    (entries, total)
+}
+
 fn step_fire(
     grid: &mut ShipInteriorGrid,
     width: usize,
@@ -424,17 +454,7 @@ fn step_fire(
     let mut combustible_entries = Vec::with_capacity(grid.tiles.len());
 
     for tile in &grid.tiles {
-        let mut entries: Vec<(String, f32)> = tile
-            .gases
-            .keys()
-            .filter(|gas_id| gas_supports_combustion(gas_id, gas_defs))
-            .filter_map(|gas_id| {
-                let pct = tile.gas_pct(gas_id);
-                (pct > 0.0).then(|| (gas_id.clone(), pct))
-            })
-            .collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let total: f32 = entries.iter().map(|(_, pct)| *pct).sum();
+        let (entries, total) = collect_combustible_gases(&tile.gases, gas_defs);
         post_vent_oxidizer.push(total);
         combustible_entries.push(entries);
     }
@@ -478,7 +498,11 @@ fn step_fire(
             next_fire[idx] = sanitize_pct(fire + growth);
         } else {
             let decayed = (fire - extinguish_rate * dt_secs).max(0.0);
-            next_fire[idx] = if decayed < 1e-4 { 0.0 } else { decayed };
+            next_fire[idx] = if decayed < FIRE_ZERO_EPSILON {
+                0.0
+            } else {
+                decayed
+            };
         }
     }
 
@@ -532,7 +556,14 @@ fn vent_deep_scar_leaks(grid: &mut ShipInteriorGrid, dt_secs: f32, config: &Atmo
         for gas_id in gas_ids {
             let current = tile.gas_pct(&gas_id);
             let next = current * remaining_ratio;
-            tile.set_gas_pct(&gas_id, if next < 1e-6 { 0.0 } else { sanitize_pct(next) });
+            tile.set_gas_pct(
+                &gas_id,
+                if next < VENT_ZERO_EPSILON {
+                    0.0
+                } else {
+                    sanitize_pct(next)
+                },
+            );
         }
     }
 }

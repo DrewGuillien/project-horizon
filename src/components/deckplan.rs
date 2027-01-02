@@ -478,7 +478,7 @@ pub struct ObbHit {
 }
 
 #[inline]
-fn is_finite_vec2(v: [f32; 2]) -> bool {
+pub(crate) fn is_finite_vec2(v: [f32; 2]) -> bool {
     v[0].is_finite() && v[1].is_finite()
 }
 

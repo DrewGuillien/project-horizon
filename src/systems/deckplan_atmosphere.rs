@@ -1,14 +1,15 @@
 //! Deterministic `FixedUpdate` per-room multi-gas atmosphere diffusion, `BreachNode` venting,
 //! and `FireNode` combustion/spread/extinguish simulation for `ShipDeckplan` (`ADR-004`, `ADR-013`).
 
+use crate::components::deckplan::is_finite_vec2;
 use crate::components::{
     DECKPLAN_LEGACY_TILE_UNITS, DEFAULT_DOOR_PORTAL_WIDTH, DoorPortal, FireNode, PersistentId,
     Room, ShipDeckplan,
 };
 use crate::resources::{DataRegistry, GasDef, PersistentIdGenerator, SimClock};
 use crate::systems::atmosphere::{
-    AtmosphereFireConfig, compute_sim_substeps, gas_supports_combustion, sanitize_nonneg,
-    sanitize_pct,
+    AtmosphereFireConfig, FIRE_ZERO_EPSILON, VENT_ZERO_EPSILON, collect_combustible_gases,
+    compute_sim_substeps, gas_supports_combustion, sanitize_gas_map, sanitize_nonneg, sanitize_pct,
 };
 use bevy::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -28,12 +29,6 @@ pub const DEFAULT_SPREAD_FIRE_RADIUS: f32 = 16.0;
 /// exact mass conservation across arbitrary room areas and portal counts.
 const MAX_ROOM_DIFFUSION_FRACTION: f64 = 0.45;
 
-/// Snap threshold below which vacuum-vented gas concentrations are cleared to exact `0.0`.
-const VENT_ZERO_EPSILON: f32 = 1e-6;
-
-/// Snap threshold below which extinguishing `FireNode` intensities are cleared to exact `0.0`.
-const FIRE_ZERO_EPSILON: f32 = 1e-4;
-
 /// `FixedUpdate` system advancing per-room multi-gas diffusion, `BreachNode` vacuum venting,
 /// open-airlock venting, and `FireNode` combustion/spread/extinguish across all `ShipDeckplan`
 /// entities, scaled deterministically by `SimClock::effective_scale()`.
@@ -50,31 +45,43 @@ pub fn deckplan_atmosphere_and_fire_system(
     };
     let gas_defs = registry.as_deref().map(|r| &r.gases);
 
-    // Sort ships deterministically so shared PersistentIdGenerator allocations never depend on
-    // Bevy archetype/chunk iteration order.
-    let mut order: Vec<(Option<u64>, Entity)> = deckplans
+    // Sort dirty ships deterministically and build each topology index once per tick.
+    let mut order: Vec<(Option<u64>, Entity, DeckplanAtmoIndex, u64)> = deckplans
         .iter()
-        .filter(|(_, _, deckplan)| deckplan_needs_step(deckplan))
-        .map(|(entity, pid, _)| (pid.map(|p| p.0), entity))
-        .collect();
-    order.sort_unstable();
-
-    for (_, entity) in order {
-        let Ok((_, _, mut deckplan)) = deckplans.get_mut(entity) else {
-            continue;
-        };
-        let mut fallback_next = next_fallback_fire_id(&deckplan);
-        let mut allocate = || match id_gen.as_deref_mut() {
-            Some(generator) => generator.allocate(),
-            None => {
-                let id = PersistentId(fallback_next);
-                fallback_next = fallback_next.saturating_add(1);
-                id
+        .filter_map(|(entity, pid, deckplan)| {
+            let index = DeckplanAtmoIndex::build(deckplan);
+            if deckplan_needs_step(deckplan, &index, &config, gas_defs) {
+                let fallback_next = next_fallback_fire_id(deckplan);
+                Some((pid.map(|p| p.0), entity, index, fallback_next))
+            } else {
+                None
             }
-        };
-        for _ in 0..total_steps {
-            step_deckplan_atmosphere_and_fire_with_ids(
+        })
+        .collect();
+    order.sort_unstable_by_key(|&(pid, entity, _, _)| (pid, entity));
+
+    if order.is_empty() {
+        return;
+    }
+
+    // Iterate substeps outside and ships inside so shared PersistentIdGenerator allocations match
+    // identically across 1x, 4x, and 16x SimClock speeds.
+    for _ in 0..total_steps {
+        for (_, entity, index, fallback_next) in &mut order {
+            let Ok((_, _, mut deckplan)) = deckplans.get_mut(*entity) else {
+                continue;
+            };
+            let mut allocate = || match id_gen.as_deref_mut() {
+                Some(generator) => generator.allocate(),
+                None => {
+                    let id = PersistentId(*fallback_next);
+                    *fallback_next = fallback_next.saturating_add(1);
+                    id
+                }
+            };
+            step_deckplan_with_index(
                 &mut deckplan,
+                index,
                 step_dt,
                 &config,
                 gas_defs,
@@ -117,11 +124,21 @@ pub fn step_deckplan_atmosphere_and_fire_with_ids(
     }
 
     let index = DeckplanAtmoIndex::build(deckplan);
+    step_deckplan_with_index(deckplan, &index, dt_secs, config, gas_defs, next_id);
+}
 
+fn step_deckplan_with_index(
+    deckplan: &mut ShipDeckplan,
+    index: &DeckplanAtmoIndex,
+    dt_secs: f32,
+    config: &AtmosphereFireConfig,
+    gas_defs: Option<&HashMap<String, GasDef>>,
+    next_id: &mut impl FnMut() -> PersistentId,
+) {
     sanitize_all_room_gases(&mut deckplan.rooms);
-    diffuse_rooms(deckplan, &index, dt_secs, config, gas_defs);
-    vent_rooms(deckplan, &index, dt_secs, config);
-    step_fire_nodes(deckplan, &index, dt_secs, config, gas_defs, next_id);
+    diffuse_rooms(deckplan, index, dt_secs, config, gas_defs);
+    vent_rooms(deckplan, index, dt_secs, config);
+    step_fire_nodes(deckplan, index, dt_secs, config, gas_defs, next_id);
 }
 
 /// Canonical, ID-sorted lookup tables for a `ShipDeckplan` snapshot (deduplicating duplicate
@@ -132,9 +149,9 @@ struct DeckplanAtmoIndex {
     /// Canonical interior portals (`door_open`, `room_b.is_some()`, distinct valid positive-area
     /// endpoints, positive finite width), sorted by `portal.id.0`.
     open_interior_portals: Vec<CanonicalPortal>,
-    /// Open vacuum portals (`door_open`, `room_b.is_none()`, valid positive-area `room_a`, positive
-    /// finite width), sorted by `portal.id.0`.
-    open_vacuum_portals: Vec<(u64, f64)>,
+    /// Combined deduplicated `BreachNode` severities and open vacuum portal widths (normalized by
+    /// `DECKPLAN_REF_PORTAL_WIDTH`) per valid positive-area room ID.
+    effective_breaches: BTreeMap<u64, f64>,
 }
 
 struct CanonicalPortal {
@@ -169,7 +186,8 @@ impl DeckplanAtmoIndex {
         }
 
         let mut open_interior_portals = Vec::new();
-        let mut open_vacuum_portals = Vec::new();
+        let mut effective_breaches: BTreeMap<u64, f64> = BTreeMap::new();
+        let ref_width = f64::from(DECKPLAN_REF_PORTAL_WIDTH);
 
         for (&pid, portal) in &portal_dedup {
             if !portal.door_open {
@@ -188,7 +206,7 @@ impl DeckplanAtmoIndex {
 
             match portal.room_b {
                 None => {
-                    open_vacuum_portals.push((portal.room_a.0, width));
+                    *effective_breaches.entry(portal.room_a.0).or_insert(0.0) += width / ref_width;
                 }
                 Some(room_b_pid) => {
                     if room_b_pid == portal.room_a {
@@ -200,7 +218,8 @@ impl DeckplanAtmoIndex {
                     if area_b <= 0.0 {
                         continue;
                     }
-                    let anchor_pos = resolve_portal_anchor(deckplan, &wall_map, portal, room_b_pid);
+                    let anchor_pos =
+                        resolve_portal_anchor(deckplan, &rooms, &wall_map, portal, room_b_pid);
                     open_interior_portals.push(CanonicalPortal {
                         id: pid,
                         room_a: portal.room_a.0,
@@ -212,10 +231,26 @@ impl DeckplanAtmoIndex {
             }
         }
 
+        let mut seen_breach = BTreeSet::new();
+        for breach in &deckplan.breach_nodes {
+            if !seen_breach.insert(breach.id.0) {
+                continue;
+            }
+            let sev = f64::from(sanitize_nonneg(breach.severity));
+            if sev <= 0.0 {
+                continue;
+            }
+            if let Some(&(_, area)) = rooms.get(&breach.room_id.0)
+                && area > 0.0
+            {
+                *effective_breaches.entry(breach.room_id.0).or_insert(0.0) += sev;
+            }
+        }
+
         Self {
             rooms,
             open_interior_portals,
-            open_vacuum_portals,
+            effective_breaches,
         }
     }
 }
@@ -232,6 +267,7 @@ fn next_fallback_fire_id(deckplan: &ShipDeckplan) -> u64 {
 
 fn resolve_portal_anchor(
     deckplan: &ShipDeckplan,
+    rooms: &BTreeMap<u64, (usize, f64)>,
     wall_map: &BTreeMap<u64, usize>,
     portal: &DoorPortal,
     fallback_room_id: PersistentId,
@@ -239,16 +275,17 @@ fn resolve_portal_anchor(
     if let Some(&wall_idx) = wall_map.get(&portal.wall_segment_id.0) {
         let wall = &deckplan.walls[wall_idx];
         let pt = wall.point_at(portal.offset_t);
-        if pt[0].is_finite() && pt[1].is_finite() {
+        if is_finite_vec2(pt) {
             return pt;
         }
     }
-    if let Some(room) = deckplan.rooms.iter().find(|r| r.id == fallback_room_id) {
+    if let Some(&(room_idx, _)) = rooms.get(&fallback_room_id.0) {
+        let room = &deckplan.rooms[room_idx];
         let mut sx = 0.0_f64;
         let mut sy = 0.0_f64;
         let mut count = 0_usize;
         for &v in &room.polygon {
-            if v[0].is_finite() && v[1].is_finite() {
+            if is_finite_vec2(v) {
                 sx += f64::from(v[0]);
                 sy += f64::from(v[1]);
                 count += 1;
@@ -267,42 +304,134 @@ fn has_dirty_gas(room: &Room) -> bool {
         .any(|&v| !v.is_finite() || v <= 0.0 || v > 100.0)
 }
 
-fn deckplan_needs_step(deckplan: &ShipDeckplan) -> bool {
-    if !deckplan.fire_nodes.is_empty() || deckplan.rooms.iter().any(has_dirty_gas) {
+fn gas_diffusion_rate_mult(gas_id: &str, gas_defs: Option<&HashMap<String, GasDef>>) -> f64 {
+    gas_defs
+        .and_then(|defs| defs.get(gas_id))
+        .map_or(1.0, |def| {
+            f64::from(sanitize_nonneg(def.diffusion_rate_mult))
+        })
+}
+
+fn portal_conductance_dt(base_rate: f64, rate_mult: f64, portal_width: f64, dt: f64) -> f64 {
+    base_rate
+        * rate_mult
+        * f64::from(DECKPLAN_REF_ROOM_AREA)
+        * (portal_width / f64::from(DECKPLAN_REF_PORTAL_WIDTH))
+        * dt
+}
+
+fn room_oxidizer_pct(room: &Room, gas_defs: Option<&HashMap<String, GasDef>>) -> f32 {
+    let mut entries: Vec<(&str, f32)> = room
+        .gases
+        .iter()
+        .filter(|(gas_id, _)| gas_supports_combustion(gas_id, gas_defs))
+        .filter_map(|(gas_id, &raw_pct)| {
+            let pct = sanitize_pct(raw_pct);
+            (pct > 0.0).then_some((gas_id.as_str(), pct))
+        })
+        .collect();
+    entries.sort_by_key(|(gas_id, _)| *gas_id);
+    entries.into_iter().map(|(_, pct)| pct).sum()
+}
+
+fn has_diffusing_gas_gradient(
+    room_a: &Room,
+    room_b: &Room,
+    gas_defs: Option<&HashMap<String, GasDef>>,
+) -> bool {
+    room_a
+        .gases
+        .keys()
+        .chain(room_b.gases.keys())
+        .any(|gas_id| {
+            gas_diffusion_rate_mult(gas_id, gas_defs) > 0.0
+                && room_a.gas_pct(gas_id) != room_b.gas_pct(gas_id)
+        })
+}
+
+fn fires_need_step(
+    deckplan: &ShipDeckplan,
+    index: &DeckplanAtmoIndex,
+    config: &AtmosphereFireConfig,
+    gas_defs: Option<&HashMap<String, GasDef>>,
+) -> bool {
+    if deckplan.fire_nodes.is_empty() {
+        return false;
+    }
+
+    let min_oxidizer = sanitize_pct(config.fire_combustion_min_o2_pct);
+    let can_burn = sanitize_nonneg(config.fire_growth_rate_per_sec) > 0.0
+        || sanitize_nonneg(config.fire_o2_consumption_at_max) > 0.0
+        || sanitize_nonneg(config.fire_spread_rate_per_sec) > 0.0;
+    let can_extinguish = sanitize_nonneg(config.fire_extinguish_rate_per_sec) > 0.0;
+
+    let mut seen_ids = BTreeSet::new();
+    for fire in &deckplan.fire_nodes {
+        if !seen_ids.insert(fire.id.0)
+            || !fire.intensity.is_finite()
+            || fire.intensity <= 0.0
+            || fire.intensity > 100.0
+            || !fire.radius.is_finite()
+            || fire.radius < 0.0
+        {
+            return true;
+        }
+        let oxidizer = match index.rooms.get(&fire.room_id.0) {
+            Some(&(room_idx, area)) if area > 0.0 => {
+                room_oxidizer_pct(&deckplan.rooms[room_idx], gas_defs)
+            }
+            _ => 0.0,
+        };
+        if oxidizer >= min_oxidizer {
+            if can_burn {
+                return true;
+            }
+        } else if can_extinguish {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn deckplan_needs_step(
+    deckplan: &ShipDeckplan,
+    index: &DeckplanAtmoIndex,
+    config: &AtmosphereFireConfig,
+    gas_defs: Option<&HashMap<String, GasDef>>,
+) -> bool {
+    if deckplan.rooms.iter().any(has_dirty_gas)
+        || fires_need_step(deckplan, index, config, gas_defs)
+    {
         return true;
     }
 
-    let index = DeckplanAtmoIndex::build(deckplan);
-    if !index.open_vacuum_portals.is_empty() {
-        let has_gas = index.open_vacuum_portals.iter().any(|&(room_id, _)| {
-            index
-                .rooms
-                .get(&room_id)
-                .is_some_and(|&(idx, _)| !deckplan.rooms[idx].gases.is_empty())
-        });
-        if has_gas {
-            return true;
-        }
+    let can_vent = sanitize_nonneg(config.breach_vent_proportional_rate) > 0.0
+        || sanitize_nonneg(config.breach_vent_base_rate) > 0.0;
+    if can_vent
+        && index.effective_breaches.iter().any(|(&room_id, &sev)| {
+            sev > 0.0
+                && index
+                    .rooms
+                    .get(&room_id)
+                    .is_some_and(|&(idx, _)| !deckplan.rooms[idx].gases.is_empty())
+        })
+    {
+        return true;
     }
 
-    for breach in &deckplan.breach_nodes {
-        let sev = sanitize_nonneg(breach.severity);
-        if sev > 0.0
-            && let Some(&(idx, area)) = index.rooms.get(&breach.room_id.0)
-            && area > 0.0
-            && !deckplan.rooms[idx].gases.is_empty()
-        {
-            return true;
-        }
-    }
-
-    for portal in &index.open_interior_portals {
-        if let (Some(&(idx_a, _)), Some(&(idx_b, _))) = (
-            index.rooms.get(&portal.room_a),
-            index.rooms.get(&portal.room_b),
-        ) && deckplan.rooms[idx_a].gases != deckplan.rooms[idx_b].gases
-        {
-            return true;
+    if sanitize_nonneg(config.o2_diffusion_rate_per_sec) > 0.0 {
+        for portal in &index.open_interior_portals {
+            if let (Some(&(idx_a, _)), Some(&(idx_b, _))) = (
+                index.rooms.get(&portal.room_a),
+                index.rooms.get(&portal.room_b),
+            ) && has_diffusing_gas_gradient(
+                &deckplan.rooms[idx_a],
+                &deckplan.rooms[idx_b],
+                gas_defs,
+            ) {
+                return true;
+            }
         }
     }
 
@@ -311,14 +440,7 @@ fn deckplan_needs_step(deckplan: &ShipDeckplan) -> bool {
 
 fn sanitize_all_room_gases(rooms: &mut [Room]) {
     for room in rooms {
-        room.gases.retain(|_, val| {
-            if val.is_finite() && *val > 0.0 {
-                *val = val.clamp(0.0, 100.0);
-                true
-            } else {
-                false
-            }
-        });
+        sanitize_gas_map(&mut room.gases);
     }
 }
 
@@ -356,16 +478,10 @@ fn diffuse_rooms(
         return;
     }
 
-    let ref_area = f64::from(DECKPLAN_REF_ROOM_AREA);
-    let ref_width = f64::from(DECKPLAN_REF_PORTAL_WIDTH);
     let dt = f64::from(dt_secs);
 
     for gas_id in sorted_gas_ids {
-        let rate_mult = gas_defs
-            .and_then(|defs| defs.get(gas_id.as_str()))
-            .map_or(1.0, |def| {
-                f64::from(sanitize_nonneg(def.diffusion_rate_mult))
-            });
+        let rate_mult = gas_diffusion_rate_mult(&gas_id, gas_defs);
         if rate_mult <= 0.0 {
             continue;
         }
@@ -374,7 +490,7 @@ fn diffuse_rooms(
         // stability scaling factors preserving exact mass conservation.
         let mut raw_lambda: BTreeMap<u64, f64> = BTreeMap::new();
         for portal in &index.open_interior_portals {
-            let conductance_dt = base_rate * rate_mult * ref_area * (portal.width / ref_width) * dt;
+            let conductance_dt = portal_conductance_dt(base_rate, rate_mult, portal.width, dt);
             if let Some(&(_, area_a)) = index.rooms.get(&portal.room_a) {
                 *raw_lambda.entry(portal.room_a).or_insert(0.0) += conductance_dt / area_a;
             }
@@ -417,7 +533,7 @@ fn diffuse_rooms(
             let c_b = prev.get(&portal.room_b).copied().unwrap_or(0.0);
             let s_a = safety_scale.get(&portal.room_a).copied().unwrap_or(1.0);
             let s_b = safety_scale.get(&portal.room_b).copied().unwrap_or(1.0);
-            let conductance_dt = base_rate * rate_mult * ref_area * (portal.width / ref_width) * dt;
+            let conductance_dt = portal_conductance_dt(base_rate, rate_mult, portal.width, dt);
             let flux_mass = conductance_dt * s_a.min(s_b) * (c_b - c_a);
             if flux_mass == 0.0 {
                 continue;
@@ -441,47 +557,20 @@ fn vent_rooms(
     dt_secs: f32,
     config: &AtmosphereFireConfig,
 ) {
-    let mut effective_breach: BTreeMap<u64, f64> = BTreeMap::new();
-
-    let mut breaches_sorted: Vec<(u64, usize)> = deckplan
-        .breach_nodes
-        .iter()
-        .enumerate()
-        .map(|(idx, b)| (b.id.0, idx))
-        .collect();
-    breaches_sorted.sort_unstable();
-    let mut seen_breach = BTreeSet::new();
-    for (bid, idx) in breaches_sorted {
-        if !seen_breach.insert(bid) {
-            continue;
-        }
-        let breach = &deckplan.breach_nodes[idx];
-        let sev = f64::from(sanitize_nonneg(breach.severity));
-        if sev <= 0.0 {
-            continue;
-        }
-        if let Some(&(_, area)) = index.rooms.get(&breach.room_id.0)
-            && area > 0.0
-        {
-            *effective_breach.entry(breach.room_id.0).or_insert(0.0) += sev;
-        }
-    }
-
-    let ref_width = f64::from(DECKPLAN_REF_PORTAL_WIDTH);
-    for &(room_id, width) in &index.open_vacuum_portals {
-        *effective_breach.entry(room_id).or_insert(0.0) += width / ref_width;
-    }
-
-    if effective_breach.is_empty() {
+    if index.effective_breaches.is_empty() {
         return;
     }
 
     let prop_rate = f64::from(sanitize_nonneg(config.breach_vent_proportional_rate));
     let base_rate = f64::from(sanitize_nonneg(config.breach_vent_base_rate));
+    if prop_rate <= 0.0 && base_rate <= 0.0 {
+        return;
+    }
+
     let ref_area = f64::from(DECKPLAN_REF_ROOM_AREA);
     let dt = f64::from(dt_secs);
 
-    for (room_id, sev) in effective_breach {
+    for (&room_id, &sev) in &index.effective_breaches {
         let Some(&(room_idx, area)) = index.rooms.get(&room_id) else {
             continue;
         };
@@ -500,6 +589,9 @@ fn vent_rooms(
         }
         let area_scale = ref_area / area;
         let total_drain = (total_gas * prop_rate + base_rate) * sev * area_scale * dt;
+        if total_drain <= 0.0 {
+            continue;
+        }
         let remaining_ratio = ((total_gas - total_drain) / total_gas).clamp(0.0, 1.0);
         for gas_id in gas_ids {
             let current = f64::from(room.gas_pct(&gas_id));
@@ -534,7 +626,9 @@ fn step_fire_nodes(
         return;
     }
 
-    // Sanitize all fire nodes first and sort deterministically by (id, original_idx).
+    // Deduplicate FireNode IDs (first entry wins, matching Room/Wall/Door/Breach) and sanitize.
+    let mut seen_fire_ids = BTreeSet::new();
+    deckplan.fire_nodes.retain(|f| seen_fire_ids.insert(f.id.0));
     for fire in &mut deckplan.fire_nodes {
         fire.intensity = sanitize_pct(fire.intensity);
         fire.radius = sanitize_nonneg(fire.radius);
@@ -556,25 +650,14 @@ fn step_fire_nodes(
     let extinguish_rate = sanitize_nonneg(config.fire_extinguish_rate_per_sec);
     let ref_area = f64::from(DECKPLAN_REF_ROOM_AREA);
 
-    // Precompute sorted combustible gas entries and oxidizer totals per valid room.
+    // Precompute sorted combustible gas entries and oxidizer totals per valid positive-area room.
     let mut room_oxidizer: BTreeMap<u64, f32> = BTreeMap::new();
     let mut room_combustible: BTreeMap<u64, Vec<(String, f32)>> = BTreeMap::new();
     for (&room_id, &(room_idx, area)) in &index.rooms {
         if area <= 0.0 {
             continue;
         }
-        let room = &deckplan.rooms[room_idx];
-        let mut entries: Vec<(String, f32)> = room
-            .gases
-            .keys()
-            .filter(|gas_id| gas_supports_combustion(gas_id, gas_defs))
-            .filter_map(|gas_id| {
-                let pct = room.gas_pct(gas_id);
-                (pct > 0.0).then(|| (gas_id.clone(), pct))
-            })
-            .collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let total: f32 = entries.iter().map(|(_, pct)| *pct).sum();
+        let (entries, total) = collect_combustible_gases(&deckplan.rooms[room_idx].gases, gas_defs);
         room_oxidizer.insert(room_id, total);
         room_combustible.insert(room_id, entries);
     }
@@ -589,13 +672,13 @@ fn step_fire_nodes(
         if prev <= 0.0 {
             continue;
         }
-        let Some(&(_, area)) = index.rooms.get(&fire.room_id.0) else {
-            continue;
-        };
-        let oxidizer = if area > 0.0 {
-            room_oxidizer.get(&fire.room_id.0).copied().unwrap_or(0.0)
-        } else {
-            0.0
+        // Dangling or zero-area rooms supply zero oxidizer so orphaned fires extinguish cleanly.
+        let (area, oxidizer) = match index.rooms.get(&fire.room_id.0) {
+            Some(&(_, area)) if area > 0.0 => (
+                area,
+                room_oxidizer.get(&fire.room_id.0).copied().unwrap_or(0.0),
+            ),
+            _ => (0.0, 0.0),
         };
         if area > 0.0 && oxidizer >= min_oxidizer {
             let area_scale = ref_area / area;
@@ -751,7 +834,7 @@ fn step_fire_nodes(
 }
 
 fn dist_sq_f64(a: [f32; 2], b: [f32; 2]) -> f64 {
-    if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() {
+    if !is_finite_vec2(a) || !is_finite_vec2(b) {
         return f64::INFINITY;
     }
     let dx = f64::from(a[0]) - f64::from(b[0]);

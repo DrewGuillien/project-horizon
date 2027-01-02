@@ -7,9 +7,10 @@ use project_horizon::components::{
     BreachNode, DoorPortal, DoorPortalKind, FireNode, PersistentId, Room, RoomKind, ShipDeckplan,
     WallSegment,
 };
-use project_horizon::resources::{GasDef, SimClock};
+use project_horizon::resources::{GasDef, PersistentIdGenerator, SimClock};
 use project_horizon::systems::{
-    AtmosphereFireConfig, SimPlugin, step_deckplan_atmosphere_and_fire,
+    AtmosphereFireConfig, SimPlugin, deckplan_atmosphere_and_fire_system,
+    step_deckplan_atmosphere_and_fire,
 };
 use std::collections::HashMap;
 
@@ -983,5 +984,427 @@ fn equilibrium_deckplan_without_hazards_skips_change_detection() {
         app.world().resource::<ChangeTracker>().changed_ticks,
         baseline,
         "steady-state equilibrium ShipDeckplan must not trigger spurious change detection"
+    );
+}
+
+#[test]
+fn multi_ship_determinism_across_1x_4x_and_16x_with_shared_id_generator() {
+    let make_burning_ship = || ShipDeckplan {
+        rooms: vec![
+            make_room(
+                1,
+                "Origin",
+                rect_polygon(0.0, 0.0, 64.0, 64.0),
+                &[("oxygen", 100.0)],
+            ),
+            make_room(
+                2,
+                "Adjacent",
+                rect_polygon(64.0, 0.0, 128.0, 64.0),
+                &[("oxygen", 100.0)],
+            ),
+        ],
+        walls: vec![WallSegment::new(
+            PersistentId(10),
+            [64.0, 0.0],
+            [64.0, 64.0],
+            false,
+        )],
+        doors: vec![make_door(
+            20,
+            DoorPortalKind::BulkheadDoor,
+            10,
+            true,
+            1,
+            Some(2),
+        )],
+        fire_nodes: vec![make_fire(500, [32.0, 32.0], 16.0, 80.0, 1)],
+        ..Default::default()
+    };
+
+    let run = |speed: u8, ticks: usize| -> (ShipDeckplan, ShipDeckplan, u64) {
+        let mut app = setup_headless_sim_app();
+        app.world_mut().resource_mut::<SimClock>().speed_multiplier = speed;
+        let ship_a = app
+            .world_mut()
+            .spawn((PersistentId(1001), make_burning_ship()))
+            .id();
+        let ship_b = app
+            .world_mut()
+            .spawn((PersistentId(1002), make_burning_ship()))
+            .id();
+        step_ticks(&mut app, ticks);
+        let dp_a = app
+            .world()
+            .get::<ShipDeckplan>(ship_a)
+            .expect("ship a")
+            .clone();
+        let dp_b = app
+            .world()
+            .get::<ShipDeckplan>(ship_b)
+            .expect("ship b")
+            .clone();
+        let next_id = app.world().resource::<PersistentIdGenerator>().next_id;
+        (dp_a, dp_b, next_id)
+    };
+
+    let (a1, b1, id1) = run(1, 64);
+    let (a4, b4, id4) = run(4, 16);
+    let (a16, b16, id16) = run(16, 4);
+
+    // Confirm both ships actually spread and allocated distinct IDs.
+    let spread_a = a1
+        .fire_nodes
+        .iter()
+        .find(|f| f.room_id == PersistentId(2))
+        .expect("ship A spread fire");
+    let spread_b = b1
+        .fire_nodes
+        .iter()
+        .find(|f| f.room_id == PersistentId(2))
+        .expect("ship B spread fire");
+    assert_ne!(
+        spread_a.id, spread_b.id,
+        "shared PersistentIdGenerator must assign distinct IDs to both ships"
+    );
+
+    assert_eq!(id1, id4);
+    assert_eq!(id1, id16);
+    assert_eq!(a1, a4, "ship A 1x vs 4x must match bit-for-bit");
+    assert_eq!(b1, b4, "ship B 1x vs 4x must match bit-for-bit");
+    assert_eq!(a1, a16, "ship A 1x vs 16x must match bit-for-bit");
+    assert_eq!(b1, b16, "ship B 1x vs 16x must match bit-for-bit");
+}
+
+#[test]
+fn dangling_fire_node_extinguishes_and_prunes_cleanly() {
+    #[derive(Resource, Default)]
+    struct ChangeTracker {
+        changed_ticks: u32,
+    }
+
+    let mut app = setup_headless_sim_app();
+    app.init_resource::<ChangeTracker>();
+    app.add_systems(
+        FixedUpdate,
+        |mut tracker: ResMut<ChangeTracker>, q: Query<Ref<ShipDeckplan>>| {
+            if q.iter().any(|r| r.is_changed()) {
+                tracker.changed_ticks += 1;
+            }
+        },
+    );
+
+    let ship = app
+        .world_mut()
+        .spawn(ShipDeckplan {
+            rooms: vec![make_room(
+                1,
+                "Bay",
+                rect_polygon(0.0, 0.0, 64.0, 64.0),
+                &[("oxygen", 100.0)],
+            )],
+            fire_nodes: vec![make_fire(55, [0.0, 0.0], 12.0, 60.0, 999)],
+            ..Default::default()
+        })
+        .id();
+
+    // Default extinguish rate is 45/s -> 2.0s (128 ticks) fully extinguishes & prunes.
+    step_ticks(&mut app, 128);
+    assert!(
+        app.world()
+            .get::<ShipDeckplan>(ship)
+            .expect("deckplan")
+            .fire_nodes
+            .is_empty(),
+        "dangling FireNode must extinguish and be pruned"
+    );
+
+    let baseline = app.world().resource::<ChangeTracker>().changed_ticks;
+    step_ticks(&mut app, 10);
+    assert_eq!(
+        app.world().resource::<ChangeTracker>().changed_ticks,
+        baseline,
+        "after dangling FireNode is pruned, deckplan must stop triggering change detection"
+    );
+}
+
+#[test]
+fn duplicate_fire_breach_and_door_ids_deduplicate_first_wins() {
+    let config = AtmosphereFireConfig::default();
+
+    // Duplicate FireNode ID: first (intensity 30.0) wins, second (intensity 90.0) dropped.
+    let mut dup_fire = ShipDeckplan {
+        rooms: vec![make_room(
+            1,
+            "Bay",
+            rect_polygon(0.0, 0.0, 64.0, 64.0),
+            &[("oxygen", 100.0)],
+        )],
+        fire_nodes: vec![
+            make_fire(10, [16.0, 16.0], 12.0, 30.0, 1),
+            make_fire(10, [48.0, 48.0], 12.0, 90.0, 1),
+        ],
+        ..Default::default()
+    };
+    let mut single_fire = ShipDeckplan {
+        rooms: vec![make_room(
+            1,
+            "Bay",
+            rect_polygon(0.0, 0.0, 64.0, 64.0),
+            &[("oxygen", 100.0)],
+        )],
+        fire_nodes: vec![make_fire(10, [16.0, 16.0], 12.0, 30.0, 1)],
+        ..Default::default()
+    };
+    step_deckplan_atmosphere_and_fire(&mut dup_fire, 1.0 / 64.0, &config, None);
+    step_deckplan_atmosphere_and_fire(&mut single_fire, 1.0 / 64.0, &config, None);
+    assert_eq!(dup_fire.fire_nodes, single_fire.fire_nodes);
+    assert_eq!(dup_fire.rooms[0].gases, single_fire.rooms[0].gases);
+
+    // Duplicate BreachNode ID: first (severity 0.2) wins, second (severity 5.0) ignored.
+    let mut dup_breach = ShipDeckplan {
+        rooms: vec![make_room(
+            1,
+            "Bay",
+            rect_polygon(0.0, 0.0, 64.0, 64.0),
+            &[("oxygen", 100.0)],
+        )],
+        breach_nodes: vec![
+            make_breach(20, [0.0, 0.0], 0.2, 1),
+            make_breach(20, [64.0, 0.0], 5.0, 1),
+        ],
+        ..Default::default()
+    };
+    let mut single_breach = ShipDeckplan {
+        rooms: vec![make_room(
+            1,
+            "Bay",
+            rect_polygon(0.0, 0.0, 64.0, 64.0),
+            &[("oxygen", 100.0)],
+        )],
+        breach_nodes: vec![make_breach(20, [0.0, 0.0], 0.2, 1)],
+        ..Default::default()
+    };
+    step_deckplan_atmosphere_and_fire(&mut dup_breach, 1.0 / 64.0, &config, None);
+    step_deckplan_atmosphere_and_fire(&mut single_breach, 1.0 / 64.0, &config, None);
+    assert_eq!(dup_breach.rooms[0].gases, single_breach.rooms[0].gases);
+
+    // Duplicate DoorPortal ID: first (closed) wins over second (open).
+    let mut dup_door = ShipDeckplan {
+        rooms: vec![
+            make_room(
+                1,
+                "A",
+                rect_polygon(0.0, 0.0, 64.0, 64.0),
+                &[("oxygen", 100.0)],
+            ),
+            make_room(2, "B", rect_polygon(64.0, 0.0, 128.0, 64.0), &[]),
+        ],
+        doors: vec![
+            make_door(30, DoorPortalKind::BulkheadDoor, 99, false, 1, Some(2)),
+            make_door(30, DoorPortalKind::BulkheadDoor, 99, true, 1, Some(2)),
+        ],
+        ..Default::default()
+    };
+    step_deckplan_atmosphere_and_fire(&mut dup_door, 1.0 / 64.0, &config, None);
+    assert_eq!(room_by_id(&dup_door, 1).gas_pct("oxygen"), 100.0);
+    assert_eq!(room_by_id(&dup_door, 2).gas_pct("oxygen"), 0.0);
+}
+
+#[test]
+fn extreme_non_finite_widths_and_breach_severities_never_panic() {
+    let config = AtmosphereFireConfig::default();
+    let bad_widths = [0.0, -10.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+
+    for (idx, width) in bad_widths.into_iter().enumerate() {
+        let mut dp = ShipDeckplan {
+            rooms: vec![
+                make_room(
+                    1,
+                    "A",
+                    rect_polygon(0.0, 0.0, 64.0, 64.0),
+                    &[("oxygen", 80.0)],
+                ),
+                make_room(2, "B", rect_polygon(64.0, 0.0, 128.0, 64.0), &[]),
+            ],
+            doors: vec![
+                DoorPortal {
+                    id: PersistentId(10 + idx as u64),
+                    kind: DoorPortalKind::BulkheadDoor,
+                    wall_segment_id: PersistentId(99),
+                    offset_t: 0.5,
+                    width,
+                    door_open: true,
+                    room_a: PersistentId(1),
+                    room_b: Some(PersistentId(2)),
+                },
+                DoorPortal {
+                    id: PersistentId(20 + idx as u64),
+                    kind: DoorPortalKind::Airlock,
+                    wall_segment_id: PersistentId(99),
+                    offset_t: 0.5,
+                    width,
+                    door_open: true,
+                    room_a: PersistentId(1),
+                    room_b: None,
+                },
+            ],
+            breach_nodes: vec![make_breach(30 + idx as u64, [0.0, 0.0], f32::INFINITY, 1)],
+            ..Default::default()
+        };
+
+        step_deckplan_atmosphere_and_fire(&mut dp, 1.0 / 64.0, &config, None);
+        assert_eq!(room_by_id(&dp, 1).gas_pct("oxygen"), 80.0);
+        assert_eq!(room_by_id(&dp, 2).gas_pct("oxygen"), 0.0);
+    }
+}
+
+#[test]
+fn system_without_persistent_id_generator_uses_deterministic_fallback_ids() {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins);
+    let fixed_timestep = app.world().resource::<Time<Fixed>>().timestep();
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(fixed_timestep));
+    app.init_resource::<SimClock>();
+    app.init_resource::<AtmosphereFireConfig>();
+    app.add_systems(FixedUpdate, deckplan_atmosphere_and_fire_system);
+
+    let ship = app
+        .world_mut()
+        .spawn(ShipDeckplan {
+            rooms: vec![
+                make_room(
+                    1,
+                    "A",
+                    rect_polygon(0.0, 0.0, 64.0, 64.0),
+                    &[("oxygen", 100.0)],
+                ),
+                make_room(
+                    2,
+                    "B",
+                    rect_polygon(64.0, 0.0, 128.0, 64.0),
+                    &[("oxygen", 100.0)],
+                ),
+            ],
+            walls: vec![WallSegment::new(
+                PersistentId(10),
+                [64.0, 0.0],
+                [64.0, 64.0],
+                false,
+            )],
+            doors: vec![make_door(
+                20,
+                DoorPortalKind::BulkheadDoor,
+                10,
+                true,
+                1,
+                Some(2),
+            )],
+            fire_nodes: vec![make_fire(42, [32.0, 32.0], 16.0, 80.0, 1)],
+            ..Default::default()
+        })
+        .id();
+
+    step_ticks(&mut app, 4);
+    let dp = app.world().get::<ShipDeckplan>(ship).expect("deckplan");
+    let spawned = dp
+        .fire_nodes
+        .iter()
+        .find(|f| f.room_id == PersistentId(2))
+        .expect("fallback spread FireNode spawned");
+    assert_eq!(spawned.id, PersistentId(43));
+}
+
+#[test]
+fn exact_four_to_one_area_scaled_breach_drain_rate() {
+    let config = AtmosphereFireConfig::default();
+    let mix = [
+        ("oxygen", 60.0),
+        ("nitrogen", 30.0),
+        ("carbon_dioxide", 10.0),
+    ];
+    let mut dp = ShipDeckplan {
+        rooms: vec![
+            // Area = 4096 (1x)
+            make_room(1, "Small", rect_polygon(0.0, 0.0, 64.0, 64.0), &mix),
+            // Area = 16384 (4x)
+            make_room(2, "Large", rect_polygon(200.0, 0.0, 328.0, 128.0), &mix),
+        ],
+        breach_nodes: vec![
+            make_breach(1, [0.0, 0.0], 0.25, 1),
+            make_breach(2, [200.0, 0.0], 0.25, 2),
+        ],
+        ..Default::default()
+    };
+
+    step_deckplan_atmosphere_and_fire(&mut dp, 1.0 / 64.0, &config, None);
+
+    let small_drain = 60.0 - room_by_id(&dp, 1).gas_pct("oxygen");
+    let large_drain = 60.0 - room_by_id(&dp, 2).gas_pct("oxygen");
+    assert!(large_drain > 0.0);
+    let ratio = small_drain / large_drain;
+    assert!(
+        (ratio - 4.0).abs() < 1e-3,
+        "small room drain ({small_drain}) must be exactly 4x large room drain ({large_drain}), got ratio {ratio}"
+    );
+}
+
+#[test]
+fn zero_rate_config_skips_change_detection_for_active_hazards_and_gradients() {
+    #[derive(Resource, Default)]
+    struct ChangeTracker {
+        changed_ticks: u32,
+    }
+
+    let mut app = setup_headless_sim_app();
+    app.insert_resource(AtmosphereFireConfig {
+        o2_diffusion_rate_per_sec: 0.0,
+        breach_vent_proportional_rate: 0.0,
+        breach_vent_base_rate: 0.0,
+        fire_growth_rate_per_sec: 0.0,
+        fire_o2_consumption_at_max: 0.0,
+        fire_spread_rate_per_sec: 0.0,
+        fire_extinguish_rate_per_sec: 0.0,
+        ..Default::default()
+    });
+    app.init_resource::<ChangeTracker>();
+    app.add_systems(
+        FixedUpdate,
+        |mut tracker: ResMut<ChangeTracker>, q: Query<Ref<ShipDeckplan>>| {
+            if q.iter().any(|r| r.is_changed()) {
+                tracker.changed_ticks += 1;
+            }
+        },
+    );
+
+    app.world_mut().spawn(ShipDeckplan {
+        rooms: vec![
+            make_room(
+                1,
+                "A",
+                rect_polygon(0.0, 0.0, 64.0, 64.0),
+                &[("oxygen", 90.0)],
+            ),
+            make_room(2, "B", rect_polygon(64.0, 0.0, 128.0, 64.0), &[]),
+        ],
+        doors: vec![
+            make_door(10, DoorPortalKind::BulkheadDoor, 99, true, 1, Some(2)),
+            make_door(11, DoorPortalKind::Airlock, 99, true, 1, None),
+        ],
+        fire_nodes: vec![
+            make_fire(20, [32.0, 32.0], 16.0, 50.0, 1),
+            make_fire(21, [96.0, 32.0], 16.0, 50.0, 2),
+        ],
+        breach_nodes: vec![make_breach(30, [0.0, 32.0], 1.0, 1)],
+        ..Default::default()
+    });
+
+    step_ticks(&mut app, 1);
+    let baseline = app.world().resource::<ChangeTracker>().changed_ticks;
+    step_ticks(&mut app, 10);
+    assert_eq!(
+        app.world().resource::<ChangeTracker>().changed_ticks,
+        baseline,
+        "zero-rate config must not trigger spurious change detection"
     );
 }
