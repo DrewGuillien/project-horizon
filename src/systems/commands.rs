@@ -6,8 +6,8 @@
 use crate::components::{
     BezierFlightPlan, BezierSegment, CombatTargetState, CrewExertion, CrewLocation, CrewMember,
     CrewOrder, FacingMode, GridPos, PersistentId, PowerPolicyPreset, PowerPriorityOverride,
-    ShipInteriorGrid, ShipPowerPolicy, SpaceTransform, SpaceVelocity, Submodule, SubmoduleCategory,
-    TileKind, WeaponFiringMode, WeaponHardpointState,
+    ShipDeckplan, ShipInteriorGrid, ShipPowerPolicy, SpaceTransform, SpaceVelocity, Submodule,
+    SubmoduleCategory, TileKind, WeaponFiringMode, WeaponHardpointState,
 };
 #[cfg(feature = "dev-tools")]
 use crate::components::{Projectile, ShipHull, TargetDrone, ThermalState};
@@ -19,6 +19,7 @@ use crate::systems::atmosphere::valid_grid_dimensions;
 use crate::systems::crew::{
     CrewSimConfig, compute_crew_order_path_for_species, resolve_station_target_tile_for_species,
 };
+use crate::systems::deckplan_power::{DeckplanPowerState, recompute_deckplan_power_budget};
 use crate::systems::power::recompute_ship_power_budget;
 use crate::systems::space_physics::{
     build_c1_bezier_segments_from_waypoints, enforce_c1_continuity_on_segments_with_options,
@@ -215,6 +216,38 @@ pub enum ToggleSubmodulePower {
         submodule_id: PersistentId,
         active: bool,
     },
+}
+
+/// Player or system command message to sever or repair a `ConduitSegment` on a `ShipDeckplan` (`ADR-013`).
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetConduitSegmentIntact {
+    /// Marks the specified conduit segment severed (`intact = false`).
+    Sever {
+        ship_entity: Entity,
+        segment_id: PersistentId,
+    },
+    /// Marks the specified conduit segment intact (`intact = true`).
+    Repair {
+        ship_entity: Entity,
+        segment_id: PersistentId,
+    },
+}
+
+impl SetConduitSegmentIntact {
+    /// Returns `(ship_entity, segment_id, desired_intact)`.
+    #[inline]
+    pub const fn parts(self) -> (Entity, PersistentId, bool) {
+        match self {
+            Self::Sever {
+                ship_entity,
+                segment_id,
+            } => (ship_entity, segment_id, false),
+            Self::Repair {
+                ship_entity,
+                segment_id,
+            } => (ship_entity, segment_id, true),
+        }
+    }
 }
 
 /// Playtester command message to spawn a `TargetDrone` from `drones.ron` (`dev-tools` feature).
@@ -829,15 +862,39 @@ pub fn apply_toggle_submodule_power(sub: &mut Submodule, cmd: ToggleSubmodulePow
     }
 }
 
-/// Consumes `SetPowerPolicy` and `ToggleSubmodulePower` messages in `SimCommandSet::Apply`
-/// and immediately recomputes MW budgets for affected ships so paused (`0x`) updates take effect right away.
+/// Applies a `SetConduitSegmentIntact` command to `deckplan`, returning `true` if the segment
+/// existed and its `intact` state changed.
+pub fn apply_set_conduit_segment_intact(
+    deckplan: &mut ShipDeckplan,
+    cmd: SetConduitSegmentIntact,
+) -> bool {
+    let (_, segment_id, intact) = cmd.parts();
+    deckplan.set_conduit_segment_intact(segment_id, intact)
+}
+
+type PowerCommandShipQuery<'a> = (
+    Entity,
+    &'a PersistentId,
+    Option<&'a mut ShipInteriorGrid>,
+    Option<&'a mut ShipDeckplan>,
+    Option<&'a mut DeckplanPowerState>,
+    Option<&'a mut ShipPowerPolicy>,
+);
+
+/// Consumes `SetPowerPolicy`, `ToggleSubmodulePower`, and `SetConduitSegmentIntact` messages in
+/// `SimCommandSet::Apply` and immediately recomputes MW budgets for affected ships (`ShipInteriorGrid`
+/// and `ShipDeckplan`) so paused (`0x`) updates take effect right away.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_power_commands_system(
+    mut commands: Commands,
     mut policy_cmds: MessageReader<SetPowerPolicy>,
     mut toggle_cmds: MessageReader<ToggleSubmodulePower>,
-    mut ships: Query<(&PersistentId, &mut ShipInteriorGrid, &mut ShipPowerPolicy)>,
+    mut conduit_cmds: MessageReader<SetConduitSegmentIntact>,
+    mut ships: Query<PowerCommandShipQuery<'_>>,
     mut submodules: Query<(&PersistentId, &mut Submodule)>,
 ) {
     let mut dirty_ships: HashSet<PersistentId> = HashSet::new();
+    let default_policy = ShipPowerPolicy::default();
 
     for cmd in policy_cmds.read() {
         let ship_entity = match cmd {
@@ -846,7 +903,7 @@ pub fn apply_power_commands_system(
             | SetPowerPolicy::SetSubmoduleOverride { ship_entity, .. }
             | SetPowerPolicy::ClearOverrides { ship_entity } => *ship_entity,
         };
-        let Ok((&ship_pid, _, mut policy)) = ships.get_mut(ship_entity) else {
+        let Ok((_, &ship_pid, _, _, _, Some(mut policy))) = ships.get_mut(ship_entity) else {
             continue;
         };
         if let SetPowerPolicy::SetSubmoduleOverride { submodule_id, .. } = cmd {
@@ -874,6 +931,23 @@ pub fn apply_power_commands_system(
         }
     }
 
+    for &cmd in conduit_cmds.read() {
+        let (ship_entity, segment_id, intact) = cmd.parts();
+        let Ok((_, &ship_pid, _, Some(mut deckplan), _, _)) = ships.get_mut(ship_entity) else {
+            continue;
+        };
+        // Check read-only before mutating so no-op sever/repair commands do not trigger Changed.
+        let Some(current_intact) = deckplan.conduit_segment_intact(segment_id) else {
+            continue;
+        };
+        if current_intact == intact {
+            continue;
+        }
+        if apply_set_conduit_segment_intact(&mut deckplan, cmd) {
+            dirty_ships.insert(ship_pid);
+        }
+    }
+
     if dirty_ships.is_empty() {
         return;
     }
@@ -884,15 +958,32 @@ pub fn apply_power_commands_system(
         .collect();
     all_subs.sort_by_key(|(pid, _)| pid.0);
 
-    for (ship_pid, mut grid, policy) in &mut ships {
+    for (ship_ent, ship_pid, grid_opt, deckplan_opt, state_opt, policy_opt) in &mut ships {
         if !dirty_ships.contains(ship_pid) {
             continue;
         }
+        let policy = policy_opt.as_deref().unwrap_or(&default_policy);
         let mut ship_subs: Vec<(PersistentId, &mut Submodule)> = all_subs
             .iter_mut()
             .filter_map(|(pid, sub)| (sub.ship_id == *ship_pid).then_some((*pid, sub.as_mut())))
             .collect();
-        recompute_ship_power_budget(&mut grid, Some(*ship_pid), &policy, &mut ship_subs);
+        if let Some(mut grid) = grid_opt {
+            recompute_ship_power_budget(&mut grid, Some(*ship_pid), policy, &mut ship_subs);
+        }
+        if let Some(deckplan) = deckplan_opt {
+            let next_state =
+                recompute_deckplan_power_budget(&deckplan, Some(*ship_pid), policy, &mut ship_subs);
+            match state_opt {
+                Some(mut state_mut) => {
+                    if *state_mut != next_state {
+                        *state_mut = next_state;
+                    }
+                }
+                None => {
+                    commands.entity(ship_ent).insert(next_state);
+                }
+            }
+        }
     }
 }
 

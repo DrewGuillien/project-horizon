@@ -50,6 +50,52 @@ pub struct ShipDeckplan {
     pub scar_nodes: Vec<ScarNode>,
 }
 
+impl ShipDeckplan {
+    /// Returns the `intact` state of the `ConduitSegment` matching `segment_id`, if present.
+    pub fn conduit_segment_intact(&self, segment_id: PersistentId) -> Option<bool> {
+        self.conduit_segments
+            .iter()
+            .find(|seg| seg.id == segment_id)
+            .map(|seg| seg.intact)
+    }
+
+    /// Sets `intact` on the `ConduitSegment` matching `segment_id`.
+    ///
+    /// Returns `true` if a matching segment was found and its `intact` state changed.
+    /// When called on a Bevy `Mut<ShipDeckplan>`, prefer checking
+    /// [`Self::conduit_segment_intact`] first so no-op calls do not mark the component changed.
+    pub fn set_conduit_segment_intact(&mut self, segment_id: PersistentId, intact: bool) -> bool {
+        let Some(seg) = self
+            .conduit_segments
+            .iter_mut()
+            .find(|seg| seg.id == segment_id)
+        else {
+            return false;
+        };
+        if seg.intact == intact {
+            return false;
+        }
+        seg.intact = intact;
+        true
+    }
+
+    /// Severs the `ConduitSegment` matching `segment_id` (`intact = false`).
+    ///
+    /// Returns `true` if a matching segment was found and transitioned from intact to severed.
+    #[inline]
+    pub fn sever_conduit_segment(&mut self, segment_id: PersistentId) -> bool {
+        self.set_conduit_segment_intact(segment_id, false)
+    }
+
+    /// Repairs the `ConduitSegment` matching `segment_id` (`intact = true`).
+    ///
+    /// Returns `true` if a matching segment was found and transitioned from severed to intact.
+    #[inline]
+    pub fn repair_conduit_segment(&mut self, segment_id: PersistentId) -> bool {
+        self.set_conduit_segment_intact(segment_id, true)
+    }
+}
+
 /// Functional classification of an enclosed continuous `Room` polygon (`ADR-013`).
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RoomKind {
@@ -1278,5 +1324,49 @@ mod tests {
         assert_approx(hits[0].t_enter, 20.0, 1e-4, "tie_low t_enter");
         assert_approx(hits[1].t_enter, 20.0, 1e-4, "tie_high t_enter");
         assert_approx(hits[2].t_enter, 75.0, 1e-4, "far t_enter");
+    }
+
+    #[test]
+    fn sever_and_repair_conduit_segment_are_idempotent_and_safe_for_missing_ids() {
+        let mut deckplan = ShipDeckplan {
+            conduit_segments: vec![
+                ConduitSegment {
+                    id: PersistentId(50),
+                    node_a: PersistentId(1),
+                    node_b: PersistentId(2),
+                    intact: true,
+                },
+                ConduitSegment {
+                    id: PersistentId(51),
+                    node_a: PersistentId(2),
+                    node_b: PersistentId(3),
+                    intact: false,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Missing ID returns false without mutating existing segments.
+        assert!(!deckplan.sever_conduit_segment(PersistentId(999)));
+        assert!(!deckplan.repair_conduit_segment(PersistentId(999)));
+        assert!(deckplan.conduit_segments[0].intact);
+        assert!(!deckplan.conduit_segments[1].intact);
+
+        // Severing an intact segment flips it and returns true; repeating returns false.
+        assert!(deckplan.sever_conduit_segment(PersistentId(50)));
+        assert!(!deckplan.conduit_segments[0].intact);
+        assert!(!deckplan.sever_conduit_segment(PersistentId(50)));
+
+        // Repairing a severed segment flips it and returns true; repeating returns false.
+        assert!(deckplan.repair_conduit_segment(PersistentId(51)));
+        assert!(deckplan.conduit_segments[1].intact);
+        assert!(!deckplan.repair_conduit_segment(PersistentId(51)));
+
+        // Generic setter mirrors both transitions.
+        assert!(deckplan.set_conduit_segment_intact(PersistentId(51), false));
+        assert!(!deckplan.conduit_segments[1].intact);
+        assert!(!deckplan.set_conduit_segment_intact(PersistentId(51), false));
+        assert!(deckplan.set_conduit_segment_intact(PersistentId(50), true));
+        assert!(deckplan.conduit_segments[0].intact);
     }
 }

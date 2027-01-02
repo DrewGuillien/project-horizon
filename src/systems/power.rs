@@ -127,10 +127,22 @@ pub struct PowerFloodFillStats {
     pub skipped_count: u64,
 }
 
+#[inline]
+pub(crate) fn is_submodule_alive_and_active(sub: &Submodule) -> bool {
+    sub.active && sub.health.is_finite() && sub.health > 0.0
+}
+
+#[inline]
+pub(crate) fn is_active_reactor(sub: &Submodule, ship_pid: PersistentId) -> bool {
+    sub.ship_id == ship_pid
+        && sub.category == SubmoduleCategory::Reactor
+        && is_submodule_alive_and_active(sub)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SubmodulePowerKey {
-    pid: PersistentId,
-    ship_id: PersistentId,
+pub(crate) struct SubmodulePowerKey {
+    pub(crate) pid: PersistentId,
+    pub(crate) ship_id: PersistentId,
     category: SubmoduleCategory,
     grid_pos: GridPos,
     footprint: GridSize,
@@ -141,7 +153,7 @@ struct SubmodulePowerKey {
 }
 
 impl SubmodulePowerKey {
-    fn from_submodule(pid: PersistentId, sub: &Submodule) -> Self {
+    pub(crate) fn from_submodule(pid: PersistentId, sub: &Submodule) -> Self {
         let output = sanitize_nonneg(sub.power_output_mw);
         let draw = sanitize_nonneg(sub.power_draw_mw);
         Self {
@@ -209,7 +221,7 @@ fn conduit_bits_match(grid: &ShipInteriorGrid, cached: &[u64]) -> bool {
     true
 }
 
-fn ship_sub_keys_slice(
+pub(crate) fn ship_sub_keys_slice(
     sorted_subs: &[(Entity, SubmodulePowerKey)],
     ship_pid: Option<PersistentId>,
 ) -> &[(Entity, SubmodulePowerKey)] {
@@ -221,11 +233,14 @@ fn ship_sub_keys_slice(
     &sorted_subs[start..end]
 }
 
-fn sub_keys_match(live: &[(Entity, SubmodulePowerKey)], cached: &[SubmodulePowerKey]) -> bool {
+pub(crate) fn sub_keys_match(
+    live: &[(Entity, SubmodulePowerKey)],
+    cached: &[SubmodulePowerKey],
+) -> bool {
     live.len() == cached.len() && live.iter().zip(cached).all(|((_, l), c)| l == c)
 }
 
-fn is_ship_pid_dirty(
+pub(crate) fn is_ship_pid_dirty(
     ship_ent: Entity,
     ship_pid_opt: &Option<Ref<'_, PersistentId>>,
     cached_pid: Option<PersistentId>,
@@ -595,14 +610,7 @@ fn recompute_ship_power_budget_mut(
     let mut reactor_indices: Vec<usize> = submodules
         .iter()
         .enumerate()
-        .filter_map(|(idx, (_, sub))| {
-            (sub.ship_id == ship_pid
-                && sub.category == SubmoduleCategory::Reactor
-                && sub.active
-                && sub.health.is_finite()
-                && sub.health > 0.0)
-                .then_some(idx)
-        })
+        .filter_map(|(idx, (_, sub))| is_active_reactor(sub, ship_pid).then_some(idx))
         .collect();
     reactor_indices.sort_by_key(|&i| submodules[i].0.0);
 
@@ -674,14 +682,11 @@ fn recompute_ship_power_budget_mut(
 
     // Phase 2: Bucket active, healthy, connected consumers by reactor island.
     let mut island_consumers: Vec<Vec<usize>> = vec![Vec::new(); island_len];
-    let mut new_shed = vec![false; submodules.len()];
 
     for (idx, (_, sub)) in submodules.iter().enumerate() {
         if sub.ship_id != ship_pid
             || sub.category == SubmoduleCategory::Reactor
-            || !sub.active
-            || !sub.health.is_finite()
-            || sub.health <= 0.0
+            || !is_submodule_alive_and_active(sub)
         {
             continue;
         }
@@ -690,19 +695,7 @@ fn recompute_ship_power_budget_mut(
             continue;
         }
         let touched = collect_footprint_islands(grid, sub, &island_id);
-        let Some(&chosen_island) = touched.iter().max_by(|&&a, &&b| {
-            let sup_a = usize::try_from(a)
-                .ok()
-                .and_then(|i| island_supply.get(i))
-                .copied()
-                .unwrap_or(0.0);
-            let sup_b = usize::try_from(b)
-                .ok()
-                .and_then(|i| island_supply.get(i))
-                .copied()
-                .unwrap_or(0.0);
-            sup_a.total_cmp(&sup_b).then_with(|| b.cmp(&a))
-        }) else {
+        let Some(chosen_island) = select_best_island(&touched, &island_supply) else {
             // Disconnected from all active reactor islands: NOT load-shed.
             continue;
         };
@@ -714,7 +707,44 @@ fn recompute_ship_power_budget_mut(
         }
     }
 
-    // Phase 3: Allocate MW greedily from highest priority to lowest per island.
+    allocate_island_power_budget(
+        ship_pid,
+        policy,
+        submodules,
+        &island_supply,
+        &mut island_consumers,
+        island_count,
+    )
+}
+
+pub(crate) fn select_best_island(touched: &[u32], island_supply: &[f32]) -> Option<u32> {
+    touched.iter().copied().max_by(|&a, &b| {
+        let sup_a = usize::try_from(a)
+            .ok()
+            .and_then(|i| island_supply.get(i))
+            .copied()
+            .unwrap_or(0.0);
+        let sup_b = usize::try_from(b)
+            .ok()
+            .and_then(|i| island_supply.get(i))
+            .copied()
+            .unwrap_or(0.0);
+        sup_a.total_cmp(&sup_b).then_with(|| b.cmp(&a))
+    })
+}
+
+/// Phase 3 shared MW priority allocator for both `ShipInteriorGrid` and `ShipDeckplan`.
+///
+/// Never mutates `Submodule::active`; only updates `Submodule::power_shed` when changed.
+pub(crate) fn allocate_island_power_budget(
+    ship_pid: PersistentId,
+    policy: &ShipPowerPolicy,
+    submodules: &mut [(PersistentId, &mut Submodule)],
+    island_supply: &[f32],
+    island_consumers: &mut [Vec<usize>],
+    island_count: u32,
+) -> PowerBudgetSummary {
+    let mut new_shed = vec![false; submodules.len()];
     let mut total_supply_mw = 0.0_f32;
     let mut total_demand_mw = 0.0_f32;
     let mut total_allocated_mw = 0.0_f32;
