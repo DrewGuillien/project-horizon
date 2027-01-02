@@ -5,6 +5,7 @@ mod combat_sandbox_ui;
 mod combat_shields;
 mod crew_orders_ui;
 mod crew_sim;
+mod deckplan_atmosphere;
 mod deckplan_catalog;
 mod deckplan_power;
 mod deep_scars;
