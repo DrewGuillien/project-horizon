@@ -3,6 +3,9 @@
 //! Authoritative simulation state lives in pure `serde`-serializable components
 //! decoupled from rendering and UI.
 
+pub mod deckplan;
+pub use deckplan::*;
+
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
