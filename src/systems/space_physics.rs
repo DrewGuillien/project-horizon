@@ -4,11 +4,11 @@
 
 use crate::components::{
     BezierFlightPlan, BezierSegment, CombatTargetState, CrewLocation, CrewMember, CrewOrder,
-    DEFAULT_SUBMODULE_MAX_HEAT, DamageProfile, DroneBehavior, FacingMode, GridPos, HardpointMount,
-    HullClass, MountKind, PersistentId, Projectile, ShieldArcKind, ShieldArcs, ShipHull,
-    ShipInteriorGrid, SkillType, SpaceTransform, SpaceVelocity, Submodule, SubmoduleCategory,
-    TargetDrone, ThermalState, ThrusterSpec, TileKind, WeaponFiringMode, WeaponHardpointState,
-    WeaponRole, WeaponSpec, WeaponStatusFlags,
+    DEFAULT_SUBMODULE_MAX_HEAT, DamageProfile, DeckplanSubmodulePose, DroneBehavior, FacingMode,
+    GridPos, HardpointMount, HullClass, MountKind, PersistentId, Projectile, ShieldArcKind,
+    ShieldArcs, ShipDeckplan, ShipHull, ShipInteriorGrid, SkillType, SpaceTransform, SpaceVelocity,
+    Submodule, SubmoduleCategory, TargetDrone, ThermalState, ThrusterSpec, TileKind,
+    WeaponFiringMode, WeaponHardpointState, WeaponRole, WeaponSpec, WeaponStatusFlags,
 };
 use crate::resources::{DataRegistry, DroneWeaponDef, GasDef, PersistentIdGenerator, SimClock};
 use crate::systems::atmosphere::{
@@ -17,6 +17,10 @@ use crate::systems::atmosphere::{
 };
 use crate::systems::commands::BezierWaypoint;
 use crate::systems::crew::is_tile_walkable;
+use crate::systems::deckplan_penetration::{
+    apply_projectile_deckplan_raycast_with_ids, deckplan_has_geometry,
+    next_fallback_deckplan_node_id, segment_intersects_deckplan_bounds,
+};
 pub use crate::systems::power::is_submodule_powered_and_intact;
 use crate::systems::power::{
     OVERHEAT_THROTTLE_MULT, apply_submodule_heat_impulse, apply_thermal_heat_impulse,
@@ -37,17 +41,17 @@ const GUNSHIP_ENGAGE_MIN_DIST: f32 = 340.0;
 const GUNSHIP_ENGAGE_MAX_DIST: f32 = 520.0;
 
 const MAX_RAYCAST_STEPS: usize = 4096;
-const ARMOR_CHIP_INTEGRITY_FACTOR: f32 = 0.25;
-const BREACH_ENERGY_SCALE: f32 = 0.025;
-const KINETIC_BREACH_MULT: f32 = 1.0;
-const THERMAL_BREACH_MULT: f32 = 0.75;
-const THERMAL_FIRE_ENERGY_SCALE: f32 = 1.5;
-const KINETIC_FIRE_ENERGY_SCALE: f32 = 0.25;
-const KINETIC_CONDUIT_SEVER_THRESHOLD: f32 = 4.0;
-const THERMAL_CONDUIT_SEVER_THRESHOLD: f32 = 35.0;
-const DEFAULT_RAYCAST_SCAR_IMPULSE: f32 = 0.35;
-const IMPACT_SCAR_MIN_ENERGY: f32 = 12.0;
-const IMPACT_SCAR_STRESS_SCALE: f32 = 0.04;
+pub(crate) const ARMOR_CHIP_INTEGRITY_FACTOR: f32 = 0.25;
+pub(crate) const BREACH_ENERGY_SCALE: f32 = 0.025;
+pub(crate) const KINETIC_BREACH_MULT: f32 = 1.0;
+pub(crate) const THERMAL_BREACH_MULT: f32 = 0.75;
+pub(crate) const THERMAL_FIRE_ENERGY_SCALE: f32 = 1.5;
+pub(crate) const KINETIC_FIRE_ENERGY_SCALE: f32 = 0.25;
+pub(crate) const KINETIC_CONDUIT_SEVER_THRESHOLD: f32 = 4.0;
+pub(crate) const THERMAL_CONDUIT_SEVER_THRESHOLD: f32 = 35.0;
+pub(crate) const DEFAULT_RAYCAST_SCAR_IMPULSE: f32 = 0.35;
+pub(crate) const IMPACT_SCAR_MIN_ENERGY: f32 = 12.0;
+pub(crate) const IMPACT_SCAR_STRESS_SCALE: f32 = 0.04;
 
 const FALLBACK_THRUSTER_SPEC: ThrusterSpec = ThrusterSpec {
     thrust_kn: 400.0,
@@ -2299,7 +2303,8 @@ fn segment_intersects_ship_obb(
 type ShipRow<'a> = (
     &'a PersistentId,
     Mut<'a, ShipHull>,
-    Mut<'a, ShipInteriorGrid>,
+    Option<Mut<'a, ShipInteriorGrid>>,
+    Option<Mut<'a, ShipDeckplan>>,
     Mut<'a, SpaceTransform>,
     Mut<'a, SpaceVelocity>,
     Mut<'a, BezierFlightPlan>,
@@ -2320,6 +2325,7 @@ type SubmoduleRow<'a> = (
     &'a PersistentId,
     Mut<'a, Submodule>,
     Option<Mut<'a, WeaponHardpointState>>,
+    Option<&'a DeckplanSubmodulePose>,
 );
 
 type ExistingProjRow<'a> = (Entity, &'a PersistentId, Mut<'a, Projectile>);
@@ -2412,7 +2418,7 @@ fn collect_step_candidates(
     target_positions: &mut HashMap<PersistentId, [f64; 2]>,
     scratch: &mut SpaceSubstepScratch,
 ) {
-    for (pid, _, _, tf, _, _, _, _) in ship_items {
+    for (pid, _, _, _, tf, _, _, _, _) in ship_items {
         target_positions.insert(**pid, [tf.x, tf.y]);
     }
     for (_, pid, drone, tf, _, _) in drone_items {
@@ -2425,8 +2431,8 @@ fn collect_step_candidates(
     scratch.ship_candidates.extend(
         ship_items
             .iter()
-            .filter(|(_, hull, _, _, _, _, _, _)| hull.current_hull_hp > 0.0)
-            .map(|(pid, hull, _, tf, vel, _, _, _)| TargetCandidate {
+            .filter(|(_, hull, _, _, _, _, _, _, _)| hull.current_hull_hp > 0.0)
+            .map(|(pid, hull, _, _, tf, vel, _, _, _)| TargetCandidate {
                 pid: **pid,
                 x: tf.x,
                 y: tf.y,
@@ -2494,7 +2500,7 @@ fn step_ships_substep(
     registry: Option<&DataRegistry>,
     effective_cfg: &SpaceFlightConfig,
     atmo_config: &AtmosphereFireConfig,
-    id_gen: &mut PersistentIdGenerator,
+    id_gen: &mut dyn FnMut() -> PersistentId,
     step_dt: f32,
 ) {
     scratch.ship_manning.clear();
@@ -2504,7 +2510,7 @@ fn step_ships_substep(
     // while reusing a single pair of slice buffers across all ships in this substep.
     let mut ship_station_subs: Vec<(&PersistentId, &Submodule)> = Vec::new();
     let mut ship_subs_only: Vec<&Submodule> = Vec::new();
-    for (ship_pid, hull, grid, tf, vel, plan, shields_opt, _) in ship_items.iter_mut() {
+    for (ship_pid, hull, grid_opt, _, tf, vel, plan, shields_opt, _) in ship_items.iter_mut() {
         let ship_crew: &[(&CrewMember, &CrewLocation)] = crew_by_ship
             .get(*ship_pid)
             .map(Vec::as_slice)
@@ -2514,10 +2520,22 @@ fn step_ships_substep(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
+        let Some(grid) = grid_opt.as_deref() else {
+            target_positions.insert(**ship_pid, [tf.x, tf.y]);
+            if let Some(shields) = shields_opt.as_deref_mut() {
+                step_shield_arcs(shields, step_dt);
+            }
+            for _ in ship_sub_indices {
+                scratch.thermal_params.push((0.0, 1.0, false));
+            }
+            scratch.ship_manning.push(ShipStationManning::default());
+            continue;
+        };
+
         ship_station_subs.clear();
         ship_subs_only.clear();
         for &sub_idx in ship_sub_indices {
-            let (pid, sub, _) = &sub_items[sub_idx];
+            let (pid, sub, _, _) = &sub_items[sub_idx];
             ship_station_subs.push((*pid, &**sub));
             ship_subs_only.push(&**sub);
         }
@@ -2546,7 +2564,7 @@ fn step_ships_substep(
         }
 
         for &sub_idx in ship_sub_indices {
-            let (_, s, _) = &sub_items[sub_idx];
+            let (_, s, _, _) = &sub_items[sub_idx];
             let def = registry.and_then(|r| r.submodule(&s.def_id));
             let base_heat = def.map_or(0.0, |d| d.heat_generation);
             let (heat_mult, _) =
@@ -2567,13 +2585,25 @@ fn step_ships_substep(
 
     // Pass 2 (mutable `sub_items`): step submodule thermal load and weapon mounts/firing.
     let mut thermal_cursor = 0_usize;
-    for (ship_idx, (ship_pid, hull, grid, tf, _, _, _, target_state_opt)) in
+    for (ship_idx, (ship_pid, hull, grid_opt, _, tf, _, _, _, target_state_opt)) in
         ship_items.iter_mut().enumerate()
     {
         let ship_sub_indices: &[usize] = sub_indices_by_ship
             .get(*ship_pid)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let Some(grid) = grid_opt.as_deref_mut() else {
+            thermal_cursor += ship_sub_indices.len();
+            for &sub_idx in ship_sub_indices {
+                let (_, sub, _, _) = &mut sub_items[sub_idx];
+                let max_heat = sanitize_thermal_state(&mut sub.thermal);
+                if sub.thermal.heat >= max_heat {
+                    sub.thermal.overheated = true;
+                }
+                cool_and_clear_thermal_overheat(&mut sub.thermal, max_heat, step_dt);
+            }
+            continue;
+        };
         let manning = &scratch.ship_manning[ship_idx];
         let ship_thermal =
             &scratch.thermal_params[thermal_cursor..thermal_cursor + ship_sub_indices.len()];
@@ -2598,7 +2628,7 @@ fn step_ships_substep(
         }
 
         for (local_idx, &sub_idx) in ship_sub_indices.iter().enumerate() {
-            let (sub_pid, sub, weapon_state_opt) = &mut sub_items[sub_idx];
+            let (sub_pid, sub, weapon_state_opt, _) = &mut sub_items[sub_idx];
             let (base_heat, heat_mult, is_generating) = ship_thermal[local_idx];
 
             step_submodule_thermal(
@@ -2674,7 +2704,7 @@ fn step_ships_substep(
                 step_dt,
             ) {
                 apply_submodule_heat_impulse(sub, eval_spec.heat_per_shot * heat_mult);
-                pending_projectiles.push((id_gen.allocate(), proj));
+                pending_projectiles.push((id_gen(), proj));
             }
         }
     }
@@ -2717,7 +2747,7 @@ fn step_drones_substep(
     target_positions: &mut HashMap<PersistentId, [f64; 2]>,
     pending_projectiles: &mut Vec<(PersistentId, Projectile)>,
     registry: Option<&DataRegistry>,
-    id_gen: &mut PersistentIdGenerator,
+    id_gen: &mut dyn FnMut() -> PersistentId,
     step_dt: f32,
 ) {
     for (drone_ent, drone_pid, drone, tf, vel, shields) in drone_items {
@@ -2754,7 +2784,7 @@ fn step_drones_substep(
                 step_dt,
             ) {
                 apply_drone_heat_impulse(drone, eval_spec.heat_per_shot);
-                pending_projectiles.push((id_gen.allocate(), proj));
+                pending_projectiles.push((id_gen(), proj));
             }
         }
     }
@@ -2772,6 +2802,7 @@ fn step_projectile_against_targets(
     sub_indices_by_ship: &HashMap<PersistentId, Vec<usize>>,
     gas_defs: Option<&HashMap<String, GasDef>>,
     min_fire_oxidizer_pct: f32,
+    next_id: &mut dyn FnMut() -> PersistentId,
 ) -> bool {
     for (drone_ent, drone_pid, drone, d_tf, _, d_shields) in drone_items {
         if destroyed_drones.contains(drone_ent)
@@ -2799,10 +2830,102 @@ fn step_projectile_against_targets(
         }
     }
 
-    for (ship_pid, hull, grid, s_tf, _, _, s_shields_opt, _) in ship_items {
+    for (ship_pid, hull, grid_opt, deckplan_opt, s_tf, _, _, s_shields_opt, _) in ship_items {
         if hull.current_hull_hp <= 0.0 || **ship_pid == proj.owner_id {
             continue;
         }
+        let ship_sub_indices: &[usize] = sub_indices_by_ship
+            .get(*ship_pid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        if let Some(deckplan) = deckplan_opt.as_deref_mut()
+            && deckplan_has_geometry(deckplan)
+        {
+            let extra_pts: Vec<[f32; 2]> = ship_sub_indices
+                .iter()
+                .filter_map(|&idx| sub_items[idx].3.map(|pose| pose.pos))
+                .collect();
+            let hit_opt = segment_intersects_deckplan_bounds(p0, p1, s_tf, deckplan, &extra_pts);
+            let Some((world_entry, local_impact_angle_rad)) = hit_opt else {
+                continue;
+            };
+            let hull_dmg = if let Some(s_shields) = s_shields_opt.as_deref_mut() {
+                let (_, hd) = apply_shield_and_hull_damage(
+                    s_shields,
+                    &mut hull.current_hull_hp,
+                    local_impact_angle_rad,
+                    proj.damage,
+                    proj.shield_penetration_mult,
+                    proj.shield_drain_mult,
+                );
+                hd
+            } else {
+                let dmg = sanitize_nonneg(proj.damage);
+                hull.current_hull_hp = (hull.current_hull_hp - dmg).max(0.0);
+                dmg
+            };
+
+            let mut ray_spiked_heat = false;
+            if hull_dmg > 0.0 {
+                let target_ship_pid = **ship_pid;
+                let mut targets: Vec<(PersistentId, &DeckplanSubmodulePose, &mut Submodule)> =
+                    Vec::with_capacity(ship_sub_indices.len());
+                // Borrow disjoint `sub_items` entries cleanly via split-sorted indices.
+                let mut sorted_sub_idxs: Vec<usize> = ship_sub_indices.to_vec();
+                sorted_sub_idxs.sort_unstable();
+                sorted_sub_idxs.dedup();
+                let mut tail: &mut [SubmoduleRow<'_>] = sub_items;
+                let mut base = 0_usize;
+                for abs_idx in sorted_sub_idxs {
+                    let rel = abs_idx - base;
+                    let (_, rest) = tail.split_at_mut(rel);
+                    let Some((item, after)) = rest.split_first_mut() else {
+                        break;
+                    };
+                    if let Some(pose) = item.3
+                        && item.1.ship_id == target_ship_pid
+                        && pose.ship_id == target_ship_pid
+                    {
+                        targets.push((*item.0, pose, item.1.as_mut()));
+                    }
+                    tail = after;
+                    base = abs_idx + 1;
+                }
+                let report = apply_projectile_deckplan_raycast_with_ids(
+                    target_ship_pid,
+                    deckplan,
+                    s_tf,
+                    world_entry,
+                    [proj.vx, proj.vy],
+                    hull_dmg,
+                    proj.armor_penetration,
+                    proj.scar_impulse,
+                    proj.heat_impulse,
+                    proj.damage_profile,
+                    &mut targets,
+                    gas_defs,
+                    min_fire_oxidizer_pct,
+                    &mut || next_id(),
+                );
+                ray_spiked_heat = report.heat_applied > 0.0;
+            }
+            if proj.heat_impulse > 0.0 && !ray_spiked_heat {
+                let heat_scale = if hull_dmg > 0.0 { 1.0 } else { 0.35 };
+                let impulse = proj.heat_impulse * heat_scale;
+                if let Some(sub_idx) = ship_sub_indices.iter().copied().find(|&idx| {
+                    let s = &sub_items[idx].1;
+                    s.ship_id == **ship_pid && s.active && s.health > 0.0
+                }) {
+                    apply_submodule_heat_impulse(&mut sub_items[sub_idx].1, impulse);
+                }
+            }
+            return false;
+        }
+
+        let Some(grid) = grid_opt.as_deref_mut() else {
+            continue;
+        };
         if let Some(obb_hit) = segment_intersects_ship_obb(p0, p1, s_tf, grid) {
             let hull_dmg = if let Some(s_shields) = s_shields_opt.as_deref_mut() {
                 let (_, hd) = apply_shield_and_hull_damage(
@@ -2819,10 +2942,6 @@ fn step_projectile_against_targets(
                 hull.current_hull_hp = (hull.current_hull_hp - dmg).max(0.0);
                 dmg
             };
-            let ship_sub_indices: &[usize] = sub_indices_by_ship
-                .get(*ship_pid)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
             if hull_dmg > 0.0 {
                 let target_ship_pid = **ship_pid;
                 apply_projectile_interior_raycast_impl(
@@ -2838,7 +2957,7 @@ fn step_projectile_against_targets(
                     min_fire_oxidizer_pct,
                     &mut |tile_sub_pid, tile_damage| {
                         let sub_idx = ship_sub_indices.iter().copied().find(|&idx| {
-                            let (pid, s, _) = &sub_items[idx];
+                            let (pid, s, _, _) = &sub_items[idx];
                             s.ship_id == target_ship_pid && **pid == tile_sub_pid
                         })?;
                         let sub = &mut sub_items[sub_idx].1;
@@ -2879,6 +2998,7 @@ fn step_projectiles_substep(
     sub_indices_by_ship: &HashMap<PersistentId, Vec<usize>>,
     gas_defs: Option<&HashMap<String, GasDef>>,
     min_fire_oxidizer_pct: f32,
+    next_id: &mut dyn FnMut() -> PersistentId,
     step_dt: f32,
 ) {
     pending_expired.clear();
@@ -2934,6 +3054,7 @@ fn step_projectiles_substep(
                 sub_indices_by_ship,
                 gas_defs,
                 min_fire_oxidizer_pct,
+                next_id,
             )
         };
         let proj = &existing_proj_items[idx].2;
@@ -2990,6 +3111,7 @@ fn step_projectiles_substep(
                 sub_indices_by_ship,
                 gas_defs,
                 min_fire_oxidizer_pct,
+                next_id,
             )
         };
         let proj = &pending_projectiles[idx].1;
@@ -3017,17 +3139,21 @@ pub fn space_flight_system(
     config: Res<SpaceFlightConfig>,
     atmo_config: Option<Res<AtmosphereFireConfig>>,
     registry: Option<Res<DataRegistry>>,
-    mut id_gen: ResMut<PersistentIdGenerator>,
-    mut ships: Query<(
-        &PersistentId,
-        &mut ShipHull,
-        &mut ShipInteriorGrid,
-        &mut SpaceTransform,
-        &mut SpaceVelocity,
-        &mut BezierFlightPlan,
-        Option<&mut ShieldArcs>,
-        Option<&CombatTargetState>,
-    )>,
+    mut id_gen: Option<ResMut<PersistentIdGenerator>>,
+    mut ships: Query<
+        (
+            &PersistentId,
+            &mut ShipHull,
+            Option<&mut ShipInteriorGrid>,
+            Option<&mut ShipDeckplan>,
+            &mut SpaceTransform,
+            &mut SpaceVelocity,
+            &mut BezierFlightPlan,
+            Option<&mut ShieldArcs>,
+            Option<&CombatTargetState>,
+        ),
+        Or<(With<ShipInteriorGrid>, With<ShipDeckplan>)>,
+    >,
     mut drones: Query<
         (
             Entity,
@@ -3047,6 +3173,7 @@ pub fn space_flight_system(
         &PersistentId,
         &mut Submodule,
         Option<&mut WeaponHardpointState>,
+        Option<&DeckplanSubmodulePose>,
     )>,
     crew: Query<(&CrewMember, &CrewLocation)>,
     mut projectiles: Query<(Entity, &PersistentId, &mut Projectile)>,
@@ -3071,16 +3198,16 @@ pub fn space_flight_system(
     }
 
     let mut ship_items: Vec<_> = ships.iter_mut().collect();
-    ship_items.sort_by_key(|(pid, _, _, _, _, _, _, _)| pid.0);
+    ship_items.sort_by_key(|(pid, _, _, _, _, _, _, _, _)| pid.0);
 
     let mut drone_items: Vec<_> = drones.iter_mut().collect();
     drone_items.sort_by_key(|(_, pid, _, _, _, _)| pid.0);
 
     let mut sub_items: Vec<_> = submodules.iter_mut().collect();
-    sub_items.sort_by_key(|(pid, _, _)| pid.0);
+    sub_items.sort_by_key(|(pid, _, _, _)| pid.0);
 
     let mut sub_indices_by_ship: HashMap<PersistentId, Vec<usize>> = HashMap::new();
-    for (idx, (_, sub, _)) in sub_items.iter().enumerate() {
+    for (idx, (_, sub, _, _)) in sub_items.iter().enumerate() {
         sub_indices_by_ship
             .entry(sub.ship_id)
             .or_default()
@@ -3089,6 +3216,35 @@ pub fn space_flight_system(
 
     let mut existing_proj_items: Vec<_> = projectiles.iter_mut().collect();
     existing_proj_items.sort_by_key(|(_, pid, _)| pid.0);
+
+    let mut fallback_next_pid = 0_u64;
+    if id_gen.is_none() {
+        for (pid, _, _, dp_opt, _, _, _, _, _) in &ship_items {
+            fallback_next_pid = fallback_next_pid.max(pid.0);
+            if let Some(dp) = dp_opt {
+                fallback_next_pid =
+                    fallback_next_pid.max(next_fallback_deckplan_node_id(dp).saturating_sub(1));
+            }
+        }
+        for (_, pid, _, _, _, _) in &drone_items {
+            fallback_next_pid = fallback_next_pid.max(pid.0);
+        }
+        for (pid, _, _, _) in &sub_items {
+            fallback_next_pid = fallback_next_pid.max(pid.0);
+        }
+        for (_, pid, _) in &existing_proj_items {
+            fallback_next_pid = fallback_next_pid.max(pid.0);
+        }
+        fallback_next_pid = fallback_next_pid.saturating_add(1);
+    }
+    let mut alloc_id = || match id_gen.as_deref_mut() {
+        Some(generator) => generator.allocate(),
+        None => {
+            let id = PersistentId(fallback_next_pid);
+            fallback_next_pid = fallback_next_pid.saturating_add(1);
+            id
+        }
+    };
 
     let mut scratch = SpaceSubstepScratch {
         expired_existing_flags: vec![false; existing_proj_items.len()],
@@ -3128,7 +3284,7 @@ pub fn space_flight_system(
             registry.as_deref(),
             &effective_cfg,
             atmo_cfg,
-            &mut id_gen,
+            &mut alloc_id,
             step_dt,
         );
 
@@ -3139,7 +3295,7 @@ pub fn space_flight_system(
             &mut target_positions,
             &mut pending_projectiles,
             registry.as_deref(),
-            &mut id_gen,
+            &mut alloc_id,
             step_dt,
         );
 
@@ -3155,6 +3311,7 @@ pub fn space_flight_system(
             &sub_indices_by_ship,
             registry.as_deref().map(|r| &r.gases),
             atmo_cfg.fire_combustion_min_o2_pct,
+            &mut alloc_id,
             step_dt,
         );
     }

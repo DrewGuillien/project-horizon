@@ -6,6 +6,7 @@ pub mod crew;
 pub mod deckplan_atmosphere;
 pub mod deckplan_crew;
 pub mod deckplan_nav;
+pub mod deckplan_penetration;
 pub mod deckplan_power;
 pub mod power;
 pub mod space_physics;
@@ -57,6 +58,12 @@ pub use deckplan_crew::{
     apply_assign_deckplan_crew_order_system, deckplan_interior_simulation_system,
     find_deckplan_portal_path, find_enclosing_room, step_deckplan_crew_on_ship,
     step_deckplan_crew_respiration_and_health,
+};
+pub use deckplan_penetration::{
+    DECKPLAN_DEFAULT_RAYCAST_SCAR_IMPULSE, DEFAULT_IMPACT_FIRE_RADIUS, DEFAULT_SCAR_RADIUS,
+    DeckplanHitKind, DeckplanPenetrationReport, DeckplanRayHit, apply_projectile_deckplan_raycast,
+    apply_projectile_deckplan_raycast_with_ids, collect_deckplan_ray_hits, ray_circle_intersect,
+    segment_intersects_hull_polygon, world_to_deckplan_ray,
 };
 pub use deckplan_power::{
     DeckplanPowerCache, DeckplanPowerState, deckplan_power_flood_fill_system,

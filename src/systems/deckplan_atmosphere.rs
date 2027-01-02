@@ -307,7 +307,7 @@ fn portal_conductance_dt(base_rate: f64, rate_mult: f64, portal_width: f64, dt: 
         * dt
 }
 
-fn room_oxidizer_pct(room: &Room, gas_defs: Option<&HashMap<String, GasDef>>) -> f32 {
+pub(crate) fn room_oxidizer_pct(room: &Room, gas_defs: Option<&HashMap<String, GasDef>>) -> f32 {
     let mut entries: Vec<(&str, f32)> = room
         .gases
         .iter()
