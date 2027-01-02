@@ -5,7 +5,7 @@
 
 use crate::components::{
     CrewLocation, CrewMember, GridPos, GridSize, HardpointMount, HardpointSlotType, MountKind,
-    PersistentId, ShipHull, ShipInteriorGrid, ShipTile, SpaceTransform, Submodule,
+    PersistentId, ShipDeckplan, ShipHull, ShipInteriorGrid, ShipTile, SpaceTransform, Submodule,
     SubmoduleCategory, TileKind, WeaponHardpointState, WeaponStatusFlags,
 };
 use crate::resources::{DataRegistry, GasDef, HullDef, SpeciesDef};
@@ -16,7 +16,8 @@ use crate::systems::{
 use crate::ui::camera::CameraRig;
 use crate::ui::hull_cutaway::{
     CUTAWAY_HIDE_THRESHOLD, HullCutawayMaterial, HullExteriorSprite, HullRoofLayer,
-    bevy_asset_path, build_hull_roof_mesh, hull_livery_colors, hull_sprite_size,
+    bevy_asset_path, build_hull_roof_mesh, build_hull_roof_mesh_from_polygon, hull_livery_colors,
+    hull_sprite_size,
 };
 use crate::ui::overlays::{
     BREACH_EPICENTER_OFFSET, CRITICAL_O2_THRESHOLD_PCT, DeepScarVisualTier, FIRE_GLYPH_OFFSET,
@@ -918,6 +919,7 @@ type ShipVisualQueryItem<'a> = (
     &'a PersistentId,
     &'a ShipHull,
     &'a ShipInteriorGrid,
+    Option<&'a ShipDeckplan>,
     Option<&'a SpaceTransform>,
     Option<&'a Transform>,
 );
@@ -983,7 +985,8 @@ pub fn sync_ship_visuals_system(
     }
 
     // 2. Spawn visual hierarchies for any ship entity not yet tracked.
-    for (ship_entity, ship_pid, hull, grid, space_tf, bevy_tf) in &new_or_untracked_ships {
+    for (ship_entity, ship_pid, hull, grid, deckplan, space_tf, bevy_tf) in &new_or_untracked_ships
+    {
         let initial_tf = resolve_ship_world_transform(space_tf, bevy_tf);
         if let Some(&root_entity) = registry.ships.get(&ship_entity) {
             if let Ok((_, mut root_transform)) = root_queries.get_mut(root_entity) {
@@ -1003,6 +1006,7 @@ pub fn sync_ship_visuals_system(
             hull,
             hull_def,
             grid,
+            deckplan,
             initial_tf,
             rig.cutaway_alpha,
             default_species,
@@ -1283,6 +1287,7 @@ fn spawn_ship_visual_hierarchy(
     hull: &ShipHull,
     hull_def: Option<&HullDef>,
     grid: &ShipInteriorGrid,
+    deckplan: Option<&ShipDeckplan>,
     initial_transform: Transform,
     cutaway_alpha: f32,
     default_species: Option<&SpeciesDef>,
@@ -1291,8 +1296,31 @@ fn spawn_ship_visual_hierarchy(
     let total_w = f32::from(grid.width) * TILE_SIZE;
     let total_h = f32::from(grid.height) * TILE_SIZE;
 
-    let roof_mesh = meshes.add(build_hull_roof_mesh(grid, TILE_SIZE));
-    let roof_mat = cutaway_materials.add(HullCutawayMaterial::for_ship(hull, grid, cutaway_alpha));
+    let hull_polygon = deckplan
+        .map(|dp| dp.hull_polygon.as_slice())
+        .filter(|poly| poly.len() >= 3)
+        .or_else(|| {
+            hull_def
+                .and_then(|def| def.deckplan.as_ref())
+                .map(|dp| dp.hull_polygon.as_slice())
+                .filter(|poly| poly.len() >= 3)
+        });
+    let (roof_mesh_data, roof_mat_data) = match hull_polygon.and_then(|poly| {
+        build_hull_roof_mesh_from_polygon(poly).map(|mesh| {
+            (
+                mesh,
+                HullCutawayMaterial::for_hull_polygon(hull, poly, cutaway_alpha),
+            )
+        })
+    }) {
+        Some(pair) => pair,
+        None => (
+            build_hull_roof_mesh(grid, TILE_SIZE),
+            HullCutawayMaterial::for_ship(hull, grid, cutaway_alpha),
+        ),
+    };
+    let roof_mesh = meshes.add(roof_mesh_data);
+    let roof_mat = cutaway_materials.add(roof_mat_data);
     let roof_visibility = if cutaway_alpha <= CUTAWAY_HIDE_THRESHOLD {
         Visibility::Hidden
     } else {
