@@ -301,12 +301,12 @@ fn assert_deckplan_geometry_and_reachability(registry: &DataRegistry, hull_id: &
         }
     }
 
-    // Airlock presence and full room reachability via open portals from every room.
+    // Airlock presence (sealed by default) and full room reachability via open portals from every room.
     assert!(
         def.doors
             .iter()
-            .any(|d| d.kind == DoorPortalKind::Airlock && d.room_b.is_none()),
-        "{hull_id} must include an exterior Airlock portal"
+            .any(|d| d.kind == DoorPortalKind::Airlock && d.room_b.is_none() && !d.door_open),
+        "{hull_id} must include a closed exterior Airlock portal"
     );
     for start_room in &def.rooms {
         let reachable = reachable_rooms_from(def, start_room.id);
@@ -471,26 +471,7 @@ fn starter_deckplans_load_validate_and_show_distinct_manufacturer_silhouettes() 
         .find(|s| s.submodule_id == "helios_reactor_m2")
         .expect("Helios reactor submodule");
     assert_eq!(reactor_sub.room_id, Some(reactor_room.id));
-    let min_x = reactor_room
-        .polygon
-        .iter()
-        .map(|p| p[0])
-        .fold(f32::INFINITY, f32::min);
-    let max_x = reactor_room
-        .polygon
-        .iter()
-        .map(|p| p[0])
-        .fold(f32::NEG_INFINITY, f32::max);
-    let min_y = reactor_room
-        .polygon
-        .iter()
-        .map(|p| p[1])
-        .fold(f32::INFINITY, f32::min);
-    let max_y = reactor_room
-        .polygon
-        .iter()
-        .map(|p| p[1])
-        .fold(f32::NEG_INFINITY, f32::max);
+    let ([min_x, min_y], [max_x, max_y]) = bounding_box(&reactor_room.polygon);
     let reactor_walls: Vec<_> = helios
         .walls
         .iter()
@@ -516,9 +497,17 @@ fn starter_deckplans_load_validate_and_show_distinct_manufacturer_silhouettes() 
         .filter(|w| !w.is_exterior)
         .map(|w| w.armor)
         .fold(f32::INFINITY, f32::min);
+    let std_interior_integrity = helios
+        .walls
+        .iter()
+        .filter(|w| !w.is_exterior)
+        .map(|w| w.max_integrity)
+        .fold(f32::INFINITY, f32::min);
     assert!(
-        reactor_walls.iter().all(|w| w.armor > std_interior_armor),
-        "Helios Reactor Core bulkheads must be reinforced above standard interior armor"
+        reactor_walls
+            .iter()
+            .all(|w| w.armor > std_interior_armor && w.max_integrity > std_interior_integrity),
+        "Helios Reactor Core bulkheads must be reinforced above standard interior armor and max_integrity"
     );
 }
 
@@ -653,13 +642,17 @@ fn starter_deckplans_power_all_submodules_and_aegis_survives_single_conduit_seve
     let registry = load_starter_registry();
     let mut app = setup_headless_sim_app(registry.clone());
 
-    let (aegis_ship, aegis_subs) =
-        spawn_deckplan_ship_with_submodules(&mut app, &registry, "aegis_mule_mk1", PersistentId(1));
+    let (aegis_ship, aegis_subs) = spawn_deckplan_ship_with_submodules(
+        &mut app,
+        &registry,
+        "aegis_mule_mk1",
+        PersistentId(10_000),
+    );
     let (helios_ship, helios_subs) = spawn_deckplan_ship_with_submodules(
         &mut app,
         &registry,
         "helios_gladius_mk1",
-        PersistentId(2),
+        PersistentId(10_001),
     );
 
     app.update();
