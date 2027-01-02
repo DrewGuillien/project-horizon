@@ -20,3 +20,4 @@ mod ship_catalog_spawner;
 mod ship_renderer_camera;
 mod ship_snapshot_serde;
 mod space_flight;
+mod starter_deckplans;
