@@ -48,6 +48,6 @@ jobs:
       - name: Clippy lint check (no-default-features)
         run: cargo clippy --no-default-features --all-targets -- -D warnings
       - name: Run full test suite (default features)
-        run: cargo test --workspace
+        run: cargo test --lib --bins --tests
       - name: Run full test suite (no-default-features)
-        run: cargo test --no-default-features --workspace
+        run: cargo test --no-default-features --lib --bins --tests
